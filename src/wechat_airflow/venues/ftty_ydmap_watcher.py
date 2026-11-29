@@ -7,8 +7,8 @@
 页面规则是「09:00开放预定」，可订今明两天。09:00 前第二天尚未放场，
 放场前日期条的形态没有经过验证，所以 09:00 前不巡检，之后固定读两天。
 
-三个 DAG 用 cron 错开，同站每两分钟只加载一次页面。恢复调度或发布后，
-Airflow 会立刻补跑每个 DAG 最近一次错过的 tick，三次加载挤在一分钟内会
+三个 DAG 用 cron 错开在独立资源池 ``ydmap_ftty_browser`` 中每馆每 3 分钟运行一次（与树莓派 ``9226`` 端口 / ``FTTY_SCRAPE_LOCK`` 物理隔离，同站每 1 分钟加载一次页面）。恢复调度或发布后，
+Airflow 会立刻补跑每个 DAG 最近一次错过的 tick，多次加载挤在一分钟内会
 触发站点滑块验证；所以明显晚于计划时间启动的运行（补跑、重试）直接跳过。
 
 宝安网球中心（``baoti_ydmap_watcher``）复用这里的巡检流程：一个场馆有多
@@ -53,8 +53,8 @@ MAX_CACHED_MESSAGES = 100
 LOCAL_TIMEZONE = ZoneInfo("Asia/Shanghai")
 ROTATION_MINUTES = 2
 # Natural runs start within seconds of their tick. Anything later is a catch-up
-# or retry that would land within ~1 minute of a neighbouring venue's page load.
-MAX_START_DELAY = datetime.timedelta(seconds=55)
+# or retry that would land close to a neighbouring venue's page load.
+MAX_START_DELAY = datetime.timedelta(seconds=45)
 
 
 @dataclass(frozen=True)

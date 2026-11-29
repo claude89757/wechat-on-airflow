@@ -21,8 +21,8 @@ dag = DAG(
     "香蜜体育中心网球场巡检",
     default_args=DEFAULT_ARGS,
     description="香蜜体育中心网球场巡检 - YDMap 树莓派浏览器采集（ftty.ydmap.cn）",
-    # ftty.ydmap.cn venues share one host: odd minutes 1/3/5 of each six, staggered from Dashah.
-    schedule="1-59/6 * * * *",
+    # ftty.ydmap.cn venues share one host on isolated ydmap_ftty_browser pool/port 9226: minutes 0/1/2 of each three.
+    schedule="0-59/3 * * * *",
     max_active_runs=1,
     dagrun_timeout=timedelta(minutes=10),
     catchup=False,
@@ -32,7 +32,7 @@ dag = DAG(
 PythonOperator(
     task_id="check_tennis_courts",
     python_callable=run_check_xmty,
-    pool="ydmap_browser",
+    pool="ydmap_ftty_browser",
     priority_weight=10,
     dag=dag,
 )

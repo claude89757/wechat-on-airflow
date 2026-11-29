@@ -45,6 +45,7 @@ BAOTI_PRODUCTS = {
     "baoti_indoor": ("室内", "103224"),
     "baoti_covered": ("风雨", "111319"),
 }
+FTTY_VENUES = frozenset(FTTY_BOOKING_URLS)
 BAOTI_VENUES = frozenset(BAOTI_PRODUCTS)
 PROXY_REQUIRED_VENUES = BAOTI_VENUES
 BAOTI_PROXY_LIST_URL = os.environ.get(
@@ -69,6 +70,7 @@ PROFILE = Path(os.environ.get("YDMAP_PROFILE", "/tmp/pi-ydmap-service-profile-v2
 PROFILE_MARKER = b"pi-ydmap-service-profile-v2\n"
 DEBUG_PORT = int(os.environ.get("YDMAP_DEBUG_PORT", "9224"))
 BAOTI_DEBUG_PORT = int(os.environ.get("YDMAP_BAOTI_DEBUG_PORT", str(DEBUG_PORT + 1)))
+FTTY_DEBUG_PORT = int(os.environ.get("YDMAP_FTTY_DEBUG_PORT", str(DEBUG_PORT + 2)))
 SCHEMA_VERSION = 2
 SCRAPE_TIMEOUT = 210
 DRIVER_HTTP_TIMEOUT = 30
@@ -81,6 +83,7 @@ DEFAULT_DAYS = 5
 DEFAULT_VENUE = "dsh"
 SCRAPE_LOCK = threading.Lock()
 BAOTI_SCRAPE_LOCK = threading.Lock()
+FTTY_SCRAPE_LOCK = threading.Lock()
 SOURCE_METHODS = (
     "isAvailableStatic",
     "textFun",
@@ -1651,7 +1654,13 @@ def _scrape_available_slots(
             # Each source opens its supported URL natively, like Dashah;
             # no cross-product browser/app state or product-tab click is reused.
             profile = PROFILE / f"{venue}-{key or 'main'}"
-            debug_port = BAOTI_DEBUG_PORT if venue in BAOTI_VENUES else DEBUG_PORT
+            debug_port = (
+                BAOTI_DEBUG_PORT
+                if venue in BAOTI_VENUES
+                else FTTY_DEBUG_PORT
+                if venue in FTTY_VENUES
+                else DEBUG_PORT
+            )
             proxied = proxy is not None
             if debug_port != DEBUG_PORT:
                 _cleanup_stale_browser(profile, debug_port=debug_port)
@@ -1963,6 +1972,7 @@ class Handler(BaseHTTPRequestHandler):
                     "venues": sorted(VENUE_GROUPS),
                     "busy": SCRAPE_LOCK.locked(),
                     "baoti_busy": BAOTI_SCRAPE_LOCK.locked(),
+                    "ftty_busy": FTTY_SCRAPE_LOCK.locked(),
                 },
             )
             return
@@ -1982,7 +1992,13 @@ class Handler(BaseHTTPRequestHandler):
         for entry in query.get("proxies", []):
             raw_proxies.extend(part for part in entry.split(",") if part.strip())
         passed_proxies = _normalize_proxy_candidates(raw_proxies) if venue in BAOTI_VENUES else []
-        lock = BAOTI_SCRAPE_LOCK if venue in BAOTI_VENUES else SCRAPE_LOCK
+        lock = (
+            BAOTI_SCRAPE_LOCK
+            if venue in BAOTI_VENUES
+            else FTTY_SCRAPE_LOCK
+            if venue in FTTY_VENUES
+            else SCRAPE_LOCK
+        )
         if not lock.acquire(blocking=False):
             self._send_json(429, _stop_with_error(error="busy", venue=venue))
             return
