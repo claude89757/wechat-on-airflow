@@ -10,6 +10,12 @@ HTTPS 代理池兜底，不干扰其他场馆。
 每个产品 6 分钟刷新一次。三个产品发布独立的观测 scope，互不覆盖。
 儿童短网不是标准网球场，不采集。
 
+晚启动阈值必须高于单次采集上限（curl ``--max-time 150``，SSH ``exec`` 默认 180s）：
+``max_active_runs=1`` 会让下一产品的正点 tick 等到上一轮结束才进 ``run_check``，
+墙钟延迟可超过一分钟。若阈值只有 60s，会被误判成补跑而跳过发布，该产品
+scope 间隔变成 12 分钟，突破 Host Core 10 分钟新鲜度。阈值取 5 分钟，仍挡住
+发布恢复的分钟级补跑。
+
 页面规则是「08:00开放预定」，可订今明两天；08:00 前不巡检。
 """
 
@@ -51,7 +57,9 @@ BAOTI = YdmapVenue(
         YdmapProduct("baoti_covered", "covered"),
     ),
     proxy_provider=fetch_baoti_proxies,
-    max_start_delay=datetime.timedelta(seconds=60),
+    # Wall-clock delay includes waiting for the previous same-DAG scrape
+    # (max_active_runs=1). Must exceed the SSH exec ceiling (180s).
+    max_start_delay=datetime.timedelta(minutes=5),
     rotation_minutes=2,
 )
 

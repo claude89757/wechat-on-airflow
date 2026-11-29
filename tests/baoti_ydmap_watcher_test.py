@@ -170,21 +170,29 @@ def test_rotates_three_products_across_consecutive_two_minute_ticks(
     assert all(item["proxies"] == ["36.147.78.166:443"] for item in harness["fetches"])
 
 
-def test_late_start_skips_baoti_only_after_one_minute_grace(
+def test_late_start_allows_same_dag_scrape_wait_but_skips_minute_late_catch_up(
     harness: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _at(monkeypatch, 9, 1)
     harness["payload"] = {"ok": True, "days": []}
-    monkeypatch.setattr(ftty, "_late_start", lambda: real_datetime.timedelta(seconds=50))
+    # Previous product still holding the DAG (SSH exec ceiling 180s) under
+    # max_active_runs=1: natural tick must still inspect that product's scope.
+    monkeypatch.setattr(ftty, "_late_start", lambda: real_datetime.timedelta(seconds=180))
     baoti.run_check_tennis_courts()
     assert len(harness["fetches"]) == 1
     assert len(harness["published"]) == 1
 
-    # Beyond 60s skips stale catch-up runs.
-    monkeypatch.setattr(ftty, "_late_start", lambda: real_datetime.timedelta(seconds=70))
+    # Release restore / unpause catch-ups arrive minutes late and must skip.
+    monkeypatch.setattr(ftty, "_late_start", lambda: real_datetime.timedelta(seconds=301))
     baoti.run_check_tennis_courts()
     assert len(harness["fetches"]) == 1
     assert len(harness["published"]) == 1
+
+
+def test_baoti_max_start_delay_exceeds_ssh_exec_ceiling() -> None:
+    # Otherwise a natural tick queued behind the previous product looks like a catch-up,
+    # skips without publishing, and that scope gaps 12 minutes (>10m health window).
+    assert baoti.BAOTI.max_start_delay > real_datetime.timedelta(seconds=180)
 
 
 def test_fetch_baoti_proxies_filters_invalid_and_falls_back_on_error(

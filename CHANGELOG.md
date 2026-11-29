@@ -20,6 +20,13 @@ and operational changes.
 
 ### Fixed
 
+- Bao'an late-start grace is now five minutes (was 60s). With
+  `max_active_runs=1`, a natural product tick can enter `run_check` more than a
+  minute after its schedule while waiting for the previous scrape (curl 150s /
+  SSH exec 180s). The old 60s gate treated that as a catch-up, skipped without
+  publishing, and stretched that product's observation scope to 12 minutes —
+  above the Host Core 10-minute freshness window. Five minutes still skips
+  release-restore catch-ups.
 - The YDMap scraper client now shell-quotes its URL. The Pi runs the command
   through a shell, so the unquoted `&` backgrounded curl and dropped `days=2`;
   every ftty.ydmap.cn inspection asked for five days and failed with a bare 503.
