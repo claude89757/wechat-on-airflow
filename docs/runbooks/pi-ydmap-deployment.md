@@ -3,14 +3,17 @@
 The private Pi scraper serves Dashah (`dsh`, wxsports.ydmap.cn), three Futian
 venues on ftty.ydmap.cn (`xmty`, `hmg`, `lhty`), and Bao'an Tennis Center on
 bawtt.ydmap.cn (`baoti_outdoor`, `baoti_indoor`, `baoti_covered`). Each venue
-opens its own supported booking URL in its own private profile; the single
-scrape lock and the one-slot Airflow `ydmap_browser` pool serialize them. The
-Futian venues release the next day at 09:00 and show today and tomorrow, so their
-DAGs and the installer's inspections skip them before 09:00 Asia/Shanghai and
-read two dates afterwards. They share one host, which showed its slider
-challenge on the third back-to-back load during the 2026-11-26 preflight. Their
-DAGs therefore run every six minutes at odd-minute offsets 1/3/5 (one ftty page load
-every two minutes, staggered from Dashah's even-minute ticks), and one installer inspection
+opens its own supported booking URL in its own private profile. Dashah uses
+`SCRAPE_LOCK`, `DEBUG_PORT` (`9224`), and Airflow's `ydmap_browser` pool; the
+three Futian venues on ftty.ydmap.cn (`xmty`, `hmg`, `lhty`) are isolated onto
+`FTTY_SCRAPE_LOCK`, `FTTY_DEBUG_PORT` (`9226`), and Airflow's `ydmap_ftty_browser`
+pool (`slots=1`). The Futian venues release the next day at 09:00 and show today
+and tomorrow, so their DAGs and the installer's inspections skip them before
+09:00 Asia/Shanghai and read two dates afterwards. They share one host, which
+showed its slider challenge on the third back-to-back load during the 2026-11-26
+preflight. Their DAGs therefore stagger at offsets 0/1/2 (`0/1/2-59/3`: every
+three minutes per venue, one ftty page load per minute) without competing with
+Dashah (`9224`) or Bao'an (`9225`), and one installer inspection reads only one
 reads only one of them, rotating by hour. 黄木岗's training walls are scraped
 but dropped by its Airflow watcher.
 

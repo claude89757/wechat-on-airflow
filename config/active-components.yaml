@@ -240,8 +240,8 @@ active_dags:
 
   - dag_id: 香蜜体育中心网球场巡检
     file: dags/tennis_dags/sz_tennis/xmty_ydmap_watcher.py
-    schedule: "1-59/6 * * * *"
-    task_pool: ydmap_browser
+    schedule: "0-59/3 * * * *"
+    task_pool: ydmap_ftty_browser
     tasks:
       - check_tennis_courts
     variables:
@@ -266,7 +266,7 @@ active_dags:
     notifications:
       - webapp_observation
       - wechat
-    purpose: Detect Xiangmi Sports Center availability on ftty.ydmap.cn via the Raspberry Pi browser scraper every six minutes from 09:00 Asia/Shanghai, publish observations for subscriber email, and notify the shared Zacks WeChat chatrooms.
+    purpose: Detect Xiangmi Sports Center availability on ftty.ydmap.cn via an isolated Raspberry Pi Chromium debug port/lock every three minutes from 09:00 Asia/Shanghai on dedicated pool ydmap_ftty_browser, publish observations for subscriber email, and notify the shared Zacks WeChat chatrooms.
     verification:
       - dag_imports
       - recent_runs_succeed
@@ -275,8 +275,8 @@ active_dags:
 
   - dag_id: 黄木岗网球中心巡检
     file: dags/tennis_dags/sz_tennis/hmg_ydmap_watcher.py
-    schedule: "3-59/6 * * * *"
-    task_pool: ydmap_browser
+    schedule: "1-59/3 * * * *"
+    task_pool: ydmap_ftty_browser
     tasks:
       - check_tennis_courts
     variables:
@@ -301,7 +301,7 @@ active_dags:
     notifications:
       - webapp_observation
       - wechat
-    purpose: Detect Huangmugang Tennis Center (training walls excluded) availability on ftty.ydmap.cn via the Raspberry Pi browser scraper every six minutes from 09:00 Asia/Shanghai, publish observations for subscriber email, and notify the shared Zacks WeChat chatrooms.
+    purpose: Detect Huangmugang Tennis Center (training walls excluded) availability on ftty.ydmap.cn via an isolated Raspberry Pi Chromium debug port/lock every three minutes from 09:00 Asia/Shanghai on dedicated pool ydmap_ftty_browser, publish observations for subscriber email, and notify the shared Zacks WeChat chatrooms.
     verification:
       - dag_imports
       - recent_runs_succeed
@@ -310,8 +310,8 @@ active_dags:
 
   - dag_id: 莲花体育中心网球场巡检
     file: dags/tennis_dags/sz_tennis/lhty_ydmap_watcher.py
-    schedule: "5-59/6 * * * *"
-    task_pool: ydmap_browser
+    schedule: "2-59/3 * * * *"
+    task_pool: ydmap_ftty_browser
     tasks:
       - check_tennis_courts
     variables:
@@ -336,7 +336,7 @@ active_dags:
     notifications:
       - webapp_observation
       - wechat
-    purpose: Detect Lianhua Sports Center availability on ftty.ydmap.cn via the Raspberry Pi browser scraper every six minutes from 09:00 Asia/Shanghai, publish observations for subscriber email, and notify the shared Zacks WeChat chatrooms.
+    purpose: Detect Lianhua Sports Center availability on ftty.ydmap.cn via an isolated Raspberry Pi Chromium debug port/lock every three minutes from 09:00 Asia/Shanghai on dedicated pool ydmap_ftty_browser, publish observations for subscriber email, and notify the shared Zacks WeChat chatrooms.
     verification:
       - dag_imports
       - recent_runs_succeed

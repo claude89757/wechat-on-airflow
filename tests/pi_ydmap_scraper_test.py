@@ -622,6 +622,8 @@ class PiYdmapScraperTest(unittest.TestCase):
             ["baoti_covered", "baoti_indoor", "baoti_outdoor", "dsh", "hmg", "lhty", "xmty"],
         )
         self.assertTrue(body["busy"])
+        self.assertFalse(body["baoti_busy"])
+        self.assertFalse(body["ftty_busy"])
 
     def test_optional_evidence_is_collected_only_after_validated_date_refresh(self) -> None:
         diagnostic = {
@@ -1296,6 +1298,74 @@ class BaotiProxyScrapeTest(unittest.TestCase):
         self.assertFalse(att.call_args_list[1].kwargs["proxied"])
         self.assertEqual(att.call_args_list[2].kwargs["debug_port"], server.BAOTI_DEBUG_PORT)
         self.assertTrue(att.call_args_list[2].kwargs["proxied"])
+
+    def test_ftty_lock_and_debug_port_are_isolated_from_dsh_and_baoti(self) -> None:
+        responses: list[tuple[int, dict[str, object]]] = []
+
+        def fake_send(status: int, payload: dict[str, object]) -> None:
+            responses.append((status, payload))
+
+        handler = server.Handler.__new__(server.Handler)
+        handler._send_json = fake_send
+
+        # Holding FTTY_SCRAPE_LOCK blocks xmty/hmg/lhty, not dsh or baoti.
+        server.FTTY_SCRAPE_LOCK.acquire()
+        try:
+            for venue in ("xmty", "hmg", "lhty"):
+                handler.path = f"/inspect?venue={venue}&days=2"
+                with patch.object(server, "scrape_available_slots") as scrape:
+                    handler.do_GET()
+                    scrape.assert_not_called()
+            for venue in ("dsh", "baoti_outdoor"):
+                handler.path = f"/inspect?venue={venue}&days=2"
+                with patch.object(server, "scrape_available_slots", return_value={"ok": True}):
+                    handler.do_GET()
+        finally:
+            server.FTTY_SCRAPE_LOCK.release()
+        self.assertEqual([s for s, _ in responses], [429, 429, 429, 200, 200])
+        self.assertEqual(responses[0][1]["error"], "busy")
+
+        # Holding SCRAPE_LOCK blocks dsh, not ftty or baoti.
+        responses.clear()
+        server.SCRAPE_LOCK.acquire()
+        try:
+            handler.path = "/inspect?venue=dsh&days=2"
+            with patch.object(server, "scrape_available_slots") as scrape:
+                handler.do_GET()
+                scrape.assert_not_called()
+            for venue in ("hmg", "baoti_outdoor"):
+                handler.path = f"/inspect?venue={venue}&days=2"
+                with patch.object(server, "scrape_available_slots", return_value={"ok": True}):
+                    handler.do_GET()
+        finally:
+            server.SCRAPE_LOCK.release()
+        self.assertEqual([s for s, _ in responses], [429, 200, 200])
+
+        # Direct hmg uses FTTY_DEBUG_PORT with proxied=False, distinct from dsh and baoti.
+        seen_ports: list[int] = []
+
+        def fake_start(url, *, profile=None, proxy=None, debug_port=server.DEBUG_PORT):
+            seen_ports.append(debug_port)
+            return Mock(pid=1)
+
+        with (
+            patch.object(server, "_cleanup_stale_browser") as cleanup,
+            patch.object(server, "_start_chromium", side_effect=fake_start),
+            patch.object(server, "_wait_devtools") as wait_dev,
+            patch.object(server, "_attach", side_effect=RuntimeError("stop_after_attach")) as att,
+            patch.object(server, "_stop"),
+            patch.object(server.time, "sleep"),
+        ):
+            server._scrape_available_slots("dsh", 2, source_evidence=False)
+            server._scrape_available_slots("baoti_outdoor", 2, source_evidence=False, proxy=None)
+            server._scrape_available_slots("hmg", 2, source_evidence=False)
+        self.assertEqual(
+            seen_ports, [server.DEBUG_PORT, server.BAOTI_DEBUG_PORT, server.FTTY_DEBUG_PORT]
+        )
+        self.assertEqual(cleanup.call_args_list[2].kwargs["debug_port"], server.FTTY_DEBUG_PORT)
+        self.assertEqual(wait_dev.call_args_list[2].kwargs["debug_port"], server.FTTY_DEBUG_PORT)
+        self.assertEqual(att.call_args_list[2].kwargs["debug_port"], server.FTTY_DEBUG_PORT)
+        self.assertFalse(att.call_args_list[2].kwargs["proxied"])
 
     def test_scrape_retries_up_to_three_proxies_and_leaves_direct_untouched(self) -> None:
         with server._PROXY_STATE_LOCK:

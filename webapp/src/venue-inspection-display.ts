@@ -5,9 +5,9 @@ const INSPECTION_CADENCE_SECONDS: Readonly<Record<string, number>> = {
   gba: 180,
   dsh_free: 15,
   dsh: 120,
-  xmty: 360,
-  hmg: 360,
-  lhty: 360,
+  xmty: 180,
+  hmg: 180,
+  lhty: 180,
   baoti: 360,
 };
 
