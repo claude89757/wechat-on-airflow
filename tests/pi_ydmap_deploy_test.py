@@ -168,8 +168,8 @@ def test_capture_survives_dashah_source_failure(monkeypatch):
     assert request.call_count == 1
 
 
-def health():
-    return {
+def health(**overrides):
+    payload = {
         "ok": True,
         "service": "dsh_ydmap",
         "protocolVersion": 2,
@@ -177,7 +177,11 @@ def health():
         "sourceSha256": HASH,
         "venues": INSTALL.SUPPORTED_VENUES,
         "busy": False,
+        "baoti_busy": False,
+        "ftty_busy": False,
     }
+    payload.update(overrides)
+    return payload
 
 
 def observation():
@@ -448,8 +452,32 @@ def test_candidate_launcher_executes_with_its_restricted_path(monkeypatch, tmp_p
     with INSTALL.isolated_candidate(tmp_path, account, COMMIT) as port:
         assert port == 18788
     assert launches[0][:4] == [INSTALL.checked_runuser(), "-u", "pi-test", "--"]
-    assert len(cleanup) == 1 and "19224" in cleanup[0][-1]
+    # Bao'an (+1) and Futian (+2) Chromium also survive killpg; clear all three.
+    assert [argv[-1] for argv in cleanup] == [
+        rf"^/usr/lib/chromium/chromium .*--remote-debugging-port={port}( |$)"
+        for port in INSTALL.CANDIDATE_DEBUG_PORTS
+    ]
+    assert INSTALL.CANDIDATE_DEBUG_PORTS == (19224, 19225, 19226)
     assert not runtime.exists()
+
+
+def test_wait_idle_requires_baoti_and_ftty_locks_clear(monkeypatch) -> None:
+    polls = iter(
+        [
+            health(baoti_busy=True),
+            health(ftty_busy=True),
+            health(),
+            health(),
+        ]
+    )
+    sleeps: list[float] = []
+    monkeypatch.setattr(INSTALL, "request_json", lambda *a, **k: next(polls))
+    monkeypatch.setattr(INSTALL, "active_connections", lambda port: 0)
+    monkeypatch.setattr(INSTALL.time, "sleep", sleeps.append)
+    monkeypatch.setattr(INSTALL.time, "monotonic", lambda: 0)
+    INSTALL.wait_idle()
+    # Two busy samples, then the first clear sample still sleeps before the second clear returns.
+    assert len(sleeps) == 3
 
 
 def test_missing_runuser_fails_before_candidate_directory_creation(monkeypatch, tmp_path):

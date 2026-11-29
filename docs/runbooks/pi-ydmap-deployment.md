@@ -81,8 +81,11 @@ retains its fence until the lease permits safe restoration.
 Preflight stages the exact source and offline regressions below
 /opt/pi-ydmap-scraper/releases/. It verifies the source SHA256, Python syntax and
 a nonzero count of passing mock tests as the existing unprivileged service user.
-The candidate uses HTTP port 18788 and debug port 19224. The live service retains
-HTTP port 8788 and debug port 9224.
+The candidate uses HTTP port 18788 and debug port 19224 (Bao'an 19225, Futian
+19226 via the same `DEBUG_PORT+1/+2` derivation as live 9224/9225/9226). Candidate
+teardown must `pkill` all three candidate debug ports — Chromium survives
+`killpg` of the candidate server. The live service retains HTTP port 8788 and
+debug ports 9224–9226.
 
 The candidate must report protocol version 2, the exact deployment commit and
 source hash, and all seven supported keys (`baoti_covered`, `baoti_indoor`,

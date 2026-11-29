@@ -27,6 +27,10 @@ from zoneinfo import ZoneInfo
 BASE = Path("/opt/pi-ydmap-scraper")
 SERVICE_PROFILE = Path("/tmp/pi-ydmap-service-profile-v2")
 PROFILE_MARKER = b"pi-ydmap-service-profile-v2\n"
+# Candidate Chromium uses YDMAP_DEBUG_PORT=19224; Bao'an/Futian derive +1/+2.
+# Teardown must pkill all three — Chromium is start_new_session so killpg of the
+# candidate server does not reap it, and live cleanup only touches 9224–9226.
+CANDIDATE_DEBUG_PORTS = (19224, 19225, 19226)
 RUNUSER = Path("/usr/sbin/runuser")
 UNIT = "dsh-ydmap-scraper.service"
 DROPIN = Path("/etc/systemd/system/dsh-ydmap-scraper.service.d/90-managed-release.conf")
@@ -1469,7 +1473,13 @@ def wait_idle() -> None:
     idle_count = 0
     while time.monotonic() < deadline:
         health = request_json(8788, "/healthz")
-        idle = health.get("busy") is not True and active_connections(8788) == 0
+        # Dashah, Bao'an and Futian each hold a separate scrape lock after #357/#363.
+        locks_idle = (
+            health.get("busy") is not True
+            and health.get("baoti_busy") is not True
+            and health.get("ftty_busy") is not True
+        )
+        idle = locks_idle and active_connections(8788) == 0
         idle_count = idle_count + 1 if idle else 0
         if idle_count >= 2:
             return
@@ -1649,17 +1659,18 @@ def isolated_candidate(
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=5)
         if process is not None:
-            subprocess.run(
-                [
-                    "pkill",
-                    "-TERM",
-                    "-f",
-                    r"^/usr/lib/chromium/chromium .*--remote-debugging-port=19224( |$)",
-                ],
-                capture_output=True,
-                timeout=10,
-                check=False,
-            )
+            for debug_port in CANDIDATE_DEBUG_PORTS:
+                subprocess.run(
+                    [
+                        "pkill",
+                        "-TERM",
+                        "-f",
+                        rf"^/usr/lib/chromium/chromium .*--remote-debugging-port={debug_port}( |$)",
+                    ],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
         # Only this candidate's directory is removed; active and legacy profiles are untouched.
         shutil.rmtree(runtime)
 

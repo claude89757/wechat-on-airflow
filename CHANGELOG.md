@@ -20,6 +20,12 @@ and operational changes.
 
 ### Fixed
 
+- Pi YDMap candidate teardown now `pkill`s debug ports 19224–19226 (Dashah /
+  Bao'an / Futian). After Bao'an and Futian moved off the shared debug port,
+  guarded preflight/apply that mounts the live service profile could leave
+  Chromium on 19225/19226 holding SingletonLock on that profile; live cleanup
+  only clears 9225/9226, so Bao'an/Futian scrapes stayed broken until manual
+  kill. `wait_idle` now also requires `baoti_busy` and `ftty_busy` to be clear.
 - The YDMap scraper client now shell-quotes its URL. The Pi runs the command
   through a shell, so the unquoted `&` backgrounded curl and dropped `days=2`;
   every ftty.ydmap.cn inspection asked for five days and failed with a bare 503.
