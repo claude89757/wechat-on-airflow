@@ -503,18 +503,59 @@ class PosPalVenueTest(unittest.TestCase):
         self.assertEqual(headers["APPTYPE"], "1")
         self.assertEqual(headers["VERSIONINFO"], "NC|2026.10.28")
 
-    def test_empty_proxy_list_does_not_call_api_directly(self) -> None:
+    def test_try_direct_first_false_still_skips_direct_and_noop_cache_skips_set(self) -> None:
         original_post = pospal_venue.requests.post
+        set_calls: list[str] = []
+        original_set = FakeVariable.set
+
+        @classmethod  # type: ignore[misc]
+        def spy_set(cls: type[FakeVariable], key: str, value: object, **kwargs: object) -> None:
+            set_calls.append(key)
+            cls.values[key] = value
 
         def fail_if_called(*args: object, **kwargs: object) -> None:
-            raise AssertionError("PosPal API should not be called directly without a proxy")
+            raise AssertionError(
+                "PosPal API should not be called directly when try_direct_first=False"
+            )
 
+        FakeVariable.set = spy_set  # type: ignore[method-assign]
         pospal_venue.requests.post = fail_if_called
+        proxy_only = pospal_venue.PosPalVenue(
+            venue_id="test",
+            venue_name="Test",
+            store_id="1",
+            project_uid="1",
+            cache_key="k",
+            dag_id="d",
+            try_direct_first=False,
+        )
+        try:
+            pospal_venue.update_proxy_cache(pospal_venue.FSB_PROXY_CACHE_KEY, "1.2.3.4:8080", False)
+            self.assertEqual(set_calls, [])
+            with self.assertRaisesRegex(Exception, "all proxies failed"):
+                pospal_venue.get_tennis_court_availability(proxy_only, "2026-08-29", [])
+        finally:
+            FakeVariable.set = original_set  # type: ignore[method-assign]
+            pospal_venue.requests.post = original_post
+
+    def test_chain_venues_enable_direct_first_and_bound_proxy_fallback(self) -> None:
+        self.assertTrue(pospal_venue.FSB_SHENYUN.try_direct_first)
+        original_post = pospal_venue.requests.post
+        calls: list[dict[str, object]] = []
+
+        def fail_post(*args: object, **kwargs: object) -> None:
+            calls.append(dict(kwargs))
+            raise RuntimeError("boom")
+
+        pospal_venue.requests.post = fail_post  # type: ignore[assignment]
+        proxies = [f"8.8.8.{i}:8080" for i in range(1, 25)]
         try:
             with self.assertRaisesRegex(Exception, "all proxies failed"):
                 pospal_venue.get_tennis_court_availability(
-                    pospal_venue.FSB_SHENYUN, "2026-08-29", []
+                    pospal_venue.FSB_SHENYUN, "2026-08-29", proxies
                 )
+            self.assertEqual(len(calls), 1 + pospal_venue.MAX_PROXY_ATTEMPTS)
+            self.assertNotIn("proxies", calls[0])
         finally:
             pospal_venue.requests.post = original_post
 

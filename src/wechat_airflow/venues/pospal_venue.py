@@ -38,6 +38,8 @@ FFT_NOTIFICATION_BASELINE_KEY = "FFT_QIANHAI_NOTIFICATION_BASELINE"
 SWJJ_NOTIFICATION_BASELINE_KEY = "SWJJ_NOTIFICATION_BASELINE"
 LOOKAHEAD_DAYS = 3
 MAX_CACHED_PROXIES = 10
+MAX_PROXY_ATTEMPTS = 12
+INTER_DAY_SLEEP_SECONDS = 0.3
 MAX_CACHED_MESSAGES = 100
 EXCLUDED_COURT_TOKENS = ("小场", "匹克", "练习", "非标", "发球机")
 COURT_NUMBER_PATTERN = re.compile(r"^\s*(\d+)\s*号")
@@ -73,7 +75,7 @@ class PosPalVenue:
     proxy_cache_key: str = FSB_PROXY_CACHE_KEY
     excluded_court_tokens: tuple[str, ...] = EXCLUDED_COURT_TOKENS
     allowed_court_numbers: frozenset[int] | None = None
-    try_direct_first: bool = False
+    try_direct_first: bool = True
     verify_tls: bool = False
     include_user_id: bool = False
     extra_headers: tuple[tuple[str, str], ...] = ()
@@ -466,16 +468,20 @@ def update_proxy_cache(proxy_cache_key: str, proxy: str, success: bool) -> list[
     except Exception:
         cached_proxies = []
 
+    changed = False
     if success:
         if proxy not in cached_proxies:
             cached_proxies.insert(0, proxy)
             cached_proxies = cached_proxies[:MAX_CACHED_PROXIES]
+            changed = True
             print(f"添加成功代理到缓存: {proxy}")
     elif proxy in cached_proxies:
         cached_proxies.remove(proxy)
+        changed = True
         print(f"从缓存中移除失败代理: {proxy}")
 
-    Variable.set(proxy_cache_key, cached_proxies, serialize_json=True)
+    if changed:
+        Variable.set(proxy_cache_key, cached_proxies, serialize_json=True)
     return cached_proxies
 
 
@@ -550,18 +556,18 @@ def _request_availability(
 
 
 def get_tennis_court_availability(
-    venue: PosPalVenue, date: str, proxy_list: list[str]
+    venue: PosPalVenue, date: str, proxy_list: list[str] | None = None
 ) -> CourtAvailability:
     if venue.try_direct_first:
         direct_response = _request_availability(venue, date, None)
         if direct_response is not None:
-            time.sleep(1)
             return parse_availability(
                 cast(object, direct_response.json()),
                 venue.excluded_court_tokens,
                 venue.allowed_court_numbers,
             )
 
+    resolved_proxies = load_proxy_list() if proxy_list is None else proxy_list
     try:
         cached_proxies = _as_str_list(
             Variable.get(venue.proxy_cache_key, deserialize_json=True, default=[])
@@ -569,12 +575,13 @@ def get_tennis_court_availability(
     except Exception:
         cached_proxies = []
 
-    remaining_proxies = [proxy for proxy in proxy_list if proxy not in cached_proxies]
+    remaining_proxies = [proxy for proxy in resolved_proxies if proxy not in cached_proxies]
     random.shuffle(remaining_proxies)
-    all_proxies_to_try = cached_proxies + remaining_proxies
+    all_proxies_to_try = (cached_proxies + remaining_proxies)[:MAX_PROXY_ATTEMPTS]
     print(
         f"总共尝试代理数量: {len(all_proxies_to_try)} "
-        f"(缓存: {len(cached_proxies)}, 其他: {len(remaining_proxies)})"
+        f"(缓存: {min(len(cached_proxies), len(all_proxies_to_try))}, "
+        f"其他: {max(0, len(all_proxies_to_try) - len(cached_proxies))})"
     )
 
     for index, proxy in enumerate(all_proxies_to_try):
@@ -583,7 +590,6 @@ def get_tennis_court_availability(
         if candidate is None:
             continue
         update_proxy_cache(venue.proxy_cache_key, proxy, True)
-        time.sleep(1)
         return parse_availability(
             cast(object, candidate.json()),
             venue.excluded_court_tokens,
@@ -645,7 +651,7 @@ def run_check(venue: PosPalVenue) -> None:
 
     run_start_time = time.time()
     print_with_timestamp(f"start to check {venue.venue_name}网球场...")
-    proxy_list = load_proxy_list()
+    proxy_list: list[str] | None = None if venue.try_direct_first else load_proxy_list()
     up_for_send_data_list: list[NotificationCourt] = []
     webapp_slots: list[dict[str, str]] = []
     webapp_errors: list[str] = []
@@ -657,7 +663,7 @@ def run_check(venue: PosPalVenue) -> None:
             court_data = get_tennis_court_availability(venue, input_date, proxy_list)
             webapp_slots.extend(flatten_court_slots(input_date, court_data))
             print_court_data(input_date, court_data)
-            time.sleep(1)
+            time.sleep(INTER_DAY_SLEEP_SECONDS)
             up_for_send_data_list.extend(
                 filter_court_data_for_notification(venue, input_date, court_data)
             )

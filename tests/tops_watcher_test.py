@@ -1156,16 +1156,71 @@ class TopsWatcherTest(unittest.TestCase):
             ["new-proxy:8080"],
         )
 
+        set_calls = []
+        original_set = FakeVariable.set
+
+        @classmethod
+        def spy_set(cls, key, value, **kwargs):
+            set_calls.append(key)
+            cls.values[key] = value
+
+        FakeVariable.set = spy_set
+        try:
+            tops_watcher.update_proxy_cache("uncached-proxy:8080", False)
+            self.assertEqual(set_calls, [])
+        finally:
+            FakeVariable.set = original_set
+
         original_post = tops_watcher.requests.post
+        original_load_proxy = tops_watcher.load_proxy_list
 
-        def fail_if_called(*args, **kwargs):
-            raise AssertionError("TOPS API should not be called directly without a proxy")
+        class FakeDirectResponse:
+            status_code = 200
 
-        tops_watcher.requests.post = fail_if_called
+            @staticmethod
+            def json():
+                return {
+                    "successed": True,
+                    "status": "success",
+                    "result": {
+                        "validClassRooms": [{"name": "室外6号场"}],
+                        "slots": [
+                            {
+                                "classRoomName": "室外6号场",
+                                "beginDatetime": "2026-06-10 18:00:00",
+                                "endDatetime": "2026-06-10 18:59:00",
+                                "apptInfo": {"canApptOrNot": True},
+                            }
+                        ],
+                    },
+                }
+
+        tops_watcher.load_proxy_list = lambda: (_ for _ in ()).throw(
+            AssertionError("load_proxy_list should not be called when direct succeeds")
+        )
+        tops_watcher.requests.post = lambda *args, **kwargs: FakeDirectResponse()
+        try:
+            direct_result = tops_watcher.get_tennis_court_availability("2026-06-10", None)
+            self.assertEqual(direct_result, {"室外6号场": [["18:00", "19:00"]]})
+        finally:
+            tops_watcher.load_proxy_list = original_load_proxy
+            tops_watcher.requests.post = original_post
+
+        calls = []
+
+        def fail_post(*args, **kwargs):
+            calls.append(dict(kwargs))
+            raise RuntimeError("boom")
+
+        tops_watcher.requests.post = fail_post
         FakeVariable.values = {}
         try:
             with self.assertRaisesRegex(Exception, "all proxies failed"):
-                tops_watcher.get_tennis_court_availability("2026-06-10", [])
+                tops_watcher.get_tennis_court_availability(
+                    "2026-06-10", [f"8.8.8.{i}:8080" for i in range(1, 25)]
+                )
+            self.assertEqual(len(calls), 1 + tops_watcher.MAX_PROXY_ATTEMPTS)
+            self.assertNotIn("proxies", calls[0])
         finally:
             tops_watcher.requests.post = original_post
 

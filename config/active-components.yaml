@@ -75,7 +75,7 @@ active_dags:
 
   - dag_id: HTTPS可用代理巡检_ydmap
     file: dags/tennis_dags/proxy_tools/ydmap_https_proxy_watcher.py
-    schedule: "*/15 * * * *"
+    schedule: "*/30 * * * *"
     tasks:
       - check_proxies
     variables:
