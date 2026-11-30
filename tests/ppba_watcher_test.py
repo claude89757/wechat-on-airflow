@@ -182,16 +182,68 @@ class PpbaWatcherTest(unittest.TestCase):
             ["【PICKLE POP宝安网球1号澳网风 （VIP风雨馆）】星期一(08-24)空场: 19:00-20:00"],
         )
 
-    def test_empty_proxy_list_does_not_call_api_directly(self) -> None:
+    def test_direct_first_succeeds_without_proxy_and_noop_cache_update_skips_set(self) -> None:
         original_post = ppba_watcher.requests.post
+        original_load_proxy = ppba_watcher.load_proxy_list
+        set_calls: list[str] = []
+        original_set = FakeVariable.set
 
-        def fail_if_called(*args: object, **kwargs: object) -> None:
-            raise AssertionError("PPBA API should not be called directly without a proxy")
+        @classmethod  # type: ignore[misc]
+        def spy_set(cls: type[FakeVariable], key: str, value: object, **kwargs: object) -> None:
+            set_calls.append(key)
+            cls.values[key] = value
 
-        ppba_watcher.requests.post = fail_if_called
+        class FakeResp:
+            status_code = 200
+
+            @staticmethod
+            def json() -> dict[str, object]:
+                return {
+                    "successed": True,
+                    "status": "success",
+                    "result": {
+                        "validClassRooms": [{"name": "网球1号场"}],
+                        "slots": [
+                            {
+                                "classRoomName": "网球1号场",
+                                "beginDatetime": "2026-08-24 18:00:00",
+                                "endDatetime": "2026-08-24 18:59:00",
+                                "apptInfo": {"canApptOrNot": True},
+                            }
+                        ],
+                    },
+                }
+
+        FakeVariable.set = spy_set  # type: ignore[method-assign]
+        ppba_watcher.load_proxy_list = lambda: (_ for _ in ()).throw(
+            AssertionError("load_proxy_list should not be called when direct succeeds")
+        )
+        ppba_watcher.requests.post = lambda *args, **kwargs: FakeResp()  # type: ignore[assignment]
+        try:
+            ppba_watcher.update_proxy_cache("1.2.3.4:8080", False)
+            self.assertEqual(set_calls, [])
+            result = ppba_watcher.get_tennis_court_availability("2026-08-24", None)
+            self.assertEqual(result, {"网球1号场": [["18:00", "19:00"]]})
+        finally:
+            FakeVariable.set = original_set  # type: ignore[method-assign]
+            ppba_watcher.load_proxy_list = original_load_proxy
+            ppba_watcher.requests.post = original_post
+
+    def test_direct_failure_falls_back_to_bounded_proxies(self) -> None:
+        original_post = ppba_watcher.requests.post
+        calls: list[dict[str, object]] = []
+
+        def fail_post(*args: object, **kwargs: object) -> None:
+            calls.append(dict(kwargs))
+            raise RuntimeError("boom")
+
+        ppba_watcher.requests.post = fail_post  # type: ignore[assignment]
+        proxies = [f"8.8.8.{i}:8080" for i in range(1, 25)]
         try:
             with self.assertRaisesRegex(Exception, "all proxies failed"):
-                ppba_watcher.get_tennis_court_availability("2026-08-24", [])
+                ppba_watcher.get_tennis_court_availability("2026-08-24", proxies)
+            self.assertEqual(len(calls), 1 + ppba_watcher.MAX_PROXY_ATTEMPTS)
+            self.assertNotIn("proxies", calls[0])
         finally:
             ppba_watcher.requests.post = original_post
 

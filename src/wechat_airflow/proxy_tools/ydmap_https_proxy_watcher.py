@@ -13,6 +13,7 @@ import ipaddress
 import random
 import re
 import threading
+import time
 import warnings
 from datetime import datetime
 
@@ -32,8 +33,12 @@ REMOTE_FILENAME = (
 )
 BAOTI_TARGET_URL = "https://bawtt.ydmap.cn/booking/schedule/104036?salesItemId=111317"
 SOURCE_TIMEOUT_SECONDS = 15
-PROXY_CHECK_TIMEOUT_SECONDS = 8
+PROXY_CHECK_TIMEOUT_SECONDS = 6
 GITHUB_TIMEOUT_SECONDS = 15
+MAX_CANDIDATE_PROXIES = 250
+TARGET_AVAILABLE_PROXIES = 20
+MAX_CHECK_DURATION_SECONDS = 90
+MAX_WORKERS = 20
 RATE_LIMIT_OR_CHALLENGE_RE = re.compile(
     r"(?:999998|频次过快|请求过于频繁|too\s+many\s+requests|rate\s+limit|"
     r"Access\s+Verification|slide\s+to\s+verify|访问\s*验证|安全\s*验证)",
@@ -192,18 +197,29 @@ def task_check_proxies():
             seen.add(proxy)
             proxies.append(proxy)
             proxy_url_infos.setdefault(proxy, LOCAL_FILENAME)
+            if len(proxies) >= MAX_CANDIDATE_PROXIES:
+                break
     print(f"开始检查 {len(proxies)} 个代理（含现有 {len(existing_proxies)} 个复检）...")
 
     available_proxies = []
-    max_workers = 50
+    max_workers = MAX_WORKERS
     lock = threading.Lock()
+    stop_event = threading.Event()
+    deadline = time.monotonic() + MAX_CHECK_DURATION_SECONDS
 
     def check_and_process(proxy):
+        if stop_event.is_set() or time.monotonic() >= deadline:
+            return
         if check_proxy(proxy, proxy_url_infos):
             with lock:
+                if len(available_proxies) >= TARGET_AVAILABLE_PROXIES:
+                    stop_event.set()
+                    return
                 available_proxies.append(proxy)
                 now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 print(f"[{now}] 当前可用代理数量: {len(available_proxies)}")
+                if len(available_proxies) >= TARGET_AVAILABLE_PROXIES:
+                    stop_event.set()
 
     # 使用线程池并发检查代理
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:

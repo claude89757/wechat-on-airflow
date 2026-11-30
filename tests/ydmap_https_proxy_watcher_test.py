@@ -97,3 +97,34 @@ def test_update_proxy_file_prepends_new_verified_and_retains_rolling_window(
     kept = proxy_file.read_text(encoding="utf-8").splitlines()
     assert len(kept) == 30
     assert kept == updated
+
+
+def test_task_check_proxies_caps_candidates_and_stops_at_target(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    proxy_file = tmp_path / "isz_https_proxies.txt"
+    checked: list[str] = []
+    candidates = [f"8.8.{i // 250}.{i % 250 + 1}:8080" for i in range(400)]
+
+    FakeVariable.values = {}
+    monkeypatch.setattr(watcher, "Variable", FakeVariable)
+    monkeypatch.setattr(watcher, "LOCAL_FILENAME", str(proxy_file))
+    monkeypatch.setattr(watcher, "MAX_CANDIDATE_PROXIES", 60)
+    monkeypatch.setattr(watcher, "TARGET_AVAILABLE_PROXIES", 5)
+    monkeypatch.setattr(watcher, "MAX_WORKERS", 1)
+    monkeypatch.setattr(
+        watcher, "download_file", lambda: proxy_file.write_text("", encoding="utf-8")
+    )
+    monkeypatch.setattr(watcher, "generate_proxies", lambda: (candidates, {}))
+    monkeypatch.setattr(watcher, "upload_file_to_github", lambda _path: None)
+    monkeypatch.setattr(
+        watcher,
+        "check_proxy",
+        lambda proxy, _infos: (checked.append(proxy) or True),
+    )
+
+    watcher.task_check_proxies()
+
+    assert len(checked) == 5
+    saved = proxy_file.read_text(encoding="utf-8").splitlines()
+    assert len(saved) == 5

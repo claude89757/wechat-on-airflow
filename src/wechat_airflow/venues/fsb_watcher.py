@@ -33,6 +33,8 @@ PROXY_LIST_URL = (
 )
 LOOKAHEAD_DAYS = 3
 MAX_CACHED_PROXIES = 10
+MAX_PROXY_ATTEMPTS = 12
+INTER_DAY_SLEEP_SECONDS = 0.3
 MAX_CACHED_MESSAGES = 100
 
 
@@ -209,20 +211,71 @@ def update_proxy_cache(proxy: str, success: bool) -> list[str]:
     except Exception:
         cached_proxies = []
 
+    changed = False
     if success:
         if proxy not in cached_proxies:
             cached_proxies.insert(0, proxy)
             cached_proxies = cached_proxies[:MAX_CACHED_PROXIES]
+            changed = True
             print(f"添加成功代理到缓存: {proxy}")
     elif proxy in cached_proxies:
         cached_proxies.remove(proxy)
+        changed = True
         print(f"从缓存中移除失败代理: {proxy}")
 
-    Variable.set(PROXY_CACHE_KEY, cached_proxies, serialize_json=True)
+    if changed:
+        Variable.set(PROXY_CACHE_KEY, cached_proxies, serialize_json=True)
     return cached_proxies
 
 
-def get_tennis_court_availability(date: str, proxy_list: list[str]) -> CourtAvailability:
+def _request_direct_availability(
+    headers: dict[str, str], payload: dict[str, object]
+) -> object | None:
+    try:
+        candidate = requests.post(
+            API_URL,
+            headers=headers,
+            json=payload,
+            verify=False,
+            timeout=8,
+        )
+        if candidate.status_code != 200:
+            print(f"直连失败: HTTP状态码: {candidate.status_code}")
+            return None
+        json_data = cast(object, candidate.json())
+        payload_data = _as_mapping(json_data)
+        if payload_data.get("successed") is True and payload_data.get("status") == "success":
+            result_data = _as_mapping(payload_data.get("result"))
+            slots = result_data.get("slots")
+            rooms = result_data.get("validClassRooms")
+            print(
+                f"{VENUE_NAME} API返回成功 via direct: "
+                f"slots={len(slots) if isinstance(slots, list) else 0}, "
+                f"rooms={len(rooms) if isinstance(rooms, list) else 0}"
+            )
+            return json_data
+        print(f"直连失败: API返回错误: {payload_data.get('status')}")
+    except Exception as error:
+        print(f"直连异常: {error}")
+    return None
+
+
+def get_tennis_court_availability(
+    date: str, proxy_list: list[str] | None = None
+) -> CourtAvailability:
+    headers = {
+        "STOREID": STORE_ID,
+        "Content-Type": "application/json",
+    }
+    payload: dict[str, object] = {
+        "dateTime": date,
+        "projectUid": PROJECT_UID,
+    }
+    direct_json = _request_direct_availability(headers, payload)
+    if direct_json is not None:
+        return parse_availability(direct_json)
+
+    resolved_proxies = load_proxy_list() if proxy_list is None else proxy_list
     got_response = False
     response: requests.Response | None = None
     successful_proxy: str | None = None
@@ -233,22 +286,14 @@ def get_tennis_court_availability(date: str, proxy_list: list[str]) -> CourtAvai
     except Exception:
         cached_proxies = []
 
-    remaining_proxies = [proxy for proxy in proxy_list if proxy not in cached_proxies]
+    remaining_proxies = [proxy for proxy in resolved_proxies if proxy not in cached_proxies]
     random.shuffle(remaining_proxies)
-    all_proxies_to_try = cached_proxies + remaining_proxies
+    all_proxies_to_try = (cached_proxies + remaining_proxies)[:MAX_PROXY_ATTEMPTS]
     print(
         f"总共尝试代理数量: {len(all_proxies_to_try)} "
-        f"(缓存: {len(cached_proxies)}, 其他: {len(remaining_proxies)})"
+        f"(缓存: {min(len(cached_proxies), len(all_proxies_to_try))}, "
+        f"其他: {max(0, len(all_proxies_to_try) - len(cached_proxies))})"
     )
-
-    headers = {
-        "STOREID": STORE_ID,
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "dateTime": date,
-        "projectUid": PROJECT_UID,
-    }
 
     for index, proxy in enumerate(all_proxies_to_try):
         print(f"尝试第 {index + 1} 个代理: {proxy}")
@@ -279,7 +324,6 @@ def get_tennis_court_availability(date: str, proxy_list: list[str]) -> CourtAvai
                 got_response = True
                 successful_proxy = proxy
                 response = candidate
-                time.sleep(1)
                 break
             print(f"代理失败: {proxy}, API返回错误: {payload_data.get('status')}")
             update_proxy_cache(proxy, False)
@@ -347,7 +391,6 @@ def run_check_tennis_courts() -> None:
 
     run_start_time = time.time()
     print_with_timestamp(f"start to check {VENUE_NAME}网球场...")
-    proxy_list = load_proxy_list()
     up_for_send_data_list: list[NotificationCourt] = []
     webapp_slots: list[dict[str, str]] = []
     webapp_errors: list[str] = []
@@ -355,10 +398,10 @@ def run_check_tennis_courts() -> None:
         input_date = (datetime.datetime.now() + datetime.timedelta(days=index)).strftime("%Y-%m-%d")
         print(f"checking {input_date}...")
         try:
-            court_data = get_tennis_court_availability(input_date, proxy_list)
+            court_data = get_tennis_court_availability(input_date, None)
             webapp_slots.extend(flatten_court_slots(input_date, court_data))
             print_court_data(input_date, court_data)
-            time.sleep(1)
+            time.sleep(INTER_DAY_SLEEP_SECONDS)
             up_for_send_data_list.extend(filter_court_data_for_notification(input_date, court_data))
         except Exception as error:
             print(f"Error checking date {input_date}: {error}")
