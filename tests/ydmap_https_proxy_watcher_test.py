@@ -128,3 +128,90 @@ def test_task_check_proxies_caps_candidates_and_stops_at_target(
     assert len(checked) == 5
     saved = proxy_file.read_text(encoding="utf-8").splitlines()
     assert len(saved) == 5
+
+
+def test_download_file_preserves_local_list_on_http_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    proxy_file = tmp_path / "isz_https_proxies.txt"
+    existing = "36.147.78.166:443\n101.251.204.174:8080\n"
+    proxy_file.write_text(existing, encoding="utf-8")
+
+    class FakeResp:
+        status_code = 503
+        text = "unavailable"
+
+        def json(self) -> dict[str, str]:
+            return {}
+
+    FakeVariable.values = {"GIT_TOKEN": "token"}
+    monkeypatch.setattr(watcher, "Variable", FakeVariable)
+    monkeypatch.setattr(watcher, "LOCAL_FILENAME", str(proxy_file))
+    monkeypatch.setattr(watcher.requests, "get", lambda *_args, **_kwargs: FakeResp())
+
+    watcher.download_file()
+
+    assert proxy_file.read_text(encoding="utf-8") == existing
+
+
+def test_download_file_preserves_local_list_on_exception(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    proxy_file = tmp_path / "isz_https_proxies.txt"
+    existing = "36.147.78.166:443\n"
+    proxy_file.write_text(existing, encoding="utf-8")
+
+    FakeVariable.values = {"GIT_TOKEN": "token"}
+    monkeypatch.setattr(watcher, "Variable", FakeVariable)
+    monkeypatch.setattr(watcher, "LOCAL_FILENAME", str(proxy_file))
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise TimeoutError("github unreachable")
+
+    monkeypatch.setattr(watcher.requests, "get", boom)
+
+    watcher.download_file()
+
+    assert proxy_file.read_text(encoding="utf-8") == existing
+
+
+def test_download_file_creates_empty_only_when_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    proxy_file = tmp_path / "isz_https_proxies.txt"
+    assert not proxy_file.exists()
+
+    FakeVariable.values = {"GIT_TOKEN": "token"}
+    monkeypatch.setattr(watcher, "Variable", FakeVariable)
+    monkeypatch.setattr(watcher, "LOCAL_FILENAME", str(proxy_file))
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise TimeoutError("github unreachable")
+
+    monkeypatch.setattr(watcher.requests, "get", boom)
+
+    watcher.download_file()
+
+    assert proxy_file.exists()
+    assert proxy_file.read_text(encoding="utf-8") == ""
+
+
+def test_upload_file_to_github_skips_empty_proxy_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    proxy_file = tmp_path / "isz_https_proxies.txt"
+    proxy_file.write_text("\n# comment\nnot-a-proxy\n", encoding="utf-8")
+    calls: list[object] = []
+
+    FakeVariable.values = {"GIT_TOKEN": "token"}
+    monkeypatch.setattr(watcher, "Variable", FakeVariable)
+    monkeypatch.setattr(
+        watcher.requests,
+        "put",
+        lambda *_args, **_kwargs: calls.append("put") or type("R", (), {"status_code": 200, "text": ""})(),
+    )
+    monkeypatch.setattr(watcher, "get_file_sha", lambda *_args, **_kwargs: "sha")
+
+    watcher.upload_file_to_github(str(proxy_file))
+
+    assert calls == []

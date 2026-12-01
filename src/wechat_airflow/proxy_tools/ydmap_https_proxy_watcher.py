@@ -257,7 +257,8 @@ def task_check_proxies():
 
 def upload_file_to_github(filename):
     """
-    将代理文件上传到GitHub
+    将代理文件上传到GitHub。
+    空列表不上传，避免下载失败或本轮零命中时把远端共享代理池抹成空文件。
     """
     token = Variable.get("GIT_TOKEN")
 
@@ -266,6 +267,15 @@ def upload_file_to_github(filename):
     try:
         with open(filename, "rb") as file:
             content = file.read()
+
+        valid_lines = [
+            line.strip()
+            for line in content.decode("utf-8", errors="ignore").splitlines()
+            if is_valid_proxy(line.strip())
+        ]
+        if not valid_lines:
+            print("本地代理文件为空，跳过上传以免清空 GitHub 共享代理池")
+            return
 
         # 获取文件的SHA值
         sha = get_file_sha(REMOTE_FILENAME, headers)
@@ -296,9 +306,19 @@ def upload_file_to_github(filename):
         print(f"上传文件时出错: {e}")
 
 
+def _ensure_local_proxy_file_exists() -> None:
+    """Create an empty local proxy file only when it is missing; never truncate."""
+    try:
+        with open(LOCAL_FILENAME, "x") as file:
+            pass
+    except FileExistsError:
+        return
+
+
 def download_file():
     """
-    从GitHub下载代理文件，确保不覆盖现有代理
+    从GitHub下载代理文件。
+    成功时用远端内容替换本地；失败时保留已有本地列表，仅在文件缺失时创建空文件。
     """
     try:
         # 从GitHub获取文件内容
@@ -342,20 +362,14 @@ def download_file():
 
                 print(f"文件已下载并保存到 {LOCAL_FILENAME}，包含 {len(valid_proxies)} 个有效代理")
             except Exception as decode_err:
-                print(f"解码文件内容失败: {decode_err}")
-                # 创建空文件
-                with open(LOCAL_FILENAME, "w") as file:
-                    pass
+                print(f"解码文件内容失败，保留本地代理文件: {decode_err}")
+                _ensure_local_proxy_file_exists()
         else:
-            print(f"文件下载失败，创建空文件: {response.status_code}")
-            # 创建空文件
-            with open(LOCAL_FILENAME, "w") as file:
-                pass
+            print(f"文件下载失败（HTTP {response.status_code}），保留本地代理文件")
+            _ensure_local_proxy_file_exists()
     except Exception as e:
-        print(f"下载文件时出错: {e}")
-        # 确保文件存在
-        with open(LOCAL_FILENAME, "w") as file:
-            pass
+        print(f"下载文件时出错，保留本地代理文件: {e}")
+        _ensure_local_proxy_file_exists()
 
 
 def get_file_sha(url, headers):
