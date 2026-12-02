@@ -1502,6 +1502,46 @@ class BaotiProxyScrapeTest(unittest.TestCase):
         self.assertFalse(server._baoti_direct_in_cooldown())
         select_proxies.assert_not_called()
 
+    def test_baoti_proxy_scrape_uses_isolated_profile_from_direct(self) -> None:
+        """Direct captcha cookies must not ride into proxied Chromium via the product profile."""
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="pi-ydmap-test-") as directory:
+            base = Path(directory) / "service-profile"
+            seen: list[tuple[str | None, Path]] = []
+
+            def fake_start(url, *, profile=None, proxy=None, debug_port=server.DEBUG_PORT):
+                assert profile is not None
+                seen.append((proxy, Path(profile)))
+                return Mock(pid=1)
+
+            with (
+                patch.object(server, "PROFILE", base),
+                patch.object(server, "_cleanup_stale_browser"),
+                patch.object(server, "_start_chromium", side_effect=fake_start),
+                patch.object(server, "_wait_devtools"),
+                patch.object(server, "_attach", side_effect=RuntimeError("stop_after_attach")),
+                patch.object(server, "_stop"),
+                patch.object(server.time, "sleep"),
+            ):
+                server._scrape_available_slots(
+                    "baoti_outdoor", 2, source_evidence=False, proxy=None
+                )
+                server._scrape_available_slots(
+                    "baoti_outdoor",
+                    2,
+                    source_evidence=False,
+                    proxy="36.147.78.166:443",
+                )
+
+            self.assertEqual(len(seen), 2)
+            direct_proxy, direct_profile = seen[0]
+            proxied_proxy, proxied_profile = seen[1]
+            self.assertIsNone(direct_proxy)
+            self.assertEqual(proxied_proxy, "36.147.78.166:443")
+            self.assertEqual(direct_profile, base / "baoti_outdoor-main")
+            self.assertEqual(proxied_profile, base / "baoti_outdoor-main-proxy")
+            self.assertNotEqual(direct_profile, proxied_profile)
+            self.assertTrue(proxied_profile.is_relative_to(base))
+
     def test_baoti_select_date_tab_uses_pointer_actions_and_checks_occlusion(self) -> None:
         driver = Mock()
         recorded: list[tuple[str, object]] = []

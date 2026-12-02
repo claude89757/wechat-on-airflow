@@ -1653,7 +1653,15 @@ def _scrape_available_slots(
             # A fixed private profile belongs to this product across polls.
             # Each source opens its supported URL natively, like Dashah;
             # no cross-product browser/app state or product-tab click is reused.
-            profile = PROFILE / f"{venue}-{key or 'main'}"
+            # Proxied baoti scrapes must not reuse the direct profile: a direct
+            # captcha/rate-limit flushes WAF cookies into that directory, and
+            # the 30-minute direct cooldown then routes every retry through the
+            # same poisoned profile, so good isz proxies also see captcha and
+            # burn PROXY_CHALLENGE_COOLDOWN_SECONDS.
+            product_key = key or "main"
+            profile = PROFILE / (
+                f"{venue}-{product_key}-proxy" if proxy is not None else f"{venue}-{product_key}"
+            )
             debug_port = (
                 BAOTI_DEBUG_PORT
                 if venue in BAOTI_VENUES
