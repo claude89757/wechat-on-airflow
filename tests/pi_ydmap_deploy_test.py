@@ -1613,11 +1613,19 @@ def test_quiesced_preflight_guard_restores_flags_and_retains_source_evidence(mon
 
 
 @pytest.mark.parametrize(
-    "code", ["ReadTimeoutError", "MaxRetryError", "ProtocolError", "date_tab_not_found"]
+    "code",
+    [
+        "ReadTimeoutError",
+        "MaxRetryError",
+        "ProtocolError",
+        "date_tab_not_found",
+        "date_tab_occluded",
+    ],
 )
 def test_source_transport_errors_survive_repeated_sanitization(code):
     assert INSTALL.safe_source_failure(INSTALL.safe_source_failure(code)) == code
     assert INSTALL.safe_source_failure("date_tab_not_found:2026-11-01") == "date_tab_not_found"
+    assert INSTALL.safe_source_failure("date_tab_occluded:2026-12-04") == "date_tab_occluded"
     assert INSTALL.safe_source_failure("ReadTimeoutError private-cookie") is None
 
 

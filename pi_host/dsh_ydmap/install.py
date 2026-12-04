@@ -179,6 +179,7 @@ SOURCE_FAILURES = {
     "refresh_date_unavailable",
     "requested_date_unavailable",
     "date_tab_not_found",
+    "date_tab_occluded",
     "TimeoutError",
     "TimeoutException",
     "WebDriverException",
@@ -398,6 +399,8 @@ def safe_source_failure(value: object) -> str | None:
         return None
     if re.fullmatch(r"date_tab_not_found:\d{4}-\d{2}-\d{2}", value):
         return "date_tab_not_found"
+    if re.fullmatch(r"date_tab_occluded:\d{4}-\d{2}-\d{2}", value):
+        return "date_tab_occluded"
     return value if value in SOURCE_FAILURES else None
 
 

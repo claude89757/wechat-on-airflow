@@ -1739,7 +1739,33 @@ def _scrape_available_slots(
                     )
                 select_error = _select_date_tab(driver, venue, booking_iso)
                 if select_error is not None:
-                    return _stop_with_error(error=select_error, venue=venue)
+                    # Baoti's pointer path refuses to click through overlays
+                    # (especially WAF masks). Without captcha=True the
+                    # direct-first breaker treats occlusion as a transient
+                    # miss and never cools down or falls back to isz proxies.
+                    captcha = False
+                    if venue in BAOTI_VENUES and select_error.startswith(
+                        "date_tab_occluded:"
+                    ):
+                        probe = _extract_day(driver)
+                        access_error = probe.get("accessError")
+                        if probe.get("captcha") or access_error == "captcha":
+                            return _stop_with_error(
+                                error="captcha",
+                                venue=venue,
+                                payload=probe,
+                                captcha=True,
+                            )
+                        if access_error == "rate_limited":
+                            return _stop_with_error(
+                                error="rate_limited",
+                                venue=venue,
+                                payload=probe,
+                            )
+                        captcha = True
+                    return _stop_with_error(
+                        error=select_error, venue=venue, captcha=captcha
+                    )
                 previous = payload
                 phase = "refreshed_schedule"
                 payload = _wait_for_schedule(
@@ -1892,8 +1918,11 @@ def scrape_available_slots(
         if direct_result.get("ok") is True:
             direct_result.setdefault("diagnostics", {})["transport"] = "direct"
             return direct_result
+        direct_error = str(direct_result.get("error") or "")
         is_direct_challenge = (
-            bool(direct_result.get("captcha")) or direct_result.get("error") == "rate_limited"
+            bool(direct_result.get("captcha"))
+            or direct_error == "rate_limited"
+            or direct_error.startswith("date_tab_occluded:")
         )
         if not is_direct_challenge:
             direct_result.setdefault("diagnostics", {})["transport"] = "direct"

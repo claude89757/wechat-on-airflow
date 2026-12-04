@@ -1502,6 +1502,44 @@ class BaotiProxyScrapeTest(unittest.TestCase):
         self.assertFalse(server._baoti_direct_in_cooldown())
         select_proxies.assert_not_called()
 
+    def test_baoti_date_tab_occluded_trips_direct_cooldown_and_falls_back(self) -> None:
+        with server._PROXY_STATE_LOCK:
+            server._STICKY_PROXY = None
+            server._PROXY_COOLDOWNS.clear()
+            server._BAOTI_DIRECT_COOLDOWN_UNTIL = 0.0
+        attempts: list[str | None] = []
+
+        def fake_scrape(
+            venue, days, *, source_evidence, runtime=None, proxy=None, budget_seconds=135
+        ):
+            attempts.append(proxy)
+            if proxy is None:
+                return server._stop_with_error(
+                    error="date_tab_occluded:2026-12-04",
+                    venue=venue,
+                    captcha=True,
+                )
+            return {"schema_version": 2, "ok": True, "captcha": False, "venue": venue, "days": []}
+
+        try:
+            with (
+                patch.object(
+                    server, "_select_working_proxies", return_value=["36.147.78.166:443"]
+                ) as select_proxies,
+                patch.object(server, "_scrape_available_slots", side_effect=fake_scrape),
+            ):
+                result = server.scrape_available_slots(
+                    "baoti_outdoor", 2, proxies=["36.147.78.166:443"]
+                )
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["diagnostics"]["transport"], "proxy")
+            self.assertEqual(attempts, [None, "36.147.78.166:443"])
+            self.assertTrue(server._baoti_direct_in_cooldown())
+            select_proxies.assert_called_once()
+        finally:
+            with server._PROXY_STATE_LOCK:
+                server._BAOTI_DIRECT_COOLDOWN_UNTIL = 0.0
+
     def test_baoti_select_date_tab_uses_pointer_actions_and_checks_occlusion(self) -> None:
         driver = Mock()
         recorded: list[tuple[str, object]] = []
