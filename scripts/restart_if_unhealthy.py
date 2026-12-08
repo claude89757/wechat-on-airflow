@@ -4,6 +4,11 @@
 Docker's unless-stopped policy restarts a container only after its main process
 exits. A single uvicorn worker or triggerer can stay alive while no longer
 serving, and the healthcheck then remains unhealthy until someone intervenes.
+
+The failure counter lives under ``/tmp`` on the container writable layer, so it
+survives Docker restarting the *same* container. Clear it when deciding to kill
+PID 1; otherwise the first failed probe during the next start_period would
+immediately kill again and crash-loop the service.
 """
 
 from __future__ import annotations
@@ -161,12 +166,16 @@ def main(argv: list[str] | None = None) -> int:
                     except OSError:
                         pass
         return 0
-    state_path.write_text(f"{count}\n", encoding="utf-8")
     if action == "restart":
+        # Drop the persisted streak before SIGTERM so the replacement process
+        # gets a fresh FAILURE_LIMIT window (Docker keeps /tmp across restart).
+        state_path.unlink(missing_ok=True)
         try:
             os.kill(args.pid, signal.SIGTERM)
         except OSError:
             return 1
+        return 1
+    state_path.write_text(f"{count}\n", encoding="utf-8")
     return 1
 
 

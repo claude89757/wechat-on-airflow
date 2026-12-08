@@ -14,7 +14,10 @@ CST startup log and remained process-alive: Docker reported `running` and
 not replace that process. The triggerer can wedge the same way after PostgreSQL
 closes its connection. The healthcheck now records consecutive failures and,
 on the fifth, terminates PID 1 so the existing restart policy replaces the
-container. That behavior is in the image and Compose file, so it starts with
+container. The failure counter under `/tmp` is cleared at that kill so the
+replacement process still gets a full five-failure window (Docker keeps the
+same writable layer, including `/tmp`, across `unless-stopped` restarts).
+That behavior is in the image and Compose file, so it starts with
 the next Airflow deploy. Until then, recover a wedged process with protected
 `service_recover`.
 

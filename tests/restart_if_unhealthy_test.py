@@ -34,6 +34,7 @@ def test_success_resets_the_failure_count():
 
 def test_script_stops_only_the_requested_process(tmp_path: Path):
     target = subprocess.Popen(["sleep", "30"])
+    state = tmp_path / "airflow-unhealthy-api-server"
     try:
         first = subprocess.run(
             [
@@ -54,7 +55,7 @@ def test_script_stops_only_the_requested_process(tmp_path: Path):
         )
         assert first.returncode == 1
         assert target.poll() is None
-        assert (tmp_path / "airflow-unhealthy-api-server").read_text(encoding="utf-8") == "1\n"
+        assert state.read_text(encoding="utf-8") == "1\n"
 
         second = subprocess.run(
             [
@@ -75,10 +76,72 @@ def test_script_stops_only_the_requested_process(tmp_path: Path):
         )
         assert second.returncode == 1
         assert target.wait(timeout=5) != 0
+        # Restart clears the streak so Docker's same-container /tmp reuse cannot
+        # immediately re-kill during the next start_period.
+        assert not state.exists()
     finally:
         if target.poll() is None:
             target.kill()
             target.wait(timeout=5)
+
+
+def test_restart_clears_persisted_count_so_replacement_gets_fresh_window(tmp_path: Path):
+    """Simulate Docker keeping /tmp after unless-stopped replaces PID 1."""
+    state = tmp_path / "airflow-unhealthy-api-server"
+    state.write_text("5\n", encoding="utf-8")
+    first_target = subprocess.Popen(["sleep", "30"])
+    try:
+        kill = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--name",
+                "api-server",
+                "--state-dir",
+                str(tmp_path),
+                "--pid",
+                str(first_target.pid),
+                "--limit",
+                "5",
+                "--",
+                "false",
+            ],
+            check=False,
+        )
+        assert kill.returncode == 1
+        assert first_target.wait(timeout=5) != 0
+        assert not state.exists()
+    finally:
+        if first_target.poll() is None:
+            first_target.kill()
+            first_target.wait(timeout=5)
+
+    replacement = subprocess.Popen(["sleep", "30"])
+    try:
+        boot_probe = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--name",
+                "api-server",
+                "--state-dir",
+                str(tmp_path),
+                "--pid",
+                str(replacement.pid),
+                "--limit",
+                "5",
+                "--",
+                "false",
+            ],
+            check=False,
+        )
+        assert boot_probe.returncode == 1
+        assert replacement.poll() is None
+        assert state.read_text(encoding="utf-8") == "1\n"
+    finally:
+        if replacement.poll() is None:
+            replacement.kill()
+            replacement.wait(timeout=5)
 
 
 def test_compose_restarts_wedged_api_and_triggerer_processes():
