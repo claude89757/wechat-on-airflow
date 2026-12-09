@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import random
 import time
+from collections.abc import Callable
 from typing import TypedDict, cast
 
 import requests
@@ -261,7 +262,10 @@ def _request_direct_availability(
 
 
 def get_tennis_court_availability(
-    date: str, proxy_list: list[str] | None = None
+    date: str,
+    proxy_list: list[str] | None = None,
+    *,
+    proxy_loader: Callable[[], list[str]] | None = None,
 ) -> CourtAvailability:
     headers = {
         "STOREID": STORE_ID,
@@ -275,7 +279,12 @@ def get_tennis_court_availability(
     if direct_json is not None:
         return parse_availability(direct_json)
 
-    resolved_proxies = load_proxy_list() if proxy_list is None else proxy_list
+    if proxy_list is not None:
+        resolved_proxies = proxy_list
+    elif proxy_loader is not None:
+        resolved_proxies = proxy_loader()
+    else:
+        resolved_proxies = load_proxy_list()
     got_response = False
     response: requests.Response | None = None
     successful_proxy: str | None = None
@@ -391,6 +400,14 @@ def run_check_tennis_courts() -> None:
 
     run_start_time = time.time()
     print_with_timestamp(f"start to check {VENUE_NAME}网球场...")
+    loaded_proxies: list[str] | None = None
+
+    def proxy_loader() -> list[str]:
+        nonlocal loaded_proxies
+        if loaded_proxies is None:
+            loaded_proxies = load_proxy_list()
+        return loaded_proxies
+
     up_for_send_data_list: list[NotificationCourt] = []
     webapp_slots: list[dict[str, str]] = []
     webapp_errors: list[str] = []
@@ -398,7 +415,9 @@ def run_check_tennis_courts() -> None:
         input_date = (datetime.datetime.now() + datetime.timedelta(days=index)).strftime("%Y-%m-%d")
         print(f"checking {input_date}...")
         try:
-            court_data = get_tennis_court_availability(input_date, None)
+            court_data = get_tennis_court_availability(
+                input_date, loaded_proxies, proxy_loader=proxy_loader
+            )
             webapp_slots.extend(flatten_court_slots(input_date, court_data))
             print_court_data(input_date, court_data)
             time.sleep(INTER_DAY_SLEEP_SECONDS)

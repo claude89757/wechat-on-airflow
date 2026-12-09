@@ -344,7 +344,7 @@ class PosPalVenueTest(unittest.TestCase):
             timedelta = original_datetime.timedelta
 
         def fake_get_availability(
-            venue: object, date: str, proxy_list: list[str]
+            venue: object, date: str, proxy_list: list[str] | None = None, **_kwargs: object
         ) -> dict[str, list[list[str]]]:
             # The store publishes three days; later days return no rooms.
             if date <= "2026-11-09":
@@ -392,7 +392,7 @@ class PosPalVenueTest(unittest.TestCase):
             time = original_datetime.time
             timedelta = original_datetime.timedelta
 
-        def fake_get_availability(venue: object, date: str, proxy_list: list[str]) -> object:
+        def fake_get_availability(venue: object, date: str, proxy_list: list[str] | None = None, **_kwargs: object) -> object:
             raise pospal_venue.PosPalEmptyInventoryError(f"empty {date}")
 
         captured: dict[str, object] = {}
@@ -559,6 +559,84 @@ class PosPalVenueTest(unittest.TestCase):
         finally:
             pospal_venue.requests.post = original_post
 
+    def test_swjj_proxy_attempts_fit_freshness_budget(self) -> None:
+        # 7-day lookahead at 8s timeouts must stay under the 10-minute freshness SLO
+        # even when every direct + proxy attempt hits the full request timeout.
+        self.assertEqual(pospal_venue.proxy_attempt_limit(3), pospal_venue.MAX_PROXY_ATTEMPTS)
+        swjj_limit = pospal_venue.proxy_attempt_limit(pospal_venue.SWJJ.lookahead_days)
+        self.assertLessEqual(swjj_limit, pospal_venue.MAX_PROXY_ATTEMPTS)
+        worst_case_seconds = pospal_venue.SWJJ.lookahead_days * (
+            pospal_venue.PROXY_REQUEST_TIMEOUT_SECONDS
+            + swjj_limit * pospal_venue.PROXY_REQUEST_TIMEOUT_SECONDS
+        )
+        self.assertLessEqual(worst_case_seconds, pospal_venue.FRESHNESS_BUDGET_SECONDS)
+
+        original_post = pospal_venue.requests.post
+        calls: list[dict[str, object]] = []
+
+        def fail_post(*args: object, **kwargs: object) -> None:
+            calls.append(dict(kwargs))
+            raise RuntimeError("boom")
+
+        pospal_venue.requests.post = fail_post  # type: ignore[assignment]
+        proxies = [f"8.8.8.{i}:8080" for i in range(1, 25)]
+        try:
+            with self.assertRaisesRegex(Exception, "all proxies failed"):
+                pospal_venue.get_tennis_court_availability(pospal_venue.SWJJ, "2026-11-07", proxies)
+            self.assertEqual(len(calls), 1 + swjj_limit)
+        finally:
+            pospal_venue.requests.post = original_post
+
+    def test_run_check_loads_proxy_list_once_across_fallback_days(self) -> None:
+        original_load_proxy = pospal_venue.load_proxy_list
+        original_get_availability = pospal_venue.get_tennis_court_availability
+        original_publish = pospal_venue.publish_venue_observation
+        original_datetime = pospal_venue.datetime
+        original_sleep = pospal_venue.time.sleep
+        load_calls = 0
+
+        class FixedDatetime(original_datetime.datetime):
+            @classmethod
+            def now(cls, tz: object = None) -> FixedDatetime:
+                return cls(2026, 11, 7, 13, 0, 0)
+
+        class FixedDatetimeModule:
+            datetime = FixedDatetime
+            time = original_datetime.time
+            timedelta = original_datetime.timedelta
+
+        def counting_loader() -> list[str]:
+            nonlocal load_calls
+            load_calls += 1
+            return [f"9.9.9.{load_calls}:8080"]
+
+        def fake_get(
+            venue: object,
+            date: str,
+            proxy_list: list[str] | None = None,
+            *,
+            proxy_loader: object = None,
+        ) -> dict[str, list[list[str]]]:
+            if proxy_list is None and callable(proxy_loader):
+                proxy_loader()
+            raise Exception("all proxies failed")
+
+        pospal_venue.load_proxy_list = counting_loader
+        pospal_venue.get_tennis_court_availability = fake_get  # type: ignore[assignment]
+        pospal_venue.publish_venue_observation = lambda *a, **k: {"success": True}
+        pospal_venue.datetime = FixedDatetimeModule
+        pospal_venue.time.sleep = lambda *_args, **_kwargs: None
+        try:
+            swjj_watcher.run_check_tennis_courts()
+        finally:
+            pospal_venue.load_proxy_list = original_load_proxy
+            pospal_venue.get_tennis_court_availability = original_get_availability
+            pospal_venue.publish_venue_observation = original_publish
+            pospal_venue.datetime = original_datetime
+            pospal_venue.time.sleep = original_sleep
+
+        self.assertEqual(load_calls, 1)
+
     def test_notification_filter_drops_small_pickleball_and_practice_courts(self) -> None:
         filtered = pospal_venue.filter_court_data_for_notification(
             pospal_venue.FSB_SHEKOU,
@@ -626,7 +704,7 @@ class PosPalVenueTest(unittest.TestCase):
             timedelta = original_datetime.timedelta
 
         def fake_get_availability(
-            venue: object, date: str, proxy_list: list[str]
+            venue: object, date: str, proxy_list: list[str] | None = None, **_kwargs: object
         ) -> dict[str, list[list[str]]]:
             self.assertEqual(venue, pospal_venue.FFT_QIANHAI)
             if date == "2026-08-30":
@@ -687,7 +765,7 @@ class PosPalVenueTest(unittest.TestCase):
         requested_dates: list[str] = []
 
         def fake_get_availability(
-            venue: object, date: str, proxy_list: list[str]
+            venue: object, date: str, proxy_list: list[str] | None = None, **_kwargs: object
         ) -> dict[str, list[list[str]]]:
             self.assertEqual(venue, pospal_venue.SWJJ)
             requested_dates.append(date)
@@ -753,7 +831,7 @@ class PosPalVenueTest(unittest.TestCase):
             timedelta = original_datetime.timedelta
 
         def fake_get_availability(
-            venue: object, date: str, proxy_list: list[str]
+            venue: object, date: str, proxy_list: list[str] | None = None, **_kwargs: object
         ) -> dict[str, list[list[str]]]:
             self.assertEqual(venue, pospal_venue.FSB_SHENYUN)
             if date == "2026-08-29":

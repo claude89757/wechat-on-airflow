@@ -265,7 +265,7 @@ class PpbaWatcherTest(unittest.TestCase):
             time = original_datetime.time
             timedelta = original_datetime.timedelta
 
-        def fake_get_availability(date: str, proxy_list: list[str]) -> dict[str, list[list[str]]]:
+        def fake_get_availability(date: str, proxy_list: list[str] | None = None, **_kwargs: object) -> dict[str, list[list[str]]]:
             if date == "2026-08-23":
                 return {"网球3号法网风 （VIP风雨馆）": [["16:00", "18:00"]]}
             return {}

@@ -6,6 +6,7 @@ import datetime
 import random
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TypedDict, cast
 
@@ -39,10 +40,30 @@ SWJJ_NOTIFICATION_BASELINE_KEY = "SWJJ_NOTIFICATION_BASELINE"
 LOOKAHEAD_DAYS = 3
 MAX_CACHED_PROXIES = 10
 MAX_PROXY_ATTEMPTS = 12
+# Worst-case direct+proxy timeouts must finish under the 10-minute dagrun_timeout
+# and leave margin for the 10-minute venue freshness SLO. Request timeout is 8s.
+PROXY_REQUEST_TIMEOUT_SECONDS = 8
+FRESHNESS_BUDGET_SECONDS = 480
 INTER_DAY_SLEEP_SECONDS = 0.3
 MAX_CACHED_MESSAGES = 100
 EXCLUDED_COURT_TOKENS = ("小场", "匹克", "练习", "非标", "发球机")
 COURT_NUMBER_PATTERN = re.compile(r"^\s*(\d+)\s*号")
+
+
+def proxy_attempt_limit(lookahead_days: int) -> int:
+    """Bound proxy tries so a full timeout sweep stays inside the freshness budget.
+
+    Per day cost is one direct attempt plus N proxy attempts at
+    ``PROXY_REQUEST_TIMEOUT_SECONDS`` each. For ``lookahead_days`` D:
+    ``D * (8 + 8*N) <= FRESHNESS_BUDGET_SECONDS``.
+    """
+    if lookahead_days <= 0:
+        return MAX_PROXY_ATTEMPTS
+    max_for_budget = max(
+        1,
+        int(FRESHNESS_BUDGET_SECONDS / (PROXY_REQUEST_TIMEOUT_SECONDS * lookahead_days) - 1),
+    )
+    return min(MAX_PROXY_ATTEMPTS, max_for_budget)
 
 
 class NotificationCourt(TypedDict):
@@ -510,7 +531,7 @@ def _request_availability(
                 headers=headers,
                 json=payload,
                 verify=venue.verify_tls,
-                timeout=8,
+                timeout=PROXY_REQUEST_TIMEOUT_SECONDS,
             )
         else:
             candidate = requests.post(
@@ -519,7 +540,7 @@ def _request_availability(
                 json=payload,
                 proxies={"https": proxy},
                 verify=venue.verify_tls,
-                timeout=8,
+                timeout=PROXY_REQUEST_TIMEOUT_SECONDS,
             )
         if candidate.status_code != 200:
             print(f"请求失败: {target_name}, HTTP状态码: {candidate.status_code}")
@@ -556,7 +577,11 @@ def _request_availability(
 
 
 def get_tennis_court_availability(
-    venue: PosPalVenue, date: str, proxy_list: list[str] | None = None
+    venue: PosPalVenue,
+    date: str,
+    proxy_list: list[str] | None = None,
+    *,
+    proxy_loader: Callable[[], list[str]] | None = None,
 ) -> CourtAvailability:
     if venue.try_direct_first:
         direct_response = _request_availability(venue, date, None)
@@ -567,7 +592,12 @@ def get_tennis_court_availability(
                 venue.allowed_court_numbers,
             )
 
-    resolved_proxies = load_proxy_list() if proxy_list is None else proxy_list
+    if proxy_list is not None:
+        resolved_proxies = proxy_list
+    elif proxy_loader is not None:
+        resolved_proxies = proxy_loader()
+    else:
+        resolved_proxies = load_proxy_list()
     try:
         cached_proxies = _as_str_list(
             Variable.get(venue.proxy_cache_key, deserialize_json=True, default=[])
@@ -577,11 +607,13 @@ def get_tennis_court_availability(
 
     remaining_proxies = [proxy for proxy in resolved_proxies if proxy not in cached_proxies]
     random.shuffle(remaining_proxies)
-    all_proxies_to_try = (cached_proxies + remaining_proxies)[:MAX_PROXY_ATTEMPTS]
+    attempt_limit = proxy_attempt_limit(venue.lookahead_days)
+    all_proxies_to_try = (cached_proxies + remaining_proxies)[:attempt_limit]
     print(
         f"总共尝试代理数量: {len(all_proxies_to_try)} "
         f"(缓存: {min(len(cached_proxies), len(all_proxies_to_try))}, "
-        f"其他: {max(0, len(all_proxies_to_try) - len(cached_proxies))})"
+        f"其他: {max(0, len(all_proxies_to_try) - len(cached_proxies))}, "
+        f"上限: {attempt_limit})"
     )
 
     for index, proxy in enumerate(all_proxies_to_try):
@@ -651,7 +683,16 @@ def run_check(venue: PosPalVenue) -> None:
 
     run_start_time = time.time()
     print_with_timestamp(f"start to check {venue.venue_name}网球场...")
-    proxy_list: list[str] | None = None if venue.try_direct_first else load_proxy_list()
+    # Direct-first venues load the proxy list lazily once on first fallback so a
+    # multi-day sweep cannot re-download the list (and its 10s timeout) per day.
+    loaded_proxies: list[str] | None = None if venue.try_direct_first else load_proxy_list()
+
+    def proxy_loader() -> list[str]:
+        nonlocal loaded_proxies
+        if loaded_proxies is None:
+            loaded_proxies = load_proxy_list()
+        return loaded_proxies
+
     up_for_send_data_list: list[NotificationCourt] = []
     webapp_slots: list[dict[str, str]] = []
     webapp_errors: list[str] = []
@@ -660,7 +701,12 @@ def run_check(venue: PosPalVenue) -> None:
         input_date = (datetime.datetime.now() + datetime.timedelta(days=index)).strftime("%Y-%m-%d")
         print(f"checking {input_date}...")
         try:
-            court_data = get_tennis_court_availability(venue, input_date, proxy_list)
+            court_data = get_tennis_court_availability(
+                venue,
+                input_date,
+                loaded_proxies,
+                proxy_loader=proxy_loader if venue.try_direct_first else None,
+            )
             webapp_slots.extend(flatten_court_slots(input_date, court_data))
             print_court_data(input_date, court_data)
             time.sleep(INTER_DAY_SLEEP_SECONDS)

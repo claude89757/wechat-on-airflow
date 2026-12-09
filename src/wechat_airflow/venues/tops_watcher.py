@@ -10,6 +10,7 @@
 import datetime
 import random
 import time
+from collections.abc import Callable
 
 import requests
 import urllib3
@@ -289,7 +290,10 @@ def _request_direct_availability(headers: dict[str, str], payload: dict[str, str
 
 
 def get_tennis_court_availability(
-    date: str, proxy_list: list | None = None
+    date: str,
+    proxy_list: list | None = None,
+    *,
+    proxy_loader: Callable[[], list[str]] | None = None,
 ) -> dict[str, list[list[str]]]:
     """
     调用 TOPS API 获取场地可用情况（直连优先，失败时降级到有界代理）。
@@ -297,6 +301,7 @@ def get_tennis_court_availability(
     Args:
         date: 日期字符串，格式 YYYY-MM-DD
         proxy_list: 代理列表（可选，仅直连失败时按需加载）
+        proxy_loader: 惰性加载器；同一巡检内只拉取一次代理列表
 
     Returns:
         {"风雨棚1号场": [["09:00", "10:00"], ...], ...}
@@ -313,7 +318,12 @@ def get_tennis_court_availability(
     if direct_json is not None:
         return parse_tops_availability(direct_json)
 
-    resolved_proxies = load_proxy_list() if proxy_list is None else proxy_list
+    if proxy_list is not None:
+        resolved_proxies = proxy_list
+    elif proxy_loader is not None:
+        resolved_proxies = proxy_loader()
+    else:
+        resolved_proxies = load_proxy_list()
     got_response = False
     response = None
     successful_proxy = None
@@ -441,7 +451,15 @@ def run_check_tennis_courts():
     run_start_time = time.time()
     print_with_timestamp("start to check TOPS科技园网球场...")
 
-    # 查询空闲的球场信息 - 未来3天（直连优先，按需降级代理）
+    # 查询空闲的球场信息 - 未来3天（直连优先，按需降级代理；同一次巡检只拉一次列表）
+    loaded_proxies: list[str] | None = None
+
+    def proxy_loader() -> list[str]:
+        nonlocal loaded_proxies
+        if loaded_proxies is None:
+            loaded_proxies = load_proxy_list()
+        return loaded_proxies
+
     up_for_send_data_list = []
     webapp_slots = []
     webapp_errors = []
@@ -449,7 +467,9 @@ def run_check_tennis_courts():
         input_date = (datetime.datetime.now() + datetime.timedelta(days=index)).strftime("%Y-%m-%d")
         print(f"checking {input_date}...")
         try:
-            court_data = get_tennis_court_availability(input_date, None)
+            court_data = get_tennis_court_availability(
+                input_date, loaded_proxies, proxy_loader=proxy_loader
+            )
             webapp_slots.extend(flatten_court_slots(input_date, court_data))
             print_court_data(input_date, court_data)
             time.sleep(INTER_DAY_SLEEP_SECONDS)

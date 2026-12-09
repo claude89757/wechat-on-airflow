@@ -1244,7 +1244,7 @@ class TopsWatcherTest(unittest.TestCase):
             time = original_datetime.time
             timedelta = original_datetime.timedelta
 
-        def fake_get_availability(date, proxy_list):
+        def fake_get_availability(date, proxy_list=None, **_kwargs):
             if date == "2026-07-11":
                 return {"室外6号场": [["07:00", "17:00"]]}
             return {}
