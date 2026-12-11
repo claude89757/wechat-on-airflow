@@ -1,0 +1,801 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0AE399B8E4E1D779BE24D75E /* M2Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37771F9F35B46561CD4240B1 /* M2Models.swift */; };
+		0F0E69CCF47E63B8E351146A /* VenueDetailSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B47C487EB7DDD95D0C739C /* VenueDetailSheet.swift */; };
+		20B4AA672744C7244F9073BD /* WidgetSummaryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BDA0C11640EAFA98890CFD0 /* WidgetSummaryModels.swift */; };
+		22A5C31BE80597975C03F49E /* tennis_pop.caf in Resources */ = {isa = PBXBuildFile; fileRef = 661914C853386E24F930B964 /* tennis_pop.caf */; };
+		2A1C945BABBFD3A4A79C58FC /* AppleSignInCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 790891FFAB787F7A3151B7A0 /* AppleSignInCard.swift */; };
+		2DD97D80300DEE1424C8EF8A /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D853B3A894927B1FB88AF97D /* KeychainStore.swift */; };
+		2E087DD87C62606EA9142754 /* ZacksTennisApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 009664D29BAC1FCBBE9E8AA6 /* ZacksTennisApp.swift */; };
+		2EC51A643E4F07496980D627 /* AccountTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 065BDB3AD1FD448D8915833F /* AccountTabView.swift */; };
+		3158FD86632264ACDF95E22F /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = D0191C867EAC6607F2A2C9A2 /* PrivacyInfo.xcprivacy */; };
+		31CE1D8414F16272E3A56980 /* AppConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A82FAB7DF8A30F67D83C5E9 /* AppConfig.swift */; };
+		32A32C90AB41BC876FAA9833 /* LuluStatusCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 102E01BF085AB02BC89845D9 /* LuluStatusCard.swift */; };
+		42C4CE549BE3CE32F240807D /* CourtsTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7D2B6055146005573D96F29 /* CourtsTabView.swift */; };
+		4991465710CD11E538A37757 /* AppleSignInManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2757A5FD65E779239FB63DD3 /* AppleSignInManager.swift */; };
+		4ABEAF82BBE1EF513263D992 /* AuthAndPushTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E40F84B252104C3CADEBBFA /* AuthAndPushTests.swift */; };
+		50688BDA1553E87FC1013693 /* ZacksTennisWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B88A217A3DF2F072A1667C38 /* ZacksTennisWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		5424A4E38BCE87F7A0003A32 /* SubscriptionsTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0BB197E1F7D341039AB14CD7 /* SubscriptionsTabView.swift */; };
+		5D1A2272C1CBB431FF4BECDF /* RootTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0FAFF0225B3E64285244724 /* RootTabView.swift */; };
+		72F073388500851F3B1D81FB /* AppConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A82FAB7DF8A30F67D83C5E9 /* AppConfig.swift */; };
+		7D4BE92A9CA4DBBDB15543F3 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D853B3A894927B1FB88AF97D /* KeychainStore.swift */; };
+		8BFE174CC0DD5385C71F5DA6 /* StoreKitAndWidgetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F74A6BC681A6BE2387863451 /* StoreKitAndWidgetTests.swift */; };
+		91B42761C10D7D030047E74A /* AppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0613EF65C0D4834F6452B46A /* AppStore.swift */; };
+		94D537086721AD2102FE5540 /* APIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3302E5E14AC5F322E7AB0E6D /* APIClient.swift */; };
+		9656E100E2F3544F2A33B923 /* WidgetSummaryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BDA0C11640EAFA98890CFD0 /* WidgetSummaryModels.swift */; };
+		A3B5ECCCBFB5C8E1B010D676 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F2C60337C70C4A6BFC6C3EDB /* Assets.xcassets */; };
+		AB29D359CC7FEACC3664F153 /* ProPaywallSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0723B9389299B62051FBA8CD /* ProPaywallSheet.swift */; };
+		B79825360248D28FD88F5847 /* ZacksProducts.storekit in Resources */ = {isa = PBXBuildFile; fileRef = 6807B868B437EF6B1A11B8F1 /* ZacksProducts.storekit */; };
+		C598287F36AE3CEAC0D81562 /* StoreKitManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05DCA5D5EC1E5A714426717D /* StoreKitManager.swift */; };
+		C714C6C2E805380329E627F7 /* CreateSubscriptionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E0FF16F8B46D118DEB5B5C1 /* CreateSubscriptionSheet.swift */; };
+		C9D942020D74EF6F9CBE9EF2 /* PushNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66FE73F340E9223A116BA55D /* PushNotificationManager.swift */; };
+		D22BF6EF31ADC7B33927A095 /* SnapshotCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59097157A150F0C6F65C1BB6 /* SnapshotCache.swift */; };
+		D67B4E40E1BE7844EFDDD665 /* BootstrapContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7BC76A316C89A945068A941 /* BootstrapContractTests.swift */; };
+		D9CB9A0122D8696AF5F5CF24 /* ZacksTennisWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0ECBC81451D416E3EF3B5FB /* ZacksTennisWidgets.swift */; };
+		E4AAF3AB1D77616AC5EF87B8 /* WidgetAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 035CCD4D3146020B63285BC2 /* WidgetAPIClient.swift */; };
+		E75303732480B1BC69A6843D /* AuthSessionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC4C95C2CEBEAC7118AC2220 /* AuthSessionCoordinator.swift */; };
+		F202830215B3DCCC78BBCB56 /* BootstrapModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51636D847B263A6543BC510 /* BootstrapModels.swift */; };
+		F8F3DBB8894A1C6B2E04405C /* M2Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37771F9F35B46561CD4240B1 /* M2Models.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		38593DCD42EEC8A2195CA79C /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 0CD1B840CF5D45305AB8B290 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 09295E41F11FCA840BC6C219;
+			remoteInfo = ZacksTennisApp;
+		};
+		D744297AFAB862A440344B08 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 0CD1B840CF5D45305AB8B290 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = FDD361E0A2C3B4D1F4FDB3DC;
+			remoteInfo = ZacksTennisWidgets;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		C6E715AB0A21516EB5DB6CC1 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				50688BDA1553E87FC1013693 /* ZacksTennisWidgets.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		009664D29BAC1FCBBE9E8AA6 /* ZacksTennisApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZacksTennisApp.swift; sourceTree = "<group>"; };
+		035CCD4D3146020B63285BC2 /* WidgetAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetAPIClient.swift; sourceTree = "<group>"; };
+		05DCA5D5EC1E5A714426717D /* StoreKitManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreKitManager.swift; sourceTree = "<group>"; };
+		0613EF65C0D4834F6452B46A /* AppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStore.swift; sourceTree = "<group>"; };
+		065BDB3AD1FD448D8915833F /* AccountTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountTabView.swift; sourceTree = "<group>"; };
+		0723B9389299B62051FBA8CD /* ProPaywallSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProPaywallSheet.swift; sourceTree = "<group>"; };
+		0BB197E1F7D341039AB14CD7 /* SubscriptionsTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionsTabView.swift; sourceTree = "<group>"; };
+		102E01BF085AB02BC89845D9 /* LuluStatusCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LuluStatusCard.swift; sourceTree = "<group>"; };
+		2757A5FD65E779239FB63DD3 /* AppleSignInManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleSignInManager.swift; sourceTree = "<group>"; };
+		3302E5E14AC5F322E7AB0E6D /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIClient.swift; sourceTree = "<group>"; };
+		36C0EEE3F1D66ADE01625DD1 /* ZacksTennisApp.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ZacksTennisApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		37771F9F35B46561CD4240B1 /* M2Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = M2Models.swift; sourceTree = "<group>"; };
+		59097157A150F0C6F65C1BB6 /* SnapshotCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SnapshotCache.swift; sourceTree = "<group>"; };
+		5E0FF16F8B46D118DEB5B5C1 /* CreateSubscriptionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreateSubscriptionSheet.swift; sourceTree = "<group>"; };
+		661914C853386E24F930B964 /* tennis_pop.caf */ = {isa = PBXFileReference; path = tennis_pop.caf; sourceTree = "<group>"; };
+		66FE73F340E9223A116BA55D /* PushNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushNotificationManager.swift; sourceTree = "<group>"; };
+		6807B868B437EF6B1A11B8F1 /* ZacksProducts.storekit */ = {isa = PBXFileReference; path = ZacksProducts.storekit; sourceTree = "<group>"; };
+		6A82FAB7DF8A30F67D83C5E9 /* AppConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppConfig.swift; sourceTree = "<group>"; };
+		790891FFAB787F7A3151B7A0 /* AppleSignInCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleSignInCard.swift; sourceTree = "<group>"; };
+		7E40F84B252104C3CADEBBFA /* AuthAndPushTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthAndPushTests.swift; sourceTree = "<group>"; };
+		8D274F9DE2F9FA9C3BB60115 /* ZacksTennisTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = ZacksTennisTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		9AA2FCED0C20D0563FA85DE9 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };
+		9BDA0C11640EAFA98890CFD0 /* WidgetSummaryModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetSummaryModels.swift; sourceTree = "<group>"; };
+		A0FAFF0225B3E64285244724 /* RootTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootTabView.swift; sourceTree = "<group>"; };
+		AE723F529DCCE46B650FCEE3 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
+		B88A217A3DF2F072A1667C38 /* ZacksTennisWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ZacksTennisWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		C0ECBC81451D416E3EF3B5FB /* ZacksTennisWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZacksTennisWidgets.swift; sourceTree = "<group>"; };
+		D0191C867EAC6607F2A2C9A2 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		D7BC76A316C89A945068A941 /* BootstrapContractTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BootstrapContractTests.swift; sourceTree = "<group>"; };
+		D853B3A894927B1FB88AF97D /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
+		D9B47C487EB7DDD95D0C739C /* VenueDetailSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VenueDetailSheet.swift; sourceTree = "<group>"; };
+		E7D2B6055146005573D96F29 /* CourtsTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CourtsTabView.swift; sourceTree = "<group>"; };
+		F05013DBD58407A1999167A0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		F2C60337C70C4A6BFC6C3EDB /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		F51636D847B263A6543BC510 /* BootstrapModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BootstrapModels.swift; sourceTree = "<group>"; };
+		F74A6BC681A6BE2387863451 /* StoreKitAndWidgetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreKitAndWidgetTests.swift; sourceTree = "<group>"; };
+		F879F2B7C2FEE193548C1644 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		FC4C95C2CEBEAC7118AC2220 /* AuthSessionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthSessionCoordinator.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		042223EF37C0BC0FBA796655 /* Subscriptions */ = {
+			isa = PBXGroup;
+			children = (
+				5E0FF16F8B46D118DEB5B5C1 /* CreateSubscriptionSheet.swift */,
+				0BB197E1F7D341039AB14CD7 /* SubscriptionsTabView.swift */,
+			);
+			path = Subscriptions;
+			sourceTree = "<group>";
+		};
+		0A94A14354D2D4A6AC22A663 /* Auth */ = {
+			isa = PBXGroup;
+			children = (
+				790891FFAB787F7A3151B7A0 /* AppleSignInCard.swift */,
+			);
+			path = Auth;
+			sourceTree = "<group>";
+		};
+		1E8312C3C9CF8030A89207B6 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				9BDA0C11640EAFA98890CFD0 /* WidgetSummaryModels.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		2E1A4BAFF1F017B83254EB27 /* Features */ = {
+			isa = PBXGroup;
+			children = (
+				7DABAA3D92D8A6FF302FE7CA /* Account */,
+				0A94A14354D2D4A6AC22A663 /* Auth */,
+				3954D212F84ED097D82FEBDA /* Courts */,
+				39F9EDB6B07CCC62968D678C /* Paywall */,
+				042223EF37C0BC0FBA796655 /* Subscriptions */,
+			);
+			path = Features;
+			sourceTree = "<group>";
+		};
+		3954D212F84ED097D82FEBDA /* Courts */ = {
+			isa = PBXGroup;
+			children = (
+				E7D2B6055146005573D96F29 /* CourtsTabView.swift */,
+				102E01BF085AB02BC89845D9 /* LuluStatusCard.swift */,
+				D9B47C487EB7DDD95D0C739C /* VenueDetailSheet.swift */,
+			);
+			path = Courts;
+			sourceTree = "<group>";
+		};
+		39F9EDB6B07CCC62968D678C /* Paywall */ = {
+			isa = PBXGroup;
+			children = (
+				0723B9389299B62051FBA8CD /* ProPaywallSheet.swift */,
+			);
+			path = Paywall;
+			sourceTree = "<group>";
+		};
+		554D8E8E72642E25ABD4DC24 /* ZacksTennisWidgets */ = {
+			isa = PBXGroup;
+			children = (
+				F05013DBD58407A1999167A0 /* Info.plist */,
+				035CCD4D3146020B63285BC2 /* WidgetAPIClient.swift */,
+				C0ECBC81451D416E3EF3B5FB /* ZacksTennisWidgets.swift */,
+			);
+			path = ZacksTennisWidgets;
+			sourceTree = "<group>";
+		};
+		78426343E840FA4C64281E6E /* State */ = {
+			isa = PBXGroup;
+			children = (
+				0613EF65C0D4834F6452B46A /* AppStore.swift */,
+			);
+			path = State;
+			sourceTree = "<group>";
+		};
+		7DABAA3D92D8A6FF302FE7CA /* Account */ = {
+			isa = PBXGroup;
+			children = (
+				065BDB3AD1FD448D8915833F /* AccountTabView.swift */,
+			);
+			path = Account;
+			sourceTree = "<group>";
+		};
+		88875308D8B302D1B74E72E5 /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				F51636D847B263A6543BC510 /* BootstrapModels.swift */,
+				37771F9F35B46561CD4240B1 /* M2Models.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		89D272EC97BE2FA289D92377 /* Store */ = {
+			isa = PBXGroup;
+			children = (
+				05DCA5D5EC1E5A714426717D /* StoreKitManager.swift */,
+			);
+			path = Store;
+			sourceTree = "<group>";
+		};
+		9E05F7A923512BFB8D58193D /* Notifications */ = {
+			isa = PBXGroup;
+			children = (
+				66FE73F340E9223A116BA55D /* PushNotificationManager.swift */,
+			);
+			path = Notifications;
+			sourceTree = "<group>";
+		};
+		AD4EF39B857A10337B005CD1 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				36C0EEE3F1D66ADE01625DD1 /* ZacksTennisApp.app */,
+				8D274F9DE2F9FA9C3BB60115 /* ZacksTennisTests.xctest */,
+				B88A217A3DF2F072A1667C38 /* ZacksTennisWidgets.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		B58E2D5126C56CF87A7FA433 = {
+			isa = PBXGroup;
+			children = (
+				C19C4AF3CBECB2EB38BAD756 /* Config */,
+				1E8312C3C9CF8030A89207B6 /* Shared */,
+				ECAE45D976FA9D8C380147D4 /* ZacksTennisApp */,
+				F3E0E2522665352BB6FABBE4 /* ZacksTennisTests */,
+				554D8E8E72642E25ABD4DC24 /* ZacksTennisWidgets */,
+				AD4EF39B857A10337B005CD1 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		B6BD2409BBFD3FFD02A26D1E /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				6A82FAB7DF8A30F67D83C5E9 /* AppConfig.swift */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		B8BBF62C4AF93A021450A7F4 /* Network */ = {
+			isa = PBXGroup;
+			children = (
+				3302E5E14AC5F322E7AB0E6D /* APIClient.swift */,
+			);
+			path = Network;
+			sourceTree = "<group>";
+		};
+		BE94273A9DB9E2A3338FE3D6 /* Auth */ = {
+			isa = PBXGroup;
+			children = (
+				2757A5FD65E779239FB63DD3 /* AppleSignInManager.swift */,
+				FC4C95C2CEBEAC7118AC2220 /* AuthSessionCoordinator.swift */,
+				D853B3A894927B1FB88AF97D /* KeychainStore.swift */,
+			);
+			path = Auth;
+			sourceTree = "<group>";
+		};
+		C19C4AF3CBECB2EB38BAD756 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				AE723F529DCCE46B650FCEE3 /* Debug.xcconfig */,
+				9AA2FCED0C20D0563FA85DE9 /* Release.xcconfig */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		CA2011A2833491D394562D39 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				A0FAFF0225B3E64285244724 /* RootTabView.swift */,
+				009664D29BAC1FCBBE9E8AA6 /* ZacksTennisApp.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		D6702518899312C243492CF8 /* Storage */ = {
+			isa = PBXGroup;
+			children = (
+				59097157A150F0C6F65C1BB6 /* SnapshotCache.swift */,
+			);
+			path = Storage;
+			sourceTree = "<group>";
+		};
+		E0B7C0128601685DDDC6F3B1 /* Core */ = {
+			isa = PBXGroup;
+			children = (
+				BE94273A9DB9E2A3338FE3D6 /* Auth */,
+				B6BD2409BBFD3FFD02A26D1E /* Config */,
+				88875308D8B302D1B74E72E5 /* Models */,
+				B8BBF62C4AF93A021450A7F4 /* Network */,
+				9E05F7A923512BFB8D58193D /* Notifications */,
+				78426343E840FA4C64281E6E /* State */,
+				D6702518899312C243492CF8 /* Storage */,
+				89D272EC97BE2FA289D92377 /* Store */,
+			);
+			path = Core;
+			sourceTree = "<group>";
+		};
+		ECAE45D976FA9D8C380147D4 /* ZacksTennisApp */ = {
+			isa = PBXGroup;
+			children = (
+				CA2011A2833491D394562D39 /* App */,
+				E0B7C0128601685DDDC6F3B1 /* Core */,
+				2E1A4BAFF1F017B83254EB27 /* Features */,
+				F7A112A7A2E5004ACCF4159E /* Resources */,
+			);
+			path = ZacksTennisApp;
+			sourceTree = "<group>";
+		};
+		F3E0E2522665352BB6FABBE4 /* ZacksTennisTests */ = {
+			isa = PBXGroup;
+			children = (
+				7E40F84B252104C3CADEBBFA /* AuthAndPushTests.swift */,
+				D7BC76A316C89A945068A941 /* BootstrapContractTests.swift */,
+				F74A6BC681A6BE2387863451 /* StoreKitAndWidgetTests.swift */,
+			);
+			path = ZacksTennisTests;
+			sourceTree = "<group>";
+		};
+		F7A112A7A2E5004ACCF4159E /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				F2C60337C70C4A6BFC6C3EDB /* Assets.xcassets */,
+				F879F2B7C2FEE193548C1644 /* Info.plist */,
+				D0191C867EAC6607F2A2C9A2 /* PrivacyInfo.xcprivacy */,
+				661914C853386E24F930B964 /* tennis_pop.caf */,
+				6807B868B437EF6B1A11B8F1 /* ZacksProducts.storekit */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		09295E41F11FCA840BC6C219 /* ZacksTennisApp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CD65D8A33B76C2C46FF118F8 /* Build configuration list for PBXNativeTarget "ZacksTennisApp" */;
+			buildPhases = (
+				4636970B06E4BAC3C45205E6 /* Sources */,
+				A5253A731FE5BC022080B9BE /* Resources */,
+				C6E715AB0A21516EB5DB6CC1 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				76DBDBC6D26F474F63DF74DB /* PBXTargetDependency */,
+			);
+			name = ZacksTennisApp;
+			packageProductDependencies = (
+			);
+			productName = ZacksTennisApp;
+			productReference = 36C0EEE3F1D66ADE01625DD1 /* ZacksTennisApp.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A9EFB8F797B11608995D89BA /* ZacksTennisTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E2F6922512ADA89A12888E5F /* Build configuration list for PBXNativeTarget "ZacksTennisTests" */;
+			buildPhases = (
+				EA2F04560E618D0B6E6B814E /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				5B3521F1855C325C0AAD6DB5 /* PBXTargetDependency */,
+			);
+			name = ZacksTennisTests;
+			packageProductDependencies = (
+			);
+			productName = ZacksTennisTests;
+			productReference = 8D274F9DE2F9FA9C3BB60115 /* ZacksTennisTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		FDD361E0A2C3B4D1F4FDB3DC /* ZacksTennisWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E005395BC286D2F56C783F39 /* Build configuration list for PBXNativeTarget "ZacksTennisWidgets" */;
+			buildPhases = (
+				BD0986BB91C8EDB92BFCB059 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ZacksTennisWidgets;
+			packageProductDependencies = (
+			);
+			productName = ZacksTennisWidgets;
+			productReference = B88A217A3DF2F072A1667C38 /* ZacksTennisWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		0CD1B840CF5D45305AB8B290 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+				};
+			};
+			buildConfigurationList = 0543BB40780947B8EFD3C274 /* Build configuration list for PBXProject "ZacksTennis" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = B58E2D5126C56CF87A7FA433;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = AD4EF39B857A10337B005CD1 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				09295E41F11FCA840BC6C219 /* ZacksTennisApp */,
+				FDD361E0A2C3B4D1F4FDB3DC /* ZacksTennisWidgets */,
+				A9EFB8F797B11608995D89BA /* ZacksTennisTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A5253A731FE5BC022080B9BE /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A3B5ECCCBFB5C8E1B010D676 /* Assets.xcassets in Resources */,
+				3158FD86632264ACDF95E22F /* PrivacyInfo.xcprivacy in Resources */,
+				B79825360248D28FD88F5847 /* ZacksProducts.storekit in Resources */,
+				22A5C31BE80597975C03F49E /* tennis_pop.caf in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		4636970B06E4BAC3C45205E6 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				94D537086721AD2102FE5540 /* APIClient.swift in Sources */,
+				2EC51A643E4F07496980D627 /* AccountTabView.swift in Sources */,
+				72F073388500851F3B1D81FB /* AppConfig.swift in Sources */,
+				91B42761C10D7D030047E74A /* AppStore.swift in Sources */,
+				2A1C945BABBFD3A4A79C58FC /* AppleSignInCard.swift in Sources */,
+				4991465710CD11E538A37757 /* AppleSignInManager.swift in Sources */,
+				E75303732480B1BC69A6843D /* AuthSessionCoordinator.swift in Sources */,
+				F202830215B3DCCC78BBCB56 /* BootstrapModels.swift in Sources */,
+				42C4CE549BE3CE32F240807D /* CourtsTabView.swift in Sources */,
+				C714C6C2E805380329E627F7 /* CreateSubscriptionSheet.swift in Sources */,
+				7D4BE92A9CA4DBBDB15543F3 /* KeychainStore.swift in Sources */,
+				32A32C90AB41BC876FAA9833 /* LuluStatusCard.swift in Sources */,
+				0AE399B8E4E1D779BE24D75E /* M2Models.swift in Sources */,
+				AB29D359CC7FEACC3664F153 /* ProPaywallSheet.swift in Sources */,
+				C9D942020D74EF6F9CBE9EF2 /* PushNotificationManager.swift in Sources */,
+				5D1A2272C1CBB431FF4BECDF /* RootTabView.swift in Sources */,
+				D22BF6EF31ADC7B33927A095 /* SnapshotCache.swift in Sources */,
+				C598287F36AE3CEAC0D81562 /* StoreKitManager.swift in Sources */,
+				5424A4E38BCE87F7A0003A32 /* SubscriptionsTabView.swift in Sources */,
+				0F0E69CCF47E63B8E351146A /* VenueDetailSheet.swift in Sources */,
+				20B4AA672744C7244F9073BD /* WidgetSummaryModels.swift in Sources */,
+				2E087DD87C62606EA9142754 /* ZacksTennisApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BD0986BB91C8EDB92BFCB059 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				31CE1D8414F16272E3A56980 /* AppConfig.swift in Sources */,
+				2DD97D80300DEE1424C8EF8A /* KeychainStore.swift in Sources */,
+				F8F3DBB8894A1C6B2E04405C /* M2Models.swift in Sources */,
+				E4AAF3AB1D77616AC5EF87B8 /* WidgetAPIClient.swift in Sources */,
+				9656E100E2F3544F2A33B923 /* WidgetSummaryModels.swift in Sources */,
+				D9CB9A0122D8696AF5F5CF24 /* ZacksTennisWidgets.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EA2F04560E618D0B6E6B814E /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4ABEAF82BBE1EF513263D992 /* AuthAndPushTests.swift in Sources */,
+				D67B4E40E1BE7844EFDDD665 /* BootstrapContractTests.swift in Sources */,
+				8BFE174CC0DD5385C71F5DA6 /* StoreKitAndWidgetTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		5B3521F1855C325C0AAD6DB5 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 09295E41F11FCA840BC6C219 /* ZacksTennisApp */;
+			targetProxy = 38593DCD42EEC8A2195CA79C /* PBXContainerItemProxy */;
+		};
+		76DBDBC6D26F474F63DF74DB /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = FDD361E0A2C3B4D1F4FDB3DC /* ZacksTennisWidgets */;
+			targetProxy = D744297AFAB862A440344B08 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		46E66F15DF802D5573FA3E73 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEVELOPMENT_ASSET_PATHS = "";
+				INFOPLIST_FILE = ZacksTennisApp/Resources/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_ID)";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		564902FBC8894DF13A2B5498 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.zacks.ZacksTennisTests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ZacksTennisApp.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/ZacksTennisApp";
+			};
+			name = Debug;
+		};
+		6DE6CCAACA8542875606E046 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = ZacksTennisWidgets/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(WIDGET_BUNDLE_ID)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		80EA0D84928362AF1F337FA1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEVELOPMENT_ASSET_PATHS = "";
+				INFOPLIST_FILE = ZacksTennisApp/Resources/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_ID)";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		94D6195111583373EC8083C5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = ZacksTennisWidgets/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(WIDGET_BUNDLE_ID)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A6268333CBE6A046B0709EA0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.zacks.ZacksTennisTests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ZacksTennisApp.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/ZacksTennisApp";
+			};
+			name = Release;
+		};
+		B1860DAD86D3158FBEFF7579 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 9AA2FCED0C20D0563FA85DE9 /* Release.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		C3637992F2019703138706CC /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = AE723F529DCCE46B650FCEE3 /* Debug.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		0543BB40780947B8EFD3C274 /* Build configuration list for PBXProject "ZacksTennis" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C3637992F2019703138706CC /* Debug */,
+				B1860DAD86D3158FBEFF7579 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		CD65D8A33B76C2C46FF118F8 /* Build configuration list for PBXNativeTarget "ZacksTennisApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				80EA0D84928362AF1F337FA1 /* Debug */,
+				46E66F15DF802D5573FA3E73 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		E005395BC286D2F56C783F39 /* Build configuration list for PBXNativeTarget "ZacksTennisWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				94D6195111583373EC8083C5 /* Debug */,
+				6DE6CCAACA8542875606E046 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		E2F6922512ADA89A12888E5F /* Build configuration list for PBXNativeTarget "ZacksTennisTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				564902FBC8894DF13A2B5498 /* Debug */,
+				A6268333CBE6A046B0709EA0 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 0CD1B840CF5D45305AB8B290 /* Project object */;
+}

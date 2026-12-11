@@ -1,0 +1,4 @@
+#include "Base.xcconfig"
+
+// Development & TestFlight default endpoint through Cloudflare edge (/api/ios/*).
+API_BASE_URL = https:/$()/courts.zacks.vision

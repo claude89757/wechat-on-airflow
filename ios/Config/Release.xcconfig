@@ -1,0 +1,6 @@
+#include "Base.xcconfig"
+
+// Configurable API base URL for China Mainland ICP filing resilience.
+// Default uses existing Cloudflare edge; if China App Store requires an ICP-filed
+// domestic reverse-proxy domain, update ONLY this value with zero Swift/Python code changes.
+API_BASE_URL = https:/$()/courts.zacks.vision

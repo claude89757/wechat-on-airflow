@@ -1,0 +1,124 @@
+{
+  "identifier" : "A1B2C3D4-E5F6-47A8-B9C0-1234567890AB",
+  "nonRenewingSubscriptions" : [],
+  "products" : [],
+  "settings" : {
+    "_applicationInternalID" : "100000001",
+    "_developerTeamID" : "TEAM000000",
+    "_failTransactionsEnabled" : false,
+    "_locale" : "zh_CN",
+    "_storefront" : "CHN",
+    "_storeKitErrors" : []
+  },
+  "subscriptionGroups" : [
+    {
+      "id" : "20261211",
+      "localizations" : [
+        {
+          "description" : "解锁 20 条长期盯场规则、专注模式强提醒与实时小组件。",
+          "displayName" : "Zacks Pro",
+          "locale" : "zh_CN"
+        }
+      ],
+      "name" : "Zacks Pro",
+      "subscriptions" : [
+        {
+          "adHocOffers" : [],
+          "codeOffers" : [
+            {
+              "displayPrice" : "0.00",
+              "eligibility" : [
+                "existing",
+                "new",
+                "expired"
+              ],
+              "internalID" : "OFFER_1M_FREE",
+              "numberOfPeriods" : 1,
+              "paymentMode" : "free",
+              "referenceName" : "球友体验 1 个月免费",
+              "subscriptionPeriod" : "P1M"
+            }
+          ],
+          "displayPrice" : "15.00",
+          "familyShareable" : false,
+          "groupNumber" : 1,
+          "internalID" : "PRO_MONTHLY_01",
+          "introductoryOffer" : {
+            "internalID" : "INTRO_7D_M",
+            "numberOfPeriods" : 1,
+            "paymentMode" : "free",
+            "subscriptionPeriod" : "P1W"
+          },
+          "localizations" : [
+            {
+              "description" : "每月自动续订，含 7 天免费试用",
+              "displayName" : "月度 Pro",
+              "locale" : "zh_CN"
+            }
+          ],
+          "productID" : "com.zacks.tennis.pro.monthly",
+          "recurringSubscriptionPeriod" : "P1M",
+          "referenceName" : "Zacks Pro Monthly",
+          "subscriptionGroupID" : "20261211",
+          "type" : "RecurringSubscription"
+        },
+        {
+          "adHocOffers" : [],
+          "codeOffers" : [],
+          "displayPrice" : "38.00",
+          "familyShareable" : false,
+          "groupNumber" : 2,
+          "internalID" : "PRO_QUARTERLY_01",
+          "introductoryOffer" : {
+            "internalID" : "INTRO_7D_Q",
+            "numberOfPeriods" : 1,
+            "paymentMode" : "free",
+            "subscriptionPeriod" : "P1W"
+          },
+          "localizations" : [
+            {
+              "description" : "每 3 个月自动续订，含 7 天免费试用",
+              "displayName" : "季度 Pro",
+              "locale" : "zh_CN"
+            }
+          ],
+          "productID" : "com.zacks.tennis.pro.quarterly",
+          "recurringSubscriptionPeriod" : "P3M",
+          "referenceName" : "Zacks Pro Quarterly",
+          "subscriptionGroupID" : "20261211",
+          "type" : "RecurringSubscription"
+        },
+        {
+          "adHocOffers" : [],
+          "codeOffers" : [],
+          "displayPrice" : "108.00",
+          "familyShareable" : false,
+          "groupNumber" : 3,
+          "internalID" : "PRO_YEARLY_01",
+          "introductoryOffer" : {
+            "internalID" : "INTRO_7D_Y",
+            "numberOfPeriods" : 1,
+            "paymentMode" : "free",
+            "subscriptionPeriod" : "P1W"
+          },
+          "localizations" : [
+            {
+              "description" : "每年自动续订，折合 ¥9/月，含 7 天免费试用",
+              "displayName" : "年度 Pro",
+              "locale" : "zh_CN"
+            }
+          ],
+          "productID" : "com.zacks.tennis.pro.yearly",
+          "recurringSubscriptionPeriod" : "P1Y",
+          "referenceName" : "Zacks Pro Yearly",
+          "subscriptionGroupID" : "20261211",
+          "type" : "RecurringSubscription"
+        }
+      ]
+    }
+  ],
+  "version" : {
+    "major" : 4,
+    "minor" : 0
+  }
+}

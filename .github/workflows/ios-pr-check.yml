@@ -1,0 +1,69 @@
+name: iOS PR Check
+
+on:
+  pull_request:
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-pr-check.yml"
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-pr-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-pr-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: iOS SwiftUI build & unit tests
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build and run iOS unit tests
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          DESTINATION="$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"], text=True))
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for device in devices:
+                  if device.get("isAvailable") and "iPhone" in device.get("name", ""):
+                      print(f"platform=iOS Simulator,id={device['udid']}")
+                      sys.exit(0)
+          print("generic/platform=iOS Simulator")
+          PY
+          )"
+          echo "Using destination: $DESTINATION"
+          if [[ "$DESTINATION" == generic/* ]]; then
+            xcodebuild \
+              -project ZacksTennis.xcodeproj \
+              -scheme ZacksTennisApp \
+              -destination "$DESTINATION" \
+              CODE_SIGNING_ALLOWED=NO \
+              build-for-testing
+          else
+            xcodebuild \
+              -project ZacksTennis.xcodeproj \
+              -scheme ZacksTennisApp \
+              -destination "$DESTINATION" \
+              CODE_SIGNING_ALLOWED=NO \
+              test
+          fi

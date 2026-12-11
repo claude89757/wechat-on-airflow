@@ -1,6 +1,9 @@
 .env
 .env.*
 .local/
+ios/ZacksTennis.xcodeproj/xcuserdata/
+ios/DerivedData/
+ios/build/
 .DS_Store
 .idea/
 .mypy_cache/
