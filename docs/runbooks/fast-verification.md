@@ -52,3 +52,10 @@ SHA-based component repair does not require a new version or release ceremony.
 Host health, acceptance and emergency pause target the deployed main-ancestor
 commit, not necessarily latest main. Host source and live API must both match
 that target; these operations never check out an older production version.
+
+iOS-only changes under `ios/` or `.github/workflows/ios-*.yml` are classified as
+the isolated `ios` CI surface by `scripts/release_plan.py`. They trigger the
+macOS `ios-pr-check.yml` workflow without starting PostgreSQL, Python tests,
+Docker image builds, or server/Web deployments. Shared backend changes under
+`src/wechat_airflow/ios_core/` follow the standard Python/PostgreSQL host-core
+verification and exact-SHA deployment path.
