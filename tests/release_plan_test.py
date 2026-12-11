@@ -137,6 +137,8 @@ def test_default_release_allows_interruption():
         ("README.md", "false"),
         ("webapp/src/app.ts", "false"),
         ("pi_host/remote_ops/server.mjs", "false"),
+        ("ios/ZacksTennisApp/App/ZacksTennisApp.swift", "false"),
+        (".github/workflows/ios-pr-check.yml", "false"),
         ("src/wechat_airflow/host_core/api.py", "true"),
         ("tests/example_test.py", "true"),
         ("scripts/release_plan.py", "true"),
@@ -395,4 +397,45 @@ def test_mcp_only_patch_emits_deployment_and_scoped_ci_outputs(tmp_path: Path):
     assert values["ci_pi_mcp"] == "false"
     assert all(
         values[key] == "false" for key in ("ci_webapp", "ci_airflow", "ci_sender", "deploy_pi_mcp")
+    )
+
+
+def test_ios_only_change_is_isolated_from_server_and_web_deploys(tmp_path: Path) -> None:
+    repo, base = init_repo(tmp_path)
+    target = commit_change(
+        repo,
+        "ios/ZacksTennisApp/App/ZacksTennisApp.swift",
+        "import SwiftUI\n",
+        "ios app change",
+    )
+    outputs = tmp_path / "outputs"
+    payload = json.loads(
+        run_plan(
+            repo,
+            "--base-commit",
+            base,
+            "--target-commit",
+            target,
+            "--github-output",
+            str(outputs),
+        ).stdout
+    )
+    assert payload["runtime_components"] == []
+    assert payload["ci_components"] == ["ios"]
+    assert payload["unknown_files"] == []
+    assert payload["resolved_scope"] == "control"
+    values = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+    assert values["ci_ios"] == "true"
+    assert all(
+        values[key] == "false"
+        for key in (
+            "ci_python",
+            "ci_images",
+            "ci_webapp",
+            "ci_airflow",
+            "ci_sender",
+            "deploy_webapp",
+            "deploy_airflow",
+            "deploy_sender",
+        )
     )

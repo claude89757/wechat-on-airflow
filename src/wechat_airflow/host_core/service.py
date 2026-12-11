@@ -10,6 +10,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+from wechat_airflow.ios_core.matching import enqueue_ios_pushes
+
 from .database import transaction
 from .date_pauses import (
     lock_pause_reads,
@@ -265,6 +267,8 @@ def ingest_observation(payload: object) -> dict[str, Any]:
         ):
             unchanged = False
 
+        ios_matched = enqueue_ios_pushes(connection, observation, now)
+
         if unchanged:
             connection.execute(
                 text(
@@ -285,6 +289,7 @@ def ingest_observation(payload: object) -> dict[str, Any]:
                 "venueId": observation.venue_id,
                 "slotsAccepted": len(observation.slots),
                 "matchedNotifications": 0,
+                "matchedIosPushes": ios_matched,
                 "deduplicated": True,
                 "wechatGate": _gate(bool(subscriptions), now),
             }
@@ -413,6 +418,7 @@ def ingest_observation(payload: object) -> dict[str, Any]:
         "venueId": observation.venue_id,
         "slotsAccepted": len(observation.slots),
         "matchedNotifications": matched_notifications,
+        "matchedIosPushes": ios_matched,
         "deduplicated": False,
         "wechatGate": _gate(bool(subscriptions), now),
     }

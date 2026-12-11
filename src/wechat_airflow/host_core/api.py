@@ -16,6 +16,8 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
+from wechat_airflow.ios_core import ensure_ios_schema, ios_router
+
 from .database import ensure_schema, ping, transaction
 from .date_pauses import read_pauses, update_pauses
 from .domain import (
@@ -58,6 +60,7 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+app.include_router(ios_router)
 
 
 def _settings() -> HostCoreSettings:
@@ -132,6 +135,7 @@ async def unexpected_error_handler(_request: Request, exc: Exception) -> JSONRes
 @app.on_event("startup")
 def startup() -> None:
     ensure_schema()
+    ensure_ios_schema()
     settings = _settings()
     runtime_heartbeat("zacks-api", settings.deployment_commit, {"version": "0.7.0"})
 

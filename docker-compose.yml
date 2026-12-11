@@ -240,6 +240,20 @@ services:
       retries: 3
       start_period: 60s
 
+  zacks-push-worker:
+    <<: *airflow-common
+    profiles: [ios]
+    command: python -m wechat_airflow.ios_core.push_worker
+    depends_on:
+      postgresql:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "wechat_airflow.ios_core.push_worker", "--healthcheck"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 60s
+
   zacks-secret-sync:
     <<: *airflow-common
     depends_on:

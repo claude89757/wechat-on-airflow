@@ -89,6 +89,7 @@ SENDER_RUNTIME_PREFIXES = (
 )
 PI_YDMAP_RUNTIME_EXACT = {"deploy/systemd/dsh-ydmap-scraper.service"}
 PI_YDMAP_RUNTIME_PREFIXES = ("pi_host/dsh_ydmap/",)
+IOS_CI_PREFIXES = ("ios/", ".github/workflows/ios-")
 CONTROL_EXACT = {
     "Makefile",
     ".pre-commit-config.yaml",
@@ -289,6 +290,11 @@ def classify_file(
         ci.add("airflow")
         return runtime, ci, control, metadata, unknown
 
+    if starts_with_any(path, IOS_CI_PREFIXES):
+        ci.add("ios")
+        metadata = path.endswith(".md")
+        return runtime, ci, control, metadata, unknown
+
     if path.startswith(".github/") or path in CONTROL_EXACT:
         control = True
         ci.update({"webapp", "airflow", "sender"})
@@ -399,6 +405,7 @@ def write_github_output(path: Path, plan: Plan) -> None:
         "ci_webapp": str("webapp" in plan.ci_components).lower(),
         "ci_airflow": str("airflow" in plan.ci_components).lower(),
         "ci_sender": str("sender" in plan.ci_components).lower(),
+        "ci_ios": str("ios" in plan.ci_components).lower(),
         "ci_pi_mcp": str(
             "pi_mcp" in plan.ci_components
             or plan.control_plane_changed

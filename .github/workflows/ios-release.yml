@@ -1,0 +1,172 @@
+name: iOS Release & TestFlight
+
+on:
+  push:
+    tags:
+      - "ios-v*"
+  workflow_dispatch:
+    inputs:
+      testflight_group:
+        description: "Optional TestFlight beta group name to distribute after upload"
+        required: false
+        default: ""
+      what_to_test:
+        description: "TestFlight What to Test notes"
+        required: false
+        default: "iOS 原生版本自动构建与内测更新"
+      sync_metadata:
+        description: "Sync App Store metadata via asc CLI after upload"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  archive-and-upload:
+    name: Archive signed IPA & upload via asc CLI
+    runs-on: macos-26
+    environment: ios-release
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install XcodeGen and App Store Connect CLI (asc)
+        run: |
+          brew install xcodegen
+          brew tap rudrankriyam/tap
+          brew install asc
+
+      - name: Import signing certificate and provisioning profiles into ephemeral keychain
+        env:
+          APPLE_DIST_CERT_P12_BASE64: ${{ secrets.APPLE_DIST_CERT_P12_BASE64 }}
+          APPLE_DIST_CERT_PASSWORD: ${{ secrets.APPLE_DIST_CERT_PASSWORD }}
+          APPLE_APP_PROFILE_BASE64: ${{ secrets.APPLE_APP_PROFILE_BASE64 }}
+          APPLE_WIDGET_PROFILE_BASE64: ${{ secrets.APPLE_WIDGET_PROFILE_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.IOS_BUILD_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/ios-signing.keychain-db"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          echo "$APPLE_DIST_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          security import "$RUNNER_TEMP/dist.p12" -P "$APPLE_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          PROFILE_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROFILE_DIR"
+          echo "$APPLE_APP_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/zacks_app.mobileprovision"
+          echo "$APPLE_WIDGET_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/zacks_widgets.mobileprovision"
+
+          APP_PROFILE_UUID="$(security cms -D -i "$RUNNER_TEMP/zacks_app.mobileprovision" | plutil -extract UUID raw -)"
+          APP_PROFILE_NAME="$(security cms -D -i "$RUNNER_TEMP/zacks_app.mobileprovision" | plutil -extract Name raw -)"
+          WIDGET_PROFILE_UUID="$(security cms -D -i "$RUNNER_TEMP/zacks_widgets.mobileprovision" | plutil -extract UUID raw -)"
+          WIDGET_PROFILE_NAME="$(security cms -D -i "$RUNNER_TEMP/zacks_widgets.mobileprovision" | plutil -extract Name raw -)"
+
+          cp "$RUNNER_TEMP/zacks_app.mobileprovision" "$PROFILE_DIR/${APP_PROFILE_UUID}.mobileprovision"
+          cp "$RUNNER_TEMP/zacks_widgets.mobileprovision" "$PROFILE_DIR/${WIDGET_PROFILE_UUID}.mobileprovision"
+          echo "APP_PROFILE_NAME=${APP_PROFILE_NAME}" >> "$GITHUB_ENV"
+          echo "WIDGET_PROFILE_NAME=${WIDGET_PROFILE_NAME}" >> "$GITHUB_ENV"
+
+      - name: Generate Xcode project and export signed IPA
+        working-directory: ios
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_BUNDLE_ID: ${{ vars.IOS_APP_BUNDLE_ID || 'com.zacks.tennisalerts' }}
+          API_BASE_URL: ${{ vars.IOS_API_BASE_URL || 'https://courts.zacks.vision' }}
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          BUILD_NUMBER="${GITHUB_RUN_NUMBER}"
+          xcodebuild \
+            -project ZacksTennis.xcodeproj \
+            -scheme ZacksTennisApp \
+            -configuration Release \
+            -archivePath "$RUNNER_TEMP/ZacksTennis.xcarchive" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            APP_BUNDLE_ID="$APP_BUNDLE_ID" \
+            API_BASE_URL="$API_BASE_URL" \
+            APP_PROVISIONING_PROFILE_SPECIFIER="$APP_PROFILE_NAME" \
+            WIDGET_PROVISIONING_PROFILE_SPECIFIER="$WIDGET_PROFILE_NAME" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            archive
+
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${APP_BUNDLE_ID}</key>
+              <string>${APP_PROFILE_NAME}</string>
+              <key>${APP_BUNDLE_ID}.widgets</key>
+              <string>${WIDGET_PROFILE_NAME}</string>
+            </dict>
+            <key>uploadSymbols</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+
+          xcodebuild \
+            -exportArchive \
+            -archivePath "$RUNNER_TEMP/ZacksTennis.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export"
+
+      - name: Upload IPA to App Store Connect / TestFlight via asc CLI
+        env:
+          ASC_BYPASS_KEYCHAIN: "1"
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+          ASC_APP_ID: ${{ vars.ASC_APP_ID }}
+          TESTFLIGHT_GROUP: ${{ inputs.testflight_group }}
+          WHAT_TO_TEST: ${{ inputs.what_to_test }}
+        run: |
+          set -euo pipefail
+          KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          echo "$ASC_PRIVATE_KEY_BASE64" | base64 --decode > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          export ASC_PRIVATE_KEY_PATH="$KEY_PATH"
+
+          IPA_PATH="$(find "$RUNNER_TEMP/export" -name '*.ipa' | head -n 1)"
+          test -n "$IPA_PATH"
+
+          if [[ -n "$TESTFLIGHT_GROUP" ]]; then
+            asc publish testflight \
+              --app "$ASC_APP_ID" \
+              --ipa "$IPA_PATH" \
+              --group "$TESTFLIGHT_GROUP" \
+              --test-notes "$WHAT_TO_TEST" \
+              --locale "zh-Hans" \
+              --wait
+          else
+            asc publish testflight \
+              --app "$ASC_APP_ID" \
+              --ipa "$IPA_PATH" \
+              --upload-only \
+              --test-notes "$WHAT_TO_TEST" \
+              --locale "zh-Hans" \
+              --wait
+          fi
+
+      - name: Clean up ephemeral signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/ios-signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/AuthKey.p8"
