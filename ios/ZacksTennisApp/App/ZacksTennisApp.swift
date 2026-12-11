@@ -11,6 +11,11 @@ struct ZacksTennisApp: App {
             RootTabView(store: store, themeManager: themeManager)
                 .preferredColorScheme(themeManager.appearance.preferredColorScheme)
                 .task {
+                    #if DEBUG
+                    if ScreenshotDemoSupport.applyIfRequested(store: store, themeManager: themeManager) {
+                        return
+                    }
+                    #endif
                     await store.loadInitialIfNeeded()
                 }
                 .onOpenURL { url in
