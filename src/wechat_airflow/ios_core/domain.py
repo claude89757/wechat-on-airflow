@@ -140,6 +140,14 @@ def parse_mini_program_name(link: str | None) -> str | None:
     return name or None
 
 
+_WEB_BOOKING_CHANNEL_NAMES: Final[dict[str, str]] = {
+    "xmty": "福田文体通",
+    "hmg": "福田文体通",
+    "lhty": "福田文体通",
+    "baoti": "宝安文体通",
+}
+
+
 def booking_channel_for_venue(venue_id: str) -> BookingChannel:
     program = program_for_venue(venue_id)
     if program is None:
@@ -149,12 +157,20 @@ def booking_channel_for_venue(venue_id: str) -> BookingChannel:
             mini_program_link=None,
             copy_hint="请在微信搜索该场馆官方小程序进行预订。",
         )
-    name = parse_mini_program_name(program.link) or program.program_id
+    parsed_mini = parse_mini_program_name(program.link)
+    if parsed_mini:
+        return BookingChannel(
+            program_id=program.program_id,
+            mini_program_name=parsed_mini,
+            mini_program_link=program.link,
+            copy_hint=f"复制口令后，打开微信粘贴发送给自己或任意聊天，点击即可进入「{parsed_mini}」订场。",
+        )
+    web_name = _WEB_BOOKING_CHANNEL_NAMES.get(program.program_id, program.program_id)
     return BookingChannel(
         program_id=program.program_id,
-        mini_program_name=name,
+        mini_program_name=web_name,
         mini_program_link=program.link,
-        copy_hint=f"复制口令后，打开微信粘贴发送给自己或任意聊天，点击即可进入「{name}」订场。",
+        copy_hint=f"复制链接后在微信打开，即可直达「{web_name}」官方订场页面。",
     )
 
 

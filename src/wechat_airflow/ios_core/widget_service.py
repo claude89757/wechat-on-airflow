@@ -75,11 +75,14 @@ def build_widget_summary(
         for r in connection.execute(
             text(
                 """
-                SELECT venue_id, booking_date, start_time, end_time, court_name
-                FROM zacks.observed_slots
-                WHERE venue_id = ANY(:venue_ids)
-                  AND (booking_date + CAST(start_time AS time)) AT TIME ZONE 'Asia/Shanghai' > :now
-                ORDER BY booking_date ASC, start_time ASC
+                SELECT o.venue_id, o.booking_date, o.start_time, o.end_time, o.court_name
+                FROM zacks.observed_slots o
+                WHERE o.venue_id = ANY(:venue_ids)
+                  AND EXISTS (
+                      SELECT 1 FROM zacks.current_availability ca WHERE ca.event_key = o.event_key
+                  )
+                  AND (o.booking_date + CAST(o.start_time AS time)) AT TIME ZONE 'Asia/Shanghai' > :now
+                ORDER BY o.booking_date ASC, o.start_time ASC
                 """
             ),
             {"venue_ids": target_venue_ids, "now": now},

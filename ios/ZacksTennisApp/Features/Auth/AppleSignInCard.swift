@@ -3,16 +3,28 @@ import SwiftUI
 
 struct AppleSignInCard: View {
     @ObservedObject var store: AppStore
+    var title: String = "开启你的专属盯场雷达"
+    var subtitle: String = "仅使用 Apple 匿名标识同步规则与推送，不索要邮箱或手机号。"
+    var palette: ThemePalette?
+    var compact: Bool = false
+
     @Environment(\.colorScheme) private var colorScheme
     @State private var currentRawNonce = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("使用 Apple 账号一键登录")
-                .font(.headline)
-            Text("仅使用 Apple 匿名标识符建立你的专属盯场空间，不索要邮箱或手机号。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        let isDark = palette?.isDark ?? (colorScheme == .dark)
+
+        VStack(alignment: .leading, spacing: compact ? 8 : 12) {
+            if !compact {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title)
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(palette?.textPrimary ?? .primary)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(palette?.textSecondary ?? .secondary)
+                }
+            }
 
             SignInWithAppleButton(.signIn) { request in
                 let rawNonce = AppleSignInNonce.generate()
@@ -36,17 +48,21 @@ struct AppleSignInCard: View {
                     }
                 case .failure(let error):
                     let nsError = error as NSError
-                    // Ignore user-cancelled sheet quietly.
                     if nsError.code != ASAuthorizationError.canceled.rawValue {
                         store.errorMessage = "Apple 登录未完成，请重试。"
                     }
                 }
             }
-            .signInWithAppleButtonStyle(colorScheme == .dark ? .white : .black)
-            .frame(height: 48)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .signInWithAppleButtonStyle(isDark ? .white : .black)
+            .frame(height: 50)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .disabled(store.isSigningIn)
+            .overlay {
+                if store.isSigningIn {
+                    ProgressView()
+                        .tint(isDark ? .black : .white)
+                }
+            }
         }
-        .padding(.vertical, 4)
     }
 }

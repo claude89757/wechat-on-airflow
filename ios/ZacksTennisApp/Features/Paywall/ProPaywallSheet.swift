@@ -1,32 +1,114 @@
 import StoreKit
 import SwiftUI
 
+private struct PaywallPlanOption: Identifiable {
+    let id: String
+    let title: String
+    let priceLabel: String
+    let monthlyEquivalent: String
+    let badge: String?
+    let suffix: String
+    let storeProduct: Product?
+}
+
 struct ProPaywallSheet: View {
     @ObservedObject var store: AppStore
     @ObservedObject var storeKit: StoreKitManager
+    @ObservedObject var themeManager: ThemeManager
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedProductID = "com.zacks.tennisalerts.pro.yearly"
     @State private var showingOfferCodeSheet = false
     @State private var localMessage: String?
 
+    private let benefitColumns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10),
+    ]
+
+    private var planOptions: [PaywallPlanOption] {
+        let productsByID = Dictionary(uniqueKeysWithValues: storeKit.products.map { ($0.id, $0) })
+        let catalogByID = Dictionary(uniqueKeysWithValues: (store.bootstrap?.subscriptionCatalog.products ?? []).map { ($0.productId, $0) })
+
+        let specs: [(id: String, title: String, fallbackPrice: String, monthlyEq: String, badge: String?, suffix: String)] = [
+            ("com.zacks.tennisalerts.pro.monthly", "月度", "¥15", "¥15 / 月", nil, "月"),
+            ("com.zacks.tennisalerts.pro.quarterly", "季度", "¥38", "¥12.6 / 月", "省16%", "季"),
+            ("com.zacks.tennisalerts.pro.yearly", "年度", "¥108", "仅 ¥9 / 月", "省40% · 主推", "年"),
+        ]
+
+        return specs.map { spec in
+            let storeProd = productsByID[spec.id]
+            let catalogProd = catalogByID[spec.id]
+            let displayPrice = storeProd?.displayPrice ?? catalogProd.map { "¥\($0.referencePriceCny)" } ?? spec.fallbackPrice
+            return PaywallPlanOption(
+                id: spec.id,
+                title: spec.title,
+                priceLabel: displayPrice,
+                monthlyEquivalent: spec.monthlyEq,
+                badge: spec.badge,
+                suffix: spec.suffix,
+                storeProduct: storeProd
+            )
+        }
+    }
+
+    private var selectedPlan: PaywallPlanOption {
+        planOptions.first(where: { $0.id == selectedProductID }) ?? planOptions[2]
+    }
+
     var body: some View {
+        let palette = themeManager.palette(for: colorScheme)
+
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    headerCard
-                    benefitsSection
-                    planPickerSection
-                    actionButtonsSection
-                    legalDisclosureSection
+                VStack(alignment: .leading, spacing: 18) {
+                    heroBanner(palette: palette)
+                    benefitsGrid(palette: palette)
+                    plansRow(palette: palette)
+
+                    if let msg = localMessage ?? storeKit.lastErrorMessage {
+                        FloatingToastView(message: msg, isError: true, palette: palette) {
+                            localMessage = nil
+                        }
+                    }
+
+                    if !store.isAuthenticated {
+                        AppleSignInCard(
+                            store: store,
+                            title: "先登录 Apple 账号即可开启 7 天免费试用",
+                            subtitle: "用于同步你的 Pro 权益与 20 条长期盯场规则。",
+                            palette: palette
+                        )
+                        .padding(14)
+                        .slamCard(palette: palette)
+                    }
+
+                    legalDisclosure(palette: palette)
                 }
-                .padding(16)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 24)
             }
-            .navigationTitle("升级 Zacks Pro")
+            .background(palette.canvas.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { dismiss() }
+                        .foregroundStyle(palette.textSecondary)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("恢复购买") {
+                        Task { await handleRestore() }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.accent)
+                    .disabled(storeKit.isRestoring)
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if store.isAuthenticated {
+                    stickyPurchaseBar(palette: palette)
                 }
             }
             .task {
@@ -40,180 +122,220 @@ struct ProPaywallSheet: View {
         }
     }
 
-    private var headerCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("新用户享 7 天免费试用", systemImage: "sparkles")
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color("AccentColor").opacity(0.16), in: Capsule())
-                .foregroundStyle(Color("AccentColor"))
-            Text("更快抢到深圳黄金时段网球场")
-                .font(.title2.weight(.bold))
-            Text("解锁 20 条长期盯场规则、专注模式穿透提醒与主屏/锁屏实时小组件。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var benefitsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            benefitRow(icon: "list.bullet.rectangle.portrait", title: "最多 20 条订阅规则 · 长期有效", detail: "免费版 2 条且每 7–14 天需手动续期；Pro 订阅期内免手动续。")
-            benefitRow(icon: "bolt.badge.clock.fill", title: "优先推送 + Time Sensitive 穿透专注模式", detail: "每日最高 200 次 APNs 推送额度，放号瞬间穿透静音/专注提醒。")
-            benefitRow(icon: "square.grid.2x2.fill", title: "主屏幕 & 锁屏实时盯场小组件", detail: "无需打开 App，在锁屏和桌面一眼看到你关注场馆的实时空位。")
-            benefitRow(icon: "slider.horizontal.3", title: "多日组合筛选 & 断续无损保留", detail: "订阅到期后超额规则自动柔和暂停不丢失，续费即刻恢复。")
-        }
-        .padding(14)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private func benefitRow(icon: String, title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: icon)
-                .font(.title3)
-                .foregroundStyle(Color("AccentColor"))
-                .frame(width: 28)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.subheadline.weight(.semibold))
-                Text(detail).font(.caption).foregroundStyle(.secondary)
+    private func heroBanner(palette: ThemePalette) -> some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.caption2.weight(.bold))
+                Text("ZACKS PRO · 新用户 7 天免费试用")
+                    .font(.caption2.weight(.bold))
+                    .tracking(0.4)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.16), in: Capsule())
+            .foregroundStyle(palette.heroHighlight)
+
+            Text("快人一步抢下\n深圳黄金时段网球场")
+                .font(.title2.weight(.heavy))
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.white)
+
+            Text("比手刷小程序快 10 倍，一局球费换全年省心盯场")
+                .font(.caption)
+                .foregroundStyle(Color.white.opacity(0.78))
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 22)
+        .padding(.horizontal, 16)
+        .background(
+            LinearGradient(
+                colors: palette.proColors,
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+        )
+        .shadow(color: palette.cardShadow.opacity(1.5), radius: 18, x: 0, y: 8)
+    }
+
+    private func benefitsGrid(palette: ThemePalette) -> some View {
+        LazyVGrid(columns: benefitColumns, spacing: 10) {
+            benefitTile(
+                icon: "dot.radiowaves.left.and.right",
+                title: "20 条长期规则",
+                detail: "订阅期内免每 7 天续期",
+                palette: palette
+            )
+            benefitTile(
+                icon: "bolt.shield.fill",
+                title: "穿透专注模式",
+                detail: "每日 200 次优先秒推",
+                palette: palette
+            )
+            benefitTile(
+                icon: "square.grid.2x2.fill",
+                title: "锁屏 & 桌面组件",
+                detail: "不打开 App 一眼看空场",
+                palette: palette
+            )
+            benefitTile(
+                icon: "arrow.triangle.2.circlepath",
+                title: "断续无损保留",
+                detail: "到期暂停不丢规则随开随用",
+                palette: palette
+            )
         }
     }
 
-    @ViewBuilder
-    private var planPickerSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("选择订阅周期").font(.headline)
+    private func benefitTile(icon: String, title: String, detail: String, palette: ThemePalette) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(palette.accent)
+                .frame(width: 32, height: 32)
+                .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-            if !storeKit.products.isEmpty {
-                ForEach(storeKit.products, id: \.id) { product in
-                    let isSelected = selectedProductID == product.id
-                    let isYearly = product.id.hasSuffix(".yearly")
+            Text(title)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(palette.textPrimary)
+
+            Text(detail)
+                .font(.caption2)
+                .foregroundStyle(palette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(13)
+        .slamCard(palette: palette, cornerRadius: 18)
+    }
+
+    private func plansRow(palette: ThemePalette) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("选择订阅方案")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(palette.textPrimary)
+                Spacer()
+                if storeKit.isLoadingProducts {
+                    ProgressView().scaleEffect(0.8)
+                }
+            }
+
+            HStack(spacing: 8) {
+                ForEach(planOptions) { plan in
+                    let isSelected = selectedProductID == plan.id
                     Button {
-                        selectedProductID = product.id
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Text(product.displayName).font(.body.weight(.semibold))
-                                    if isYearly {
-                                        Text("最划算")
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color("AccentColor"), in: Capsule())
-                                            .foregroundStyle(.white)
-                                    }
-                                }
-                                Text(product.description.isEmpty ? "含 7 天免费试用，期满自动续费" : product.description)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Text(product.displayPrice)
-                                .font(.headline.monospacedDigit())
-                                .foregroundStyle(Color("AccentColor"))
+                        Haptics.light()
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            selectedProductID = plan.id
                         }
-                        .padding(14)
+                    } label: {
+                        VStack(spacing: 6) {
+                            Text(plan.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.textSecondary)
+
+                            Text(plan.priceLabel)
+                                .font(.title3.weight(.black).monospacedDigit())
+                                .foregroundStyle(palette.textPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+
+                            Text(plan.monthlyEquivalent)
+                                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                .foregroundStyle(isSelected ? palette.accent : palette.textTertiary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 18)
+                        .padding(.bottom, 14)
+                        .padding(.horizontal, 6)
                         .background(
-                            isSelected ? Color("AccentColor").opacity(0.12) : Color.secondary.opacity(0.08),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            isSelected ? palette.accentSoft : palette.surface,
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(isSelected ? Color("AccentColor") : Color.clear, lineWidth: 2)
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .stroke(isSelected ? palette.accent : palette.border, lineWidth: isSelected ? 2 : 1)
                         )
+                        .overlay(alignment: .top) {
+                            if let badge = plan.badge {
+                                Text(badge)
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(isSelected ? palette.accent : palette.openSlot, in: Capsule())
+                                    .foregroundStyle(isSelected ? palette.accentForeground : .white)
+                                    .offset(y: -9)
+                            }
+                        }
                     }
                     .buttonStyle(.plain)
                 }
-            } else if let catalog = store.bootstrap?.subscriptionCatalog {
-                ForEach(catalog.products) { item in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.displayName).font(.body.weight(.semibold))
-                            Text("新用户含 \(item.trialDays) 天免费试用")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text("¥\(item.referencePriceCny)")
-                            .font(.headline.monospacedDigit())
-                            .foregroundStyle(Color("AccentColor"))
-                    }
-                    .padding(14)
-                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
-                if storeKit.isLoadingProducts {
-                    ProgressView("正在同步 App Store 商品价格…")
-                        .font(.caption)
-                }
             }
+            .padding(.top, 6)
         }
     }
 
-    private var actionButtonsSection: some View {
-        VStack(spacing: 12) {
-            if let msg = localMessage ?? storeKit.lastErrorMessage {
-                Text(msg)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            if !store.isAuthenticated {
-                AppleSignInCard(store: store)
-            } else {
-                Button {
-                    Task { await handlePurchase() }
-                } label: {
-                    HStack {
-                        if storeKit.isPurchasing {
-                            ProgressView().tint(.white)
-                        } else {
-                            Text("开始 7 天免费试用并订阅")
-                                .font(.headline)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
-                    .background(Color("AccentColor"), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .foregroundStyle(.white)
-                }
-                .disabled(storeKit.isPurchasing || storeKit.products.isEmpty)
-
-                HStack(spacing: 20) {
-                    Button("恢复购买") {
-                        Task { await handleRestore() }
-                    }
-                    .disabled(storeKit.isRestoring)
-
-                    Button("兑换苹果优惠码") {
-                        showingOfferCodeSheet = true
+    private func stickyPurchaseBar(palette: ThemePalette) -> some View {
+        let plan = selectedPlan
+        return VStack(spacing: 8) {
+            Button {
+                Haptics.medium()
+                Task { await handlePurchase() }
+            } label: {
+                HStack(spacing: 8) {
+                    if storeKit.isPurchasing {
+                        ProgressView().tint(palette.accentForeground)
+                    } else {
+                        Text("开始 7 天免费试用（之后 \(plan.priceLabel)/\(plan.suffix)）")
+                            .font(.subheadline.weight(.heavy))
                     }
                 }
-                .font(.subheadline)
-                .padding(.top, 4)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 15)
+                .background(palette.accent, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .foregroundStyle(palette.accentForeground)
             }
-        }
-    }
+            .buttonStyle(.plain)
+            .disabled(storeKit.isPurchasing || storeKit.products.isEmpty)
 
-    private var legalDisclosureSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("自动续期订阅说明：确认购买后将通过你的 Apple ID 账户扣款。免费试用期结束前至少 24 小时未关闭自动续订，将按所选周期自动续费。你可随时在 iPhone「设置 → Apple ID → 订阅」中管理或取消订阅。")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
             HStack(spacing: 16) {
+                Button("兑换优惠码") { showingOfferCodeSheet = true }
                 Link("隐私政策", destination: store.config.privacyPolicyURL)
                 Link("服务条款 (EULA)", destination: store.config.termsOfServiceURL)
             }
-            .font(.caption2)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(palette.textTertiary)
         }
-        .padding(.top, 6)
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) {
+            Divider().overlay(palette.border)
+        }
+    }
+
+    private func legalDisclosure(palette: ThemePalette) -> some View {
+        Text("自动续期订阅说明：确认购买后将通过你的 Apple ID 账户扣款。免费试用期结束前至少 24 小时未关闭自动续订，将按所选周期自动续费。你可随时在 iPhone「设置 → Apple ID → 订阅」中管理或取消订阅。")
+            .font(.caption2)
+            .foregroundStyle(palette.textTertiary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func handlePurchase() async {
         guard let product = storeKit.products.first(where: { $0.id == selectedProductID }) else {
-            localMessage = "请稍候商品加载完成后重试。"
+            localMessage = "请稍候 App Store 价格同步完成后重试。"
             return
         }
         localMessage = nil
@@ -221,6 +343,7 @@ struct ProPaywallSheet: View {
             let outcome = try await store.purchasePro(product: product)
             switch outcome {
             case .verified:
+                Haptics.success()
                 dismiss()
             case .pending:
                 localMessage = "购买正在等待审批，审批通过后将自动解锁 Pro。"
@@ -237,6 +360,7 @@ struct ProPaywallSheet: View {
         do {
             let restored = try await store.restoreProPurchases()
             if restored {
+                Haptics.success()
                 dismiss()
             } else {
                 localMessage = "未检测到当前 Apple ID 下有效的 Zacks Pro 订阅。"

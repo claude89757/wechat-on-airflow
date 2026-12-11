@@ -423,6 +423,7 @@ def test_m2_end_to_end_lifecycle_on_real_postgres(monkeypatch: pytest.MonkeyPatc
                 error=None,
                 slots=(SlotObservation(tomorrow, "1号场", "19:00", "20:00"),),
             )
+            slot_key = f"szw:{tomorrow.isoformat()}:1号场:19:00-20:00"
             conn.execute(
                 text(
                     """
@@ -433,7 +434,16 @@ def test_m2_end_to_end_lifecycle_on_real_postgres(monkeypatch: pytest.MonkeyPatc
                     VALUES (:k, 'szw', '1号场', :d, '19:00', '20:00', :now, :now)
                     """
                 ),
-                {"k": f"szw:{tomorrow.isoformat()}:1号场:19:00-20:00", "d": tomorrow, "now": now},
+                {"k": slot_key, "d": tomorrow, "now": now},
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO zacks.current_availability(observation_key, event_key, last_seen_at)
+                    VALUES ('szw:day-1', :k, :now)
+                    """
+                ),
+                {"k": slot_key, "now": now},
             )
             enqueued = enqueue_ios_pushes(conn, obs, now)
             assert enqueued == 1

@@ -272,10 +272,21 @@ def test_m3_iap_lifecycle_downgrade_clamp_restore_and_widget_on_real_postgres(
                         event_key, venue_id, court_name, booking_date, start_time, end_time,
                         first_observed_at, last_observed_at
                     )
-                    VALUES ('szw:w1', 'szw', '1号场', :d, '19:00', '20:00', :now, :now)
+                    VALUES
+                        ('szw:w1', 'szw', '1号场', :d, '19:00', '20:00', :now, :now),
+                        ('szw:stale', 'szw', '2号场', :d, '20:00', '21:00', :now, :now)
                     """
                 ),
                 {"d": tomorrow, "now": now},
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO zacks.current_availability(observation_key, event_key, last_seen_at)
+                    VALUES ('szw:day-1', 'szw:w1', :now)
+                    """
+                ),
+                {"now": now},
             )
             pro_widget = build_widget_summary(conn, user_id=user_id, now=now)
             assert pro_widget["proActive"] is True
