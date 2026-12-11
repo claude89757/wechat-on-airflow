@@ -30,7 +30,7 @@ concurrency:
 jobs:
   archive-and-upload:
     name: Archive signed IPA & upload via asc CLI
-    runs-on: macos-15
+    runs-on: macos-26
     environment: ios-release
     timeout-minutes: 45
     steps:
