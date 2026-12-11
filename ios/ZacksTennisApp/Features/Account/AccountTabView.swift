@@ -11,9 +11,12 @@ struct AccountTabView: View {
     @State private var showingActiveSubWarning = false
     @State private var showingManageSubscriptions = false
     @State private var showingOfferCodeSheet = false
-    @State private var quietHoursEnabled = false
     @State private var quietStartHour = 23
     @State private var quietEndHour = 7
+
+    private var quietHoursEnabled: Bool {
+        store.preferences.quietHoursStart != nil && store.preferences.quietHoursEnd != nil
+    }
 
     var body: some View {
         let palette = themeManager.palette(for: colorScheme)
@@ -430,15 +433,18 @@ struct AccountTabView: View {
                             .foregroundStyle(palette.textTertiary)
                     }
                     Spacer()
-                    Toggle("", isOn: $quietHoursEnabled)
-                        .labelsHidden()
-                        .tint(palette.accent)
-                        .onChange(of: quietHoursEnabled) { _, enabled in
+                    Toggle("", isOn: Binding(
+                        get: { quietHoursEnabled },
+                        set: { enabled in
+                            Haptics.light()
                             var updated = store.preferences
                             updated.quietHoursStart = enabled ? quietStartHour : nil
                             updated.quietHoursEnd = enabled ? quietEndHour : nil
                             Task { await store.savePreferences(updated) }
                         }
+                    ))
+                    .labelsHidden()
+                    .tint(palette.accent)
                 }
 
                 if quietHoursEnabled {
@@ -633,11 +639,8 @@ struct AccountTabView: View {
     private func syncQuietHoursState() {
         if let start = store.preferences.quietHoursStart,
            let end = store.preferences.quietHoursEnd {
-            quietHoursEnabled = true
             quietStartHour = start
             quietEndHour = end
-        } else {
-            quietHoursEnabled = false
         }
     }
 

@@ -112,6 +112,11 @@ struct ProPaywallSheet: View {
                 }
             }
             .task {
+                #if DEBUG
+                if ScreenshotDemoSupport.requestedScene != nil {
+                    return
+                }
+                #endif
                 await storeKit.loadProducts()
             }
             .offerCodeRedemption(isPresented: $showingOfferCodeSheet) { result in
@@ -307,7 +312,7 @@ struct ProPaywallSheet: View {
                 .foregroundStyle(palette.accentForeground)
             }
             .buttonStyle(.plain)
-            .disabled(storeKit.isPurchasing || storeKit.products.isEmpty)
+            .disabled(storeKit.isPurchasing)
 
             HStack(spacing: 16) {
                 Button("兑换优惠码") { showingOfferCodeSheet = true }

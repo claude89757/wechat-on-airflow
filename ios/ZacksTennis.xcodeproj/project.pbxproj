@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		0AE399B8E4E1D779BE24D75E /* M2Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37771F9F35B46561CD4240B1 /* M2Models.swift */; };
 		0F0E69CCF47E63B8E351146A /* VenueDetailSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B47C487EB7DDD95D0C739C /* VenueDetailSheet.swift */; };
+		13F7461E8DDBEB3E4159BF3A /* ScreenshotDemoSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB942E17DC2EFBED85EBAECE /* ScreenshotDemoSupport.swift */; };
 		20B4AA672744C7244F9073BD /* WidgetSummaryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BDA0C11640EAFA98890CFD0 /* WidgetSummaryModels.swift */; };
 		22A5C31BE80597975C03F49E /* tennis_pop.caf in Resources */ = {isa = PBXBuildFile; fileRef = 661914C853386E24F930B964 /* tennis_pop.caf */; };
 		2A1C945BABBFD3A4A79C58FC /* AppleSignInCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 790891FFAB787F7A3151B7A0 /* AppleSignInCard.swift */; };
@@ -108,6 +109,7 @@
 		9AA2FCED0C20D0563FA85DE9 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };
 		9BDA0C11640EAFA98890CFD0 /* WidgetSummaryModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetSummaryModels.swift; sourceTree = "<group>"; };
 		A0FAFF0225B3E64285244724 /* RootTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootTabView.swift; sourceTree = "<group>"; };
+		AB942E17DC2EFBED85EBAECE /* ScreenshotDemoSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenshotDemoSupport.swift; sourceTree = "<group>"; };
 		AE723F529DCCE46B650FCEE3 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
 		B88A217A3DF2F072A1667C38 /* ZacksTennisWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ZacksTennisWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		B8AD73D5ED0875BE74571780 /* GrandSlamTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GrandSlamTheme.swift; sourceTree = "<group>"; };
@@ -305,6 +307,7 @@
 			isa = PBXGroup;
 			children = (
 				A0FAFF0225B3E64285244724 /* RootTabView.swift */,
+				AB942E17DC2EFBED85EBAECE /* ScreenshotDemoSupport.swift */,
 				009664D29BAC1FCBBE9E8AA6 /* ZacksTennisApp.swift */,
 			);
 			path = App;
@@ -503,6 +506,7 @@
 				AB29D359CC7FEACC3664F153 /* ProPaywallSheet.swift in Sources */,
 				C9D942020D74EF6F9CBE9EF2 /* PushNotificationManager.swift in Sources */,
 				5D1A2272C1CBB431FF4BECDF /* RootTabView.swift in Sources */,
+				13F7461E8DDBEB3E4159BF3A /* ScreenshotDemoSupport.swift in Sources */,
 				C3DE4A80ED10A9E2833719E2 /* SlotTimelineEngine.swift in Sources */,
 				D22BF6EF31ADC7B33927A095 /* SnapshotCache.swift in Sources */,
 				C598287F36AE3CEAC0D81562 /* StoreKitManager.swift in Sources */,
