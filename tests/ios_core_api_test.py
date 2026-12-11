@@ -102,9 +102,9 @@ def ios_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
             "last_observed_at": checked_at,
         },
         {
-            # Retired venue slot must never surface in iOS bootstrap.
-            "event_key": "baoti:2026-12-12:2号场:18:00-19:00",
-            "venue_id": "baoti",
+            # Non-active / retired venue slot must never surface in iOS bootstrap.
+            "event_key": "retired_demo:2026-12-12:2号场:18:00-19:00",
+            "venue_id": "retired_demo",
             "court_name": "2号场",
             "booking_date": date(2026, 12, 12),
             "start_time": "18:00",
@@ -172,7 +172,7 @@ def test_ios_bootstrap_returns_sorted_active_venues_slots_and_booking_channels(
 
     venues = payload["venues"]
     assert len(venues) == len(VENUES)
-    assert all(item["id"] != "baoti" for item in venues)
+    assert all(item["id"] != "retired_demo" for item in venues)
     # Venue with open slots floats to the top.
     top = venues[0]
     assert top["id"] == "szw"
@@ -191,7 +191,7 @@ def test_ios_venue_slots_endpoint_returns_single_venue_and_rejects_retired_or_un
     assert body["venue"]["availableSlotCount"] == 2
     assert body["venue"]["availableSlots"][0]["bookingDate"] == "2026-12-12"
 
-    retired = ios_client.get("/zacks-api/api/ios/venues/baoti/slots", headers=EDGE_HEADERS)
+    retired = ios_client.get("/zacks-api/api/ios/venues/retired_demo/slots", headers=EDGE_HEADERS)
     assert retired.status_code == 404
 
     unknown = ios_client.get("/zacks-api/api/ios/venues/nonexistent/slots", headers=EDGE_HEADERS)
