@@ -10,7 +10,7 @@ fi
 APPLY=false
 APP_ID="${ASC_APP_ID:-}"
 TERRITORIES="${ASC_TERRITORIES:-CHN}"
-PRICE_TERRITORY="${ASC_PRICE_TERRITORY:-China mainland}"
+PRICE_TERRITORY="${ASC_PRICE_TERRITORY:-CHN}"
 REVIEW_SCREENSHOT="${ASC_SUBSCRIPTION_SCREENSHOT:-}"
 
 while [[ $# -gt 0 ]]; do
@@ -51,12 +51,14 @@ setup_sku() {
     --app "$APP_ID"
     --group-reference-name "Zacks Pro"
     --group-display-name "Zacks Pro"
+    --group-locale "zh-Hans"
     --reference-name "$ref_name"
     --product-id "$product_id"
     --subscription-period "$period"
     --price "$price"
     --price-territory "$PRICE_TERRITORY"
     --territories "$TERRITORIES"
+    --locale "zh-Hans"
     --display-name "$display_name"
     --description "$description"
     --no-verify
