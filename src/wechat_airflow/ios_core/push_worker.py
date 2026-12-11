@@ -431,7 +431,13 @@ def _process_batch(
             event_keys = [str(r["event_key"]) for r in rows]
             still_open = set(
                 connection.execute(
-                    text("SELECT event_key FROM zacks.observed_slots WHERE event_key = ANY(:keys)"),
+                    text(
+                        """
+                        SELECT DISTINCT event_key
+                        FROM zacks.current_availability
+                        WHERE event_key = ANY(:keys)
+                        """
+                    ),
                     {"keys": event_keys},
                 ).scalars()
             )

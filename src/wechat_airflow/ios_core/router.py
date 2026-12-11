@@ -211,11 +211,14 @@ def ios_bootstrap(request: Request) -> dict[str, Any]:
             for row in connection.execute(
                 text(
                     """
-                    SELECT event_key, venue_id, court_name, booking_date, start_time, end_time,
-                           first_observed_at, last_observed_at
-                    FROM zacks.observed_slots
-                    WHERE (booking_date + CAST(start_time AS time)) AT TIME ZONE 'Asia/Shanghai' > :now
-                    ORDER BY booking_date ASC, start_time ASC, court_name ASC
+                    SELECT o.event_key, o.venue_id, o.court_name, o.booking_date, o.start_time, o.end_time,
+                           o.first_observed_at, o.last_observed_at
+                    FROM zacks.observed_slots o
+                    WHERE EXISTS (
+                        SELECT 1 FROM zacks.current_availability ca WHERE ca.event_key = o.event_key
+                    )
+                      AND (o.booking_date + CAST(o.start_time AS time)) AT TIME ZONE 'Asia/Shanghai' > :now
+                    ORDER BY o.booking_date ASC, o.start_time ASC, o.court_name ASC
                     """
                 ),
                 {"now": now},
@@ -376,12 +379,15 @@ def ios_venue_slots(venue_id: str) -> dict[str, Any]:
             for row in connection.execute(
                 text(
                     """
-                    SELECT event_key, venue_id, court_name, booking_date, start_time, end_time,
-                           first_observed_at, last_observed_at
-                    FROM zacks.observed_slots
-                    WHERE venue_id = :venue_id
-                      AND (booking_date + CAST(start_time AS time)) AT TIME ZONE 'Asia/Shanghai' > :now
-                    ORDER BY booking_date ASC, start_time ASC, court_name ASC
+                    SELECT o.event_key, o.venue_id, o.court_name, o.booking_date, o.start_time, o.end_time,
+                           o.first_observed_at, o.last_observed_at
+                    FROM zacks.observed_slots o
+                    WHERE o.venue_id = :venue_id
+                      AND EXISTS (
+                          SELECT 1 FROM zacks.current_availability ca WHERE ca.event_key = o.event_key
+                      )
+                      AND (o.booking_date + CAST(o.start_time AS time)) AT TIME ZONE 'Asia/Shanghai' > :now
+                    ORDER BY o.booking_date ASC, o.start_time ASC, o.court_name ASC
                     """
                 ),
                 {"venue_id": venue_id, "now": now},

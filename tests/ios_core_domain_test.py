@@ -38,6 +38,14 @@ def test_booking_channel_extracts_mini_program_name_and_handles_unmapped_venue()
     assert parse_mini_program_name("https://example.com") is None
     assert parse_mini_program_name(None) is None
 
+    baoti = booking_channel_for_venue("baoti")
+    assert baoti.mini_program_name == "宝安文体通"
+    assert baoti.mini_program_link and baoti.mini_program_link.startswith("https://")
+    assert "宝安文体通" in baoti.copy_hint
+
+    lhty = booking_channel_for_venue("lhty")
+    assert lhty.mini_program_name == "福田文体通"
+
     # Every active venue must resolve cleanly without raising.
     for venue_id in VENUES:
         channel = booking_channel_for_venue(venue_id)

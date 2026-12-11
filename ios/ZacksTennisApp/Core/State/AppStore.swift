@@ -5,6 +5,12 @@ import UIKit
 @preconcurrency import UserNotifications
 import WidgetKit
 
+enum AppTab: Hashable, Sendable {
+    case courts
+    case alerts
+    case account
+}
+
 enum VenueFilterMode: String, CaseIterable, Identifiable, Sendable {
     case all
     case availableOnly
@@ -26,9 +32,14 @@ final class AppStore: ObservableObject {
     let storeKit = StoreKitManager()
     private let apiClient: any TennisAPIClient
     private let snapshotCache: any SnapshotStoring
+    private let sharedDefaults: UserDefaults
+    private static let favoritesStorageKey = "zacks.favoriteVenueIDs.v1"
 
+    @Published var selectedTab: AppTab = .courts
     @Published var bootstrap: IosBootstrapResponse?
     @Published var showingPaywall = false
+    @Published var showingCreateRuleSheet = false
+    @Published var prefilledRuleVenueIDs: Set<String> = []
     @Published var isLoading = false
     @Published var isRefreshing = false
     @Published var isShowingCachedSnapshot = false
@@ -46,6 +57,11 @@ final class AppStore: ObservableObject {
 
     @Published var filterMode: VenueFilterMode = .all
     @Published var searchText = ""
+    @Published var selectedDateISO: String
+    @Published var eveningOnly = false
+    @Published var indoorOnly = false
+    @Published var selectedDistrict: ShenzhenDistrict?
+    @Published var favoriteVenueIDs: Set<String> = []
     @Published var selectedVenue: VenueSummary?
     @Published var isRefreshingVenueDetail = false
 
@@ -68,12 +84,25 @@ final class AppStore: ObservableObject {
             authCoordinator: coordinator
         )
         self.snapshotCache = snapshotCache ?? SnapshotCache(appGroupID: config.appGroupID)
+        let defaults = UserDefaults(suiteName: config.appGroupID) ?? .standard
+        self.sharedDefaults = defaults
+        let savedFavorites = defaults.stringArray(forKey: Self.favoritesStorageKey) ?? []
+        self.favoriteVenueIDs = Set(savedFavorites)
+        self.selectedDateISO = SlotTimelineEngine.upcomingDateOptions(count: 1).first?.isoDate ?? ""
         if let cached = self.snapshotCache.loadBootstrap() {
             self.bootstrap = cached
             self.isShowingCachedSnapshot = true
         }
         self.isAuthenticated = store.loadSession() != nil
         observeSystemNotifications()
+    }
+
+    var dateOptions: [BookingDateOption] {
+        SlotTimelineEngine.upcomingDateOptions(count: 4)
+    }
+
+    func daySnapshot(for venue: VenueSummary, on dateISO: String? = nil) -> VenueDaySnapshot {
+        SlotTimelineEngine.snapshot(for: venue, on: dateISO ?? selectedDateISO)
     }
 
     var filteredVenues: [VenueSummary] {
@@ -89,6 +118,101 @@ final class AppStore: ObservableObject {
                 return matchesName || matchesProgram
             }
             return true
+        }
+    }
+
+    var smartFilteredVenues: [VenueSummary] {
+        guard let venues = bootstrap?.venues else { return [] }
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = venues.filter { venue in
+            let meta = VenueDirectory.metadata(for: venue)
+            let snap = daySnapshot(for: venue)
+
+            if let district = selectedDistrict, meta.district != district {
+                return false
+            }
+            if indoorOnly && !meta.hasIndoorCourts {
+                return false
+            }
+            if eveningOnly && !snap.hasPrimeEvening {
+                return false
+            }
+            if filterMode == .availableOnly && !snap.hasAvailableSlots {
+                return false
+            }
+            if !query.isEmpty {
+                let matchesName = venue.name.localizedCaseInsensitiveContains(query)
+                let matchesProgram = venue.bookingChannel.miniProgramName?.localizedCaseInsensitiveContains(query) == true
+                let matchesDistrict = meta.district.rawValue.localizedCaseInsensitiveContains(query)
+                return matchesName || matchesProgram || matchesDistrict
+            }
+            return true
+        }
+
+        return filtered.sorted { lhs, rhs in
+            let lFav = favoriteVenueIDs.contains(lhs.id)
+            let rFav = favoriteVenueIDs.contains(rhs.id)
+            if lFav != rFav { return lFav && !rFav }
+
+            let lSnap = daySnapshot(for: lhs)
+            let rSnap = daySnapshot(for: rhs)
+            if lSnap.primeEveningBlockCount != rSnap.primeEveningBlockCount {
+                return lSnap.primeEveningBlockCount > rSnap.primeEveningBlockCount
+            }
+            if lSnap.totalBlockCount != rSnap.totalBlockCount {
+                return lSnap.totalBlockCount > rSnap.totalBlockCount
+            }
+            return lhs.availableSlotCount > rhs.availableSlotCount
+        }
+    }
+
+    var pinnedFilteredVenues: [VenueSummary] {
+        smartFilteredVenues.filter { favoriteVenueIDs.contains($0.id) }
+    }
+
+    var unpinnedFilteredVenues: [VenueSummary] {
+        smartFilteredVenues.filter { !favoriteVenueIDs.contains($0.id) }
+    }
+
+    var selectedDayPrimeEveningCount: Int {
+        guard let venues = bootstrap?.venues else { return 0 }
+        return venues.reduce(0) { acc, venue in
+            acc + daySnapshot(for: venue).primeEveningBlockCount
+        }
+    }
+
+    var selectedDayTotalBlocksCount: Int {
+        guard let venues = bootstrap?.venues else { return 0 }
+        return venues.reduce(0) { acc, venue in
+            acc + daySnapshot(for: venue).totalBlockCount
+        }
+    }
+
+    var selectedDayVenuesWithSlotsCount: Int {
+        guard let venues = bootstrap?.venues else { return 0 }
+        return venues.filter { daySnapshot(for: $0).hasAvailableSlots }.count
+    }
+
+    func toggleFavorite(venueID: String) {
+        if favoriteVenueIDs.contains(venueID) {
+            favoriteVenueIDs.remove(venueID)
+        } else {
+            favoriteVenueIDs.insert(venueID)
+        }
+        sharedDefaults.set(Array(favoriteVenueIDs).sorted(), forKey: Self.favoritesStorageKey)
+    }
+
+    func openCreateAlert(prefillVenueID: String? = nil) {
+        if let prefillVenueID {
+            prefilledRuleVenueIDs = [prefillVenueID]
+        } else {
+            prefilledRuleVenueIDs = favoriteVenueIDs.isEmpty ? [] : favoriteVenueIDs
+        }
+        if isAuthenticated {
+            showingCreateRuleSheet = true
+        } else {
+            selectedTab = .alerts
+            statusBanner = "登录 Apple 账号即可开启秒级空场推送"
         }
     }
 

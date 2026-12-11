@@ -53,6 +53,9 @@ class _FakeConnection:
                 return _FakeResult(rows=matched)
             return _FakeResult(rows=self._venue_rows)
         if "FROM zacks.observed_slots" in sql:
+            assert "zacks.current_availability" in sql, (
+                "iOS endpoints must filter against zacks.current_availability, never stale observed_slots"
+            )
             if params and "venue_id" in params:
                 matched = [r for r in self._slot_rows if r["venue_id"] == params["venue_id"]]
                 return _FakeResult(rows=matched)
