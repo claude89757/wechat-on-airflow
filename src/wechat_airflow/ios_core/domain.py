@@ -17,9 +17,9 @@ FREE_SUBSCRIPTION_TERMS: Final[tuple[str, ...]] = ("7d", "14d")
 PRO_SUBSCRIPTION_TERMS: Final[tuple[str, ...]] = ("7d", "14d", "pro_ongoing")
 
 IOS_SUBSCRIPTION_GROUP: Final = "Zacks Pro"
-IOS_PRODUCT_MONTHLY: Final = "com.zacks.tennis.pro.monthly"
-IOS_PRODUCT_QUARTERLY: Final = "com.zacks.tennis.pro.quarterly"
-IOS_PRODUCT_YEARLY: Final = "com.zacks.tennis.pro.yearly"
+IOS_PRODUCT_MONTHLY: Final = "com.zacks.tennisalerts.pro.monthly"
+IOS_PRODUCT_QUARTERLY: Final = "com.zacks.tennisalerts.pro.quarterly"
+IOS_PRODUCT_YEARLY: Final = "com.zacks.tennisalerts.pro.yearly"
 
 LULU_LABELS: Final[dict[str, str]] = {
     "welcoming": "噜噜在欢迎你",

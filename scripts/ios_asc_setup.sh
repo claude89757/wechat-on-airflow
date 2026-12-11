@@ -3,7 +3,9 @@
 # Read-only dry run by default; pass `--apply` after confirming ASC_APP_ID & credentials.
 set -Eeuo pipefail
 
-export ASC_BYPASS_KEYCHAIN=1
+if [[ -z "${ASC_BYPASS_KEYCHAIN+x}" ]]; then
+  export ASC_BYPASS_KEYCHAIN=1
+fi
 
 APPLY=false
 APP_ID="${ASC_APP_ID:-}"
@@ -65,13 +67,13 @@ setup_sku() {
   run_cmd "${cmd[@]}"
 }
 
-setup_sku "Zacks Pro Monthly" "com.zacks.tennis.pro.monthly" "ONE_MONTH" "15" \
+setup_sku "Zacks Pro Monthly" "com.zacks.tennisalerts.pro.monthly" "ONE_MONTH" "15" \
   "月度 Pro" "每月自动续订，解锁 20 条长期盯场规则、专注模式穿透与实时小组件。"
 
-setup_sku "Zacks Pro Quarterly" "com.zacks.tennis.pro.quarterly" "THREE_MONTHS" "38" \
+setup_sku "Zacks Pro Quarterly" "com.zacks.tennisalerts.pro.quarterly" "THREE_MONTHS" "38" \
   "季度 Pro" "每 3 个月自动续订，解锁 20 条长期盯场规则、专注模式穿透与实时小组件。"
 
-setup_sku "Zacks Pro Yearly" "com.zacks.tennis.pro.yearly" "ONE_YEAR" "108" \
+setup_sku "Zacks Pro Yearly" "com.zacks.tennisalerts.pro.yearly" "ONE_YEAR" "108" \
   "年度 Pro" "每年自动续订（折合 ¥9/月），解锁 20 条长期盯场规则、专注模式穿透与实时小组件。"
 
 run_cmd asc subscriptions pricing summary --app "$APP_ID"

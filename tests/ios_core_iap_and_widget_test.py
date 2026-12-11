@@ -106,7 +106,7 @@ def test_apple_x5c_jws_verifies_pinned_chain_and_rejects_untrusted_or_tampered()
         {
             "transactionId": "1000001",
             "originalTransactionId": "1000001",
-            "bundleId": "com.zacks.tennis",
+            "bundleId": "com.zacks.tennisalerts",
             "productId": IOS_PRODUCT_YEARLY,
         }
     )
@@ -182,7 +182,7 @@ def test_m3_iap_lifecycle_downgrade_clamp_restore_and_widget_on_real_postgres(
         now = utc_now()
         pki = _TestApplePKI(now)
         settings = IosSettings(
-            bundle_id="com.zacks.tennis",
+            bundle_id="com.zacks.tennisalerts",
             apple_team_id="TEAM123456",
             apple_siwa_key_id=None,
             apple_siwa_private_key_pem=None,
@@ -219,7 +219,7 @@ def test_m3_iap_lifecycle_downgrade_clamp_restore_and_widget_on_real_postgres(
                 {
                     "transactionId": "tx-1001",
                     "originalTransactionId": "orig-1001",
-                    "bundleId": "com.zacks.tennis",
+                    "bundleId": "com.zacks.tennisalerts",
                     "productId": IOS_PRODUCT_YEARLY,
                     "appAccountToken": user_id,
                     "purchaseDate": int(now.timestamp() * 1000),
@@ -287,7 +287,7 @@ def test_m3_iap_lifecycle_downgrade_clamp_restore_and_widget_on_real_postgres(
                 {
                     "transactionId": "tx-1002",
                     "originalTransactionId": "orig-1001",
-                    "bundleId": "com.zacks.tennis",
+                    "bundleId": "com.zacks.tennisalerts",
                     "productId": IOS_PRODUCT_YEARLY,
                     "revocationDate": int(now.timestamp() * 1000),
                     "expiresDate": int((now + timedelta(days=365)).timestamp() * 1000),
@@ -299,7 +299,7 @@ def test_m3_iap_lifecycle_downgrade_clamp_restore_and_widget_on_real_postgres(
                     "notificationType": "REFUND",
                     "signedDate": int(now.timestamp() * 1000),
                     "data": {
-                        "bundleId": "com.zacks.tennis",
+                        "bundleId": "com.zacks.tennisalerts",
                         "environment": "Sandbox",
                         "signedTransactionInfo": refund_tx,
                     },
@@ -340,7 +340,7 @@ def test_m3_iap_lifecycle_downgrade_clamp_restore_and_widget_on_real_postgres(
                 {
                     "transactionId": "tx-1003",
                     "originalTransactionId": "orig-1001",
-                    "bundleId": "com.zacks.tennis",
+                    "bundleId": "com.zacks.tennisalerts",
                     "productId": IOS_PRODUCT_YEARLY,
                     "expiresDate": int((now + timedelta(days=365)).timestamp() * 1000),
                 }
@@ -351,7 +351,7 @@ def test_m3_iap_lifecycle_downgrade_clamp_restore_and_widget_on_real_postgres(
                     "notificationType": "DID_RENEW",
                     "signedDate": int(now.timestamp() * 1000),
                     "data": {
-                        "bundleId": "com.zacks.tennis",
+                        "bundleId": "com.zacks.tennisalerts",
                         "environment": "Sandbox",
                         "signedTransactionInfo": renew_tx,
                     },

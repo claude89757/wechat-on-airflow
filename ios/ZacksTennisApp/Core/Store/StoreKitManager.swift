@@ -18,9 +18,9 @@ enum StorePurchaseOutcome: Equatable, Sendable {
 @MainActor
 final class StoreKitManager: ObservableObject {
     nonisolated static let productIDs: [String] = [
-        "com.zacks.tennis.pro.monthly",
-        "com.zacks.tennis.pro.quarterly",
-        "com.zacks.tennis.pro.yearly",
+        "com.zacks.tennisalerts.pro.monthly",
+        "com.zacks.tennisalerts.pro.quarterly",
+        "com.zacks.tennisalerts.pro.yearly",
     ]
 
     @Published var products: [Product] = []

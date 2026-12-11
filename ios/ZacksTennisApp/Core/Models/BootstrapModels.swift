@@ -193,12 +193,14 @@ struct VenueSummary: Codable, Equatable, Sendable, Identifiable {
               let day = Int(parts[2]) else {
             return isoDate
         }
+        let shanghai = TimeZone(identifier: "Asia/Shanghai") ?? .gmt
         var components = DateComponents()
         components.year = year
         components.month = month
         components.day = day
-        components.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        let calendar = Calendar(identifier: .gregorian)
+        components.timeZone = shanghai
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = shanghai
         guard let date = calendar.date(from: components) else {
             return isoDate
         }

@@ -11,7 +11,7 @@ from typing import Final
 
 _SECRET_ROOT = Path(os.environ.get("ZACKS_SECRET_DIR", "/run/secrets"))
 _FALLBACK_SECRET_DIR = Path("/etc/wechat-on-airflow/secrets")
-_DEFAULT_BUNDLE_ID: Final = "com.zacks.tennis"
+_DEFAULT_BUNDLE_ID: Final = "com.zacks.tennisalerts"
 
 
 def _secret_file(name: str) -> str | None:

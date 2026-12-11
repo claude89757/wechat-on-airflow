@@ -62,14 +62,24 @@ jobs:
 
           PROFILE_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
           mkdir -p "$PROFILE_DIR"
-          echo "$APPLE_APP_PROFILE_BASE64" | base64 --decode > "$PROFILE_DIR/zacks_app.mobileprovision"
-          echo "$APPLE_WIDGET_PROFILE_BASE64" | base64 --decode > "$PROFILE_DIR/zacks_widgets.mobileprovision"
+          echo "$APPLE_APP_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/zacks_app.mobileprovision"
+          echo "$APPLE_WIDGET_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/zacks_widgets.mobileprovision"
+
+          APP_PROFILE_UUID="$(security cms -D -i "$RUNNER_TEMP/zacks_app.mobileprovision" | plutil -extract UUID raw -)"
+          APP_PROFILE_NAME="$(security cms -D -i "$RUNNER_TEMP/zacks_app.mobileprovision" | plutil -extract Name raw -)"
+          WIDGET_PROFILE_UUID="$(security cms -D -i "$RUNNER_TEMP/zacks_widgets.mobileprovision" | plutil -extract UUID raw -)"
+          WIDGET_PROFILE_NAME="$(security cms -D -i "$RUNNER_TEMP/zacks_widgets.mobileprovision" | plutil -extract Name raw -)"
+
+          cp "$RUNNER_TEMP/zacks_app.mobileprovision" "$PROFILE_DIR/${APP_PROFILE_UUID}.mobileprovision"
+          cp "$RUNNER_TEMP/zacks_widgets.mobileprovision" "$PROFILE_DIR/${WIDGET_PROFILE_UUID}.mobileprovision"
+          echo "APP_PROFILE_NAME=${APP_PROFILE_NAME}" >> "$GITHUB_ENV"
+          echo "WIDGET_PROFILE_NAME=${WIDGET_PROFILE_NAME}" >> "$GITHUB_ENV"
 
       - name: Generate Xcode project and export signed IPA
         working-directory: ios
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APP_BUNDLE_ID: ${{ vars.IOS_APP_BUNDLE_ID || 'com.zacks.tennis' }}
+          APP_BUNDLE_ID: ${{ vars.IOS_APP_BUNDLE_ID || 'com.zacks.tennisalerts' }}
           API_BASE_URL: ${{ vars.IOS_API_BASE_URL || 'https://courts.zacks.vision' }}
         run: |
           set -euo pipefail
@@ -82,6 +92,9 @@ jobs:
             -archivePath "$RUNNER_TEMP/ZacksTennis.xcarchive" \
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
             APP_BUNDLE_ID="$APP_BUNDLE_ID" \
+            API_BASE_URL="$API_BASE_URL" \
+            APP_PROVISIONING_PROFILE_SPECIFIER="$APP_PROFILE_NAME" \
+            WIDGET_PROVISIONING_PROFILE_SPECIFIER="$WIDGET_PROFILE_NAME" \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             archive
 
@@ -96,6 +109,13 @@ jobs:
             <string>${APPLE_TEAM_ID}</string>
             <key>signingStyle</key>
             <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${APP_BUNDLE_ID}</key>
+              <string>${APP_PROFILE_NAME}</string>
+              <key>${APP_BUNDLE_ID}.widgets</key>
+              <string>${WIDGET_PROFILE_NAME}</string>
+            </dict>
             <key>uploadSymbols</key>
             <true/>
           </dict>

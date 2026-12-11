@@ -5,7 +5,7 @@
 ## 1. 上架前 4 项基础物料核对
 
 1. **Apple Developer Team ID & Bundle ID**：
-   - 更新 `ios/Config/Base.xcconfig` 中的 `APP_BUNDLE_ID`（默认 `com.zacks.tennis`）、`WIDGET_BUNDLE_ID`（`$(APP_BUNDLE_ID).widgets`）、`APP_GROUP_ID`（`group.$(APP_BUNDLE_ID)`）。
+   - `ios/Config/Base.xcconfig` 已配置 `DEVELOPMENT_TEAM = A2YR8HBQKY`、`APP_BUNDLE_ID = com.zacks.tennisalerts`、`WIDGET_BUNDLE_ID = $(APP_BUNDLE_ID).widgets`、`APP_GROUP_ID = group.$(APP_BUNDLE_ID)`。
    - 在 Apple Developer 后台为两个 Bundle ID 开启对应 Capabilities：
      - 主 App：`Sign in with Apple`、`Push Notifications`、`Time Sensitive Notifications`、`App Groups`、`In-App Purchase`。
      - Widget Extension：`App Groups`。

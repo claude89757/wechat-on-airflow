@@ -4,7 +4,7 @@
   "products" : [],
   "settings" : {
     "_applicationInternalID" : "100000001",
-    "_developerTeamID" : "TEAM000000",
+    "_developerTeamID" : "A2YR8HBQKY",
     "_failTransactionsEnabled" : false,
     "_locale" : "zh_CN",
     "_storefront" : "CHN",
@@ -56,7 +56,7 @@
               "locale" : "zh_CN"
             }
           ],
-          "productID" : "com.zacks.tennis.pro.monthly",
+          "productID" : "com.zacks.tennisalerts.pro.monthly",
           "recurringSubscriptionPeriod" : "P1M",
           "referenceName" : "Zacks Pro Monthly",
           "subscriptionGroupID" : "20261211",
@@ -82,7 +82,7 @@
               "locale" : "zh_CN"
             }
           ],
-          "productID" : "com.zacks.tennis.pro.quarterly",
+          "productID" : "com.zacks.tennisalerts.pro.quarterly",
           "recurringSubscriptionPeriod" : "P3M",
           "referenceName" : "Zacks Pro Quarterly",
           "subscriptionGroupID" : "20261211",
@@ -108,7 +108,7 @@
               "locale" : "zh_CN"
             }
           ],
-          "productID" : "com.zacks.tennis.pro.yearly",
+          "productID" : "com.zacks.tennisalerts.pro.yearly",
           "recurringSubscriptionPeriod" : "P1Y",
           "referenceName" : "Zacks Pro Yearly",
           "subscriptionGroupID" : "20261211",

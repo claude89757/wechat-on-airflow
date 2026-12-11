@@ -65,7 +65,7 @@ def test_ios_contract_legal_pages_and_asc_script_exist() -> None:
     asc_script = (root / "scripts/ios_asc_setup.sh").read_text(encoding="utf-8")
     assert "ASC_BYPASS_KEYCHAIN=1" in asc_script
     assert "asc subscriptions setup" in asc_script
-    assert "com.zacks.tennis.pro.yearly" in asc_script
+    assert "com.zacks.tennisalerts.pro.yearly" in asc_script
 
 
 def test_ios_schema_migration_is_idempotent_on_real_postgres(

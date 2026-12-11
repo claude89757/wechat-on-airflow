@@ -32,7 +32,7 @@ targets:
     info:
       path: ZacksTennisApp/Resources/Info.plist
       properties:
-        CFBundleDisplayName: Zacks 网球
+        CFBundleDisplayName: Zacks网球助手
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
@@ -41,12 +41,21 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         CFBundleURLTypes:
-          - CFBundleURLName: com.zacks.tennis
+          - CFBundleURLName: com.zacks.tennisalerts
             CFBundleURLSchemes:
               - zackstennis
         API_BASE_URL: $(API_BASE_URL)
         APP_GROUP_ID: $(APP_GROUP_ID)
         LEGAL_BASE_URL: $(LEGAL_BASE_URL)
+    entitlements:
+      path: ZacksTennisApp/Resources/ZacksTennisApp.entitlements
+      properties:
+        com.apple.developer.applesignin:
+          - Default
+        aps-environment: development
+        com.apple.security.application-groups:
+          - $(APP_GROUP_ID)
+        com.apple.developer.usernotifications.time-sensitive: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID)
@@ -54,6 +63,12 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         DEVELOPMENT_ASSET_PATHS: ""
         INFOPLIST_FILE: ZacksTennisApp/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ZacksTennisApp/Resources/ZacksTennisApp.entitlements
+      configs:
+        Release:
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: Apple Distribution
+          PROVISIONING_PROFILE_SPECIFIER: $(APP_PROVISIONING_PROFILE_SPECIFIER)
     dependencies:
       - target: ZacksTennisWidgets
         embed: true
@@ -72,7 +87,7 @@ targets:
     info:
       path: ZacksTennisWidgets/Info.plist
       properties:
-        CFBundleDisplayName: Zacks 网球小组件
+        CFBundleDisplayName: Zacks网球助手小组件
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
@@ -80,11 +95,22 @@ targets:
         API_BASE_URL: $(API_BASE_URL)
         APP_GROUP_ID: $(APP_GROUP_ID)
         LEGAL_BASE_URL: $(LEGAL_BASE_URL)
+    entitlements:
+      path: ZacksTennisWidgets/ZacksTennisWidgets.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - $(APP_GROUP_ID)
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(WIDGET_BUNDLE_ID)
         SKIP_INSTALL: YES
         INFOPLIST_FILE: ZacksTennisWidgets/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ZacksTennisWidgets/ZacksTennisWidgets.entitlements
+      configs:
+        Release:
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: Apple Distribution
+          PROVISIONING_PROFILE_SPECIFIER: $(WIDGET_PROVISIONING_PROFILE_SPECIFIER)
 
   ZacksTennisTests:
     type: bundle.unit-test

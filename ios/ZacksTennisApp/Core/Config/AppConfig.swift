@@ -35,7 +35,7 @@ struct AppConfig: Sendable, Equatable {
 
         return AppConfig(
             apiBaseURL: apiURL,
-            appGroupID: (groupID?.isEmpty == false ? groupID! : "group.com.zacks.tennis"),
+            appGroupID: (groupID?.isEmpty == false ? groupID! : "group.com.zacks.tennisalerts"),
             legalBaseURL: legalURL,
             appVersion: version,
             buildNumber: build

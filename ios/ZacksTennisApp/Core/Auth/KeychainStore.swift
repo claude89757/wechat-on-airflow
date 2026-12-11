@@ -14,7 +14,7 @@ final class KeychainSessionStore: SessionStoring, Sendable {
     private let sessionAccount = "zacks.ios.auth.session"
     private let deviceAccount = "zacks.ios.device.id"
 
-    init(service: String = "com.zacks.tennis.auth", accessGroup: String? = nil) {
+    init(service: String = "com.zacks.tennisalerts.auth", accessGroup: String? = nil) {
         self.service = service
         self.accessGroup = accessGroup
     }

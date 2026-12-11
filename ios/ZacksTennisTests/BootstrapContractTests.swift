@@ -49,7 +49,7 @@ final class BootstrapContractTests: XCTestCase {
         "subscriptionGroup": "Zacks Pro",
         "products": [
           {
-            "productId": "com.zacks.tennis.pro.monthly",
+            "productId": "com.zacks.tennisalerts.pro.monthly",
             "billingPeriod": "monthly",
             "displayName": "月度 Pro",
             "referencePriceCny": 15,
@@ -57,7 +57,7 @@ final class BootstrapContractTests: XCTestCase {
             "recommended": false
           },
           {
-            "productId": "com.zacks.tennis.pro.yearly",
+            "productId": "com.zacks.tennisalerts.pro.yearly",
             "billingPeriod": "yearly",
             "displayName": "年度 Pro",
             "referencePriceCny": 108,
@@ -178,7 +178,7 @@ final class BootstrapContractTests: XCTestCase {
         let store = AppStore(
             config: AppConfig(
                 apiBaseURL: URL(string: "https://courts.zacks.vision")!,
-                appGroupID: "group.com.zacks.tennis.test",
+                appGroupID: "group.com.zacks.tennisalerts.test",
                 legalBaseURL: URL(string: "https://courts.zacks.vision")!,
                 appVersion: "1.0.0",
                 buildNumber: "1"
@@ -283,7 +283,7 @@ private struct StubTennisAPIClient: TennisAPIClient {
                 tier: "pro",
                 active: true,
                 source: "apple_iap",
-                productId: "com.zacks.tennis.pro.yearly",
+                productId: "com.zacks.tennisalerts.pro.yearly",
                 expiresAt: "2027-12-11T00:00:00Z",
                 autoRenewStatus: true
             ),

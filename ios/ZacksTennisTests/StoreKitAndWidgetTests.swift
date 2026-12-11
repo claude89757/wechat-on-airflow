@@ -51,9 +51,9 @@ final class StoreKitAndWidgetTests: XCTestCase {
         XCTAssertEqual(
             StoreKitManager.productIDs,
             [
-                "com.zacks.tennis.pro.monthly",
-                "com.zacks.tennis.pro.quarterly",
-                "com.zacks.tennis.pro.yearly",
+                "com.zacks.tennisalerts.pro.monthly",
+                "com.zacks.tennisalerts.pro.quarterly",
+                "com.zacks.tennisalerts.pro.yearly",
             ]
         )
     }

@@ -117,7 +117,7 @@ def test_rs256_apple_jwk_verifies_valid_token_and_rejects_nonce_or_audience_mism
         private_key,
         {
             "iss": APPLE_ISSUER,
-            "aud": "com.zacks.tennis",
+            "aud": "com.zacks.tennisalerts",
             "sub": "001234.abcdef.9999",
             "nonce": nonce_hash,
             "exp": int(now.timestamp()) + 600,
@@ -129,7 +129,7 @@ def test_rs256_apple_jwk_verifies_valid_token_and_rejects_nonce_or_audience_mism
         jwk,
         now=now,
         expected_issuer=APPLE_ISSUER,
-        expected_audience="com.zacks.tennis",
+        expected_audience="com.zacks.tennisalerts",
         expected_raw_nonce=raw_nonce,
     )
     assert claims["sub"] == "001234.abcdef.9999"
@@ -140,7 +140,7 @@ def test_rs256_apple_jwk_verifies_valid_token_and_rejects_nonce_or_audience_mism
             jwk,
             now=now,
             expected_issuer=APPLE_ISSUER,
-            expected_audience="com.zacks.tennis",
+            expected_audience="com.zacks.tennisalerts",
             expected_raw_nonce="wrong-nonce",
         )
 
@@ -176,7 +176,7 @@ def test_account_deletion_endpoint_requires_explicit_confirm_and_bearer(
 
     now = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
     test_ios_settings = IosSettings(
-        bundle_id="com.zacks.tennis",
+        bundle_id="com.zacks.tennisalerts",
         apple_team_id="TEAM123456",
         apple_siwa_key_id="SIWAKEY123",
         apple_siwa_private_key_pem=None,

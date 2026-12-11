@@ -91,6 +91,8 @@
 		37771F9F35B46561CD4240B1 /* M2Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = M2Models.swift; sourceTree = "<group>"; };
 		59097157A150F0C6F65C1BB6 /* SnapshotCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SnapshotCache.swift; sourceTree = "<group>"; };
 		5E0FF16F8B46D118DEB5B5C1 /* CreateSubscriptionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreateSubscriptionSheet.swift; sourceTree = "<group>"; };
+		619658E876125C94C8D6D36F /* ZacksTennisApp.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ZacksTennisApp.entitlements; sourceTree = "<group>"; };
+		61A6CE57DE1F2BB49E0AB702 /* ZacksTennisWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ZacksTennisWidgets.entitlements; sourceTree = "<group>"; };
 		661914C853386E24F930B964 /* tennis_pop.caf */ = {isa = PBXFileReference; path = tennis_pop.caf; sourceTree = "<group>"; };
 		66FE73F340E9223A116BA55D /* PushNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushNotificationManager.swift; sourceTree = "<group>"; };
 		6807B868B437EF6B1A11B8F1 /* ZacksProducts.storekit */ = {isa = PBXFileReference; path = ZacksProducts.storekit; sourceTree = "<group>"; };
@@ -178,6 +180,7 @@
 			children = (
 				F05013DBD58407A1999167A0 /* Info.plist */,
 				035CCD4D3146020B63285BC2 /* WidgetAPIClient.swift */,
+				61A6CE57DE1F2BB49E0AB702 /* ZacksTennisWidgets.entitlements */,
 				C0ECBC81451D416E3EF3B5FB /* ZacksTennisWidgets.swift */,
 			);
 			path = ZacksTennisWidgets;
@@ -342,6 +345,7 @@
 				D0191C867EAC6607F2A2C9A2 /* PrivacyInfo.xcprivacy */,
 				661914C853386E24F930B964 /* tennis_pop.caf */,
 				6807B868B437EF6B1A11B8F1 /* ZacksProducts.storekit */,
+				619658E876125C94C8D6D36F /* ZacksTennisApp.entitlements */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -413,6 +417,15 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
+					09295E41F11FCA840BC6C219 = {
+						DevelopmentTeam = A2YR8HBQKY;
+					};
+					A9EFB8F797B11608995D89BA = {
+						DevelopmentTeam = A2YR8HBQKY;
+					};
+					FDD361E0A2C3B4D1F4FDB3DC = {
+						DevelopmentTeam = A2YR8HBQKY;
+					};
 				};
 			};
 			buildConfigurationList = 0543BB40780947B8EFD3C274 /* Build configuration list for PBXProject "ZacksTennis" */;
@@ -524,7 +537,9 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
-				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_ENTITLEMENTS = ZacksTennisApp/Resources/ZacksTennisApp.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Distribution";
+				CODE_SIGN_STYLE = Manual;
 				DEVELOPMENT_ASSET_PATHS = "";
 				INFOPLIST_FILE = ZacksTennisApp/Resources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -533,6 +548,7 @@
 					"@executable_path/Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_ID)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(APP_PROVISIONING_PROFILE_SPECIFIER)";
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -559,6 +575,9 @@
 		6DE6CCAACA8542875606E046 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = ZacksTennisWidgets/ZacksTennisWidgets.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Distribution";
+				CODE_SIGN_STYLE = Manual;
 				INFOPLIST_FILE = ZacksTennisWidgets/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -567,6 +586,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(WIDGET_BUNDLE_ID)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(WIDGET_PROVISIONING_PROFILE_SPECIFIER)";
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -578,6 +598,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = ZacksTennisApp/Resources/ZacksTennisApp.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				DEVELOPMENT_ASSET_PATHS = "";
 				INFOPLIST_FILE = ZacksTennisApp/Resources/Info.plist;
@@ -595,6 +616,7 @@
 		94D6195111583373EC8083C5 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = ZacksTennisWidgets/ZacksTennisWidgets.entitlements;
 				INFOPLIST_FILE = ZacksTennisWidgets/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = (

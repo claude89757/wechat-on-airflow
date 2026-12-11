@@ -6,7 +6,7 @@ struct ProPaywallSheet: View {
     @ObservedObject var storeKit: StoreKitManager
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selectedProductID = "com.zacks.tennis.pro.yearly"
+    @State private var selectedProductID = "com.zacks.tennisalerts.pro.yearly"
     @State private var showingOfferCodeSheet = false
     @State private var localMessage: String?
 

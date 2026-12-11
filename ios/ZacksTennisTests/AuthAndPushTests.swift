@@ -42,7 +42,7 @@ final class AuthAndPushTests: XCTestCase {
                 deviceId: "11111111-1111-4111-8111-111111111111"
             )
         )
-        let coordinator = AuthSessionCoordinator(store: store, appGroupID: "group.com.zacks.tennis.test")
+        let coordinator = AuthSessionCoordinator(store: store, appGroupID: "group.com.zacks.tennisalerts.test")
         let result = try await coordinator.refreshIfNeeded(failingAccessToken: "stale-access-token") { _ in
             XCTFail("Network refresh must not fire when session was already rotated by another process")
             throw APIError.networkUnavailable("unexpected")

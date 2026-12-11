@@ -176,12 +176,12 @@ def test_apns_payload_headers_response_classification_and_token_cache() -> None:
     assert free_payload["aps"]["interruption-level"] == "active"
 
     headers = build_apns_headers(
-        bundle_id="com.zacks.tennis",
+        bundle_id="com.zacks.tennisalerts",
         bearer_jwt="jwt.token.here",
         collapse_id="court:2026-12-12:szw",
         expiration_epoch=1797000000,
     )
-    assert headers["apns-topic"] == "com.zacks.tennis"
+    assert headers["apns-topic"] == "com.zacks.tennisalerts"
     assert headers["apns-push-type"] == "alert"
     assert headers["apns-priority"] == "10"
 
@@ -200,7 +200,7 @@ def test_apns_payload_headers_response_classification_and_token_cache() -> None:
     # APNs ES256 provider JWT caches for 45 minutes and rotates after.
     now = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
     settings = IosSettings(
-        bundle_id="com.zacks.tennis",
+        bundle_id="com.zacks.tennisalerts",
         apple_team_id="TEAM123456",
         apple_siwa_key_id=None,
         apple_siwa_private_key_pem=None,
@@ -289,7 +289,7 @@ def test_m2_end_to_end_lifecycle_on_real_postgres(monkeypatch: pytest.MonkeyPatc
         now = utc_now()
         p8 = _ephemeral_p8_pem()
         settings = IosSettings(
-            bundle_id="com.zacks.tennis",
+            bundle_id="com.zacks.tennisalerts",
             apple_team_id="TEAM123456",
             apple_siwa_key_id="SIWAKEY123",
             apple_siwa_private_key_pem=p8,
@@ -420,6 +420,7 @@ def test_m2_end_to_end_lifecycle_on_real_postgres(monkeypatch: pytest.MonkeyPatc
                 observation_scope="day-1",
                 healthy=True,
                 checked_at=now,
+                error=None,
                 slots=(SlotObservation(tomorrow, "1号场", "19:00", "20:00"),),
             )
             conn.execute(
