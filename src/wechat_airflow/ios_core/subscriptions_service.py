@@ -15,9 +15,9 @@ from sqlalchemy.engine import Connection
 from wechat_airflow.host_core.domain import (
     SHANGHAI,
     VENUES,
-    describe_preference,
     jsonable_datetime,
-    resolve_subscription_window,
+    normalize_weekdays,
+    parse_time,
     subscription_dedupe_key,
     weekday_mask,
     weekdays_from_mask,
@@ -98,13 +98,53 @@ def _increment_ios_generations(connection: Connection, venue_ids: list[str], now
         )
 
 
+_IOS_WINDOW_PRESETS: Final[tuple[tuple[str, str, tuple[int, ...], str, str], ...]] = (
+    ("weekday_evening", "工作日晚间", (1, 2, 3, 4, 5), "19:00", "22:00"),
+    ("weekday_noon", "午休局", (1, 2, 3, 4, 5), "12:00", "14:00"),
+    ("weekend_morning", "周末上午", (6, 7), "08:00", "12:00"),
+    ("weekend_afternoon", "周末下午", (6, 7), "14:00", "18:00"),
+)
+_IOS_WINDOW_PRESETS_BY_ID: Final[dict[str, tuple[str, str, tuple[int, ...], str, str]]] = {
+    item[0]: item for item in _IOS_WINDOW_PRESETS
+}
+
+
+def _describe_ios_preference(
+    weekdays: list[int], start_time: str, end_time: str
+) -> tuple[str, str]:
+    normalized = tuple(sorted(int(day) for day in weekdays))
+    for preset_id, label, preset_days, preset_start, preset_end in _IOS_WINDOW_PRESETS:
+        if preset_days == normalized and preset_start == start_time and preset_end == end_time:
+            return preset_id, label
+    return "custom", "自定义"
+
+
+def _resolve_ios_subscription_window(payload: dict[str, Any]) -> tuple[tuple[int, ...], str, str]:
+    raw_preset = payload.get("preferencePreset", payload.get("preference_preset"))
+    preset_id = raw_preset.strip().lower() if isinstance(raw_preset, str) else ""
+    if preset_id and preset_id != "custom":
+        matched = _IOS_WINDOW_PRESETS_BY_ID.get(preset_id)
+        if matched is None:
+            raise HTTPException(status_code=400, detail="偏好时段无效")
+        return matched[2], matched[3], matched[4]
+    start_time = str(payload.get("startTime", payload.get("start_time")) or "").strip()
+    end_time = str(payload.get("endTime", payload.get("end_time")) or "").strip()
+    try:
+        if parse_time(start_time) >= parse_time(end_time):
+            raise ValueError("结束时间必须晚于开始时间")
+        weekdays = normalize_weekdays(payload.get("weekdays"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return weekdays, start_time, end_time
+
+
 def _serialize_subscription(row: dict[str, Any], tier: str) -> dict[str, Any]:
     raw_venues = row["venue_ids"]
     venue_ids = raw_venues if isinstance(raw_venues, list) else json.loads(str(raw_venues))
     weekdays = weekdays_from_mask(int(row["weekday_mask"]))
     start_time = str(row["start_time"])
     end_time = str(row["end_time"])
-    preset, label = describe_preference(weekdays, start_time, end_time)
+    preset, label = _describe_ios_preference(weekdays, start_time, end_time)
     paused_by_downgrade = bool(row["paused_by_downgrade"])
     eligible = not paused_by_downgrade and (not bool(row["auto_renew"]) or tier == "pro")
     return {
@@ -190,7 +230,7 @@ def create_subscription(
     venue_ids = sorted({str(item).strip() for item in raw_venues})
     if len(venue_ids) != len(raw_venues) or any(item not in VENUES for item in venue_ids):
         raise HTTPException(status_code=400, detail="场地选择无效")
-    weekdays, start_time, end_time = resolve_subscription_window(payload)
+    weekdays, start_time, end_time = _resolve_ios_subscription_window(payload)
     term_code, duration_days, auto_renew, active_until = resolve_ios_term(
         str(payload.get("termCode") or ("pro_ongoing" if tier == "pro" else "7d")),
         tier,
