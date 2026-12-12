@@ -13,7 +13,7 @@ from sqlalchemy.engine import Connection
 
 from wechat_airflow.host_core.domain import UUID_PATTERN, jsonable_datetime, random_token
 
-from .apple_auth import AppleAuthClient, AppleAuthError
+from .apple_auth import AppleAuthClient, AppleAuthError, VerifiedAppleIdentity
 from .jwt_crypto import (
     JwtError,
     decrypt_secret,
@@ -104,6 +104,16 @@ def _serialize_entitlement(row: dict[str, Any] | None, now: datetime) -> dict[st
     }
 
 
+def require_active_user(connection: Connection, *, user_id: str) -> None:
+    """Verify the authenticated principal still maps to an active (non-deleted) iOS user."""
+    exists = connection.execute(
+        text("SELECT 1 FROM zacks_ios.users WHERE id = :user_id AND status = 'active'"),
+        {"user_id": user_id},
+    ).scalar_one_or_none()
+    if exists is None:
+        raise HTTPException(status_code=401, detail="账号不可用或已注销，请重新登录")
+
+
 def load_user_profile(
     connection: Connection,
     *,
@@ -170,21 +180,32 @@ def sign_in_with_apple(
     settings: IosSettings,
     apple_client: AppleAuthClient,
     now: datetime,
+    verified_identity: VerifiedAppleIdentity | None = None,
+    encrypted_apple_refresh: str | None = None,
+    skip_apple_http: bool = False,
 ) -> dict[str, Any]:
     normalized_device = normalize_device_id(device_id)
-    if not identity_token.strip():
-        raise HTTPException(status_code=400, detail="缺少 Apple 登录凭证")
-    try:
-        verified = apple_client.verify_identity_token(
-            identity_token.strip(),
-            raw_nonce=raw_nonce.strip() if raw_nonce and raw_nonce.strip() else None,
-            now=now,
-        )
-    except AppleAuthError as exc:
-        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    if verified_identity is not None:
+        verified = verified_identity
+    else:
+        if not identity_token.strip():
+            raise HTTPException(status_code=400, detail="缺少 Apple 登录凭证")
+        try:
+            verified = apple_client.verify_identity_token(
+                identity_token.strip(),
+                raw_nonce=raw_nonce.strip() if raw_nonce and raw_nonce.strip() else None,
+                now=now,
+            )
+        except AppleAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
 
-    encrypted_apple_refresh: str | None = None
-    if authorization_code and authorization_code.strip() and settings.siwa_revoke_configured:
+    if (
+        not skip_apple_http
+        and encrypted_apple_refresh is None
+        and authorization_code
+        and authorization_code.strip()
+        and settings.siwa_revoke_configured
+    ):
         try:
             apple_refresh = apple_client.exchange_authorization_code(
                 authorization_code.strip(),
@@ -313,17 +334,42 @@ def rotate_refresh_token(
     device_id: str,
     settings: IosSettings,
     now: datetime,
+    raise_on_replay: bool = True,
 ) -> dict[str, Any]:
     normalized_device = normalize_device_id(device_id)
     if not refresh_token.strip():
         raise HTTPException(status_code=401, detail="刷新凭证无效，请重新登录")
 
     token_hash = hash_refresh_token(refresh_token.strip(), settings.refresh_token_pepper)
+    initial_row = (
+        connection.execute(
+            text(
+                """
+                SELECT family_id, device_id
+                FROM zacks_ios.refresh_tokens
+                WHERE token_hash = :token_hash
+                """
+            ),
+            {"token_hash": token_hash},
+        )
+        .mappings()
+        .first()
+    )
+    if initial_row is None or str(initial_row["device_id"]) != normalized_device:
+        raise HTTPException(status_code=401, detail="刷新凭证无效，请重新登录")
+
+    family_id = str(initial_row["family_id"])
+    # Serialize all rotations and replay revocations within this token family.
+    connection.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+        {"key": f"ios_refresh_family:{family_id}"},
+    )
     row = (
         connection.execute(
             text(
                 """
-                SELECT id, user_id, device_id, family_id, replaced_at, expires_at, revoked_at
+                SELECT id, user_id, device_id, family_id, replaced_at, replaced_by_hash,
+                       expires_at, revoked_at
                 FROM zacks_ios.refresh_tokens
                 WHERE token_hash = :token_hash
                 FOR UPDATE
@@ -338,18 +384,50 @@ def rotate_refresh_token(
         raise HTTPException(status_code=401, detail="刷新凭证无效，请重新登录")
 
     user_id = str(row["user_id"])
-    family_id = str(row["family_id"])
     if row["expires_at"] <= now:
         raise HTTPException(status_code=401, detail="登录会话已过期，请重新登录")
 
     if row["revoked_at"] is not None:
         replaced_at = row["replaced_at"]
+        explicitly_revoked = (
+            connection.execute(
+                text(
+                    """
+                    SELECT 1
+                    FROM zacks_ios.refresh_tokens
+                    WHERE family_id = :family_id
+                      AND revoked_at IS NOT NULL
+                      AND replaced_at IS NULL
+                    LIMIT 1
+                    """
+                ),
+                {"family_id": family_id},
+            ).scalar_one_or_none()
+            is not None
+        )
+        active_family_count = int(
+            connection.execute(
+                text(
+                    """
+                    SELECT count(*)
+                    FROM zacks_ios.refresh_tokens
+                    WHERE family_id = :family_id
+                      AND revoked_at IS NULL
+                      AND expires_at > :now
+                    """
+                ),
+                {"family_id": family_id, "now": now},
+            ).scalar_one()
+        )
         within_grace = bool(
-            isinstance(replaced_at, datetime)
+            not explicitly_revoked
+            and row["replaced_by_hash"] is not None
+            and 1 <= active_family_count <= 2
+            and isinstance(replaced_at, datetime)
             and (now - replaced_at) <= timedelta(seconds=settings.refresh_grace_seconds)
         )
         if not within_grace:
-            # Refresh token replay outside grace window revokes the entire token family.
+            # Refresh token replay outside grace window or after logout revokes the entire family.
             connection.execute(
                 text(
                     """
@@ -360,6 +438,8 @@ def rotate_refresh_token(
                 ),
                 {"now": now, "family_id": family_id},
             )
+            if not raise_on_replay:
+                return {"_replayDetected": True}
             raise HTTPException(status_code=401, detail="检测到异常令牌重用，请重新登录")
 
     profile = load_user_profile(connection, user_id=user_id, now=now)
@@ -452,6 +532,40 @@ def logout_device(
     return {"success": True, "deviceId": device_id}
 
 
+def load_stored_apple_refresh_token(
+    connection: Connection,
+    *,
+    user_id: str,
+    settings: IosSettings,
+) -> str | None:
+    """Read and decrypt stored Apple refresh token in a short transaction before HTTP revocation."""
+    user = (
+        connection.execute(
+            text(
+                """
+                SELECT status, apple_refresh_token_enc
+                FROM zacks_ios.users
+                WHERE id = :user_id
+                """
+            ),
+            {"user_id": user_id},
+        )
+        .mappings()
+        .first()
+    )
+    if user is None or user["status"] != "active":
+        raise HTTPException(status_code=404, detail="账号不存在或已注销")
+    if not user["apple_refresh_token_enc"]:
+        return None
+    try:
+        return decrypt_secret(
+            str(user["apple_refresh_token_enc"]),
+            settings.apple_refresh_fernet_key,
+        )
+    except JwtError:
+        return None
+
+
 def delete_account(
     connection: Connection,
     *,
@@ -460,6 +574,7 @@ def delete_account(
     settings: IosSettings,
     apple_client: AppleAuthClient,
     now: datetime,
+    apple_token_already_revoked: bool | None = None,
 ) -> dict[str, Any]:
     connection.execute(
         text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
@@ -482,32 +597,35 @@ def delete_account(
     if user is None or user["status"] != "active":
         raise HTTPException(status_code=404, detail="账号不存在或已注销")
 
-    apple_token_revoked = False
-    if settings.siwa_revoke_configured:
-        apple_refresh_plain: str | None = None
-        if authorization_code and authorization_code.strip():
-            try:
-                apple_refresh_plain = apple_client.exchange_authorization_code(
-                    authorization_code.strip(),
-                    now=now,
-                )
-            except AppleAuthError as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
-        elif user["apple_refresh_token_enc"]:
-            try:
-                apple_refresh_plain = decrypt_secret(
-                    str(user["apple_refresh_token_enc"]),
-                    settings.apple_refresh_fernet_key,
-                )
-            except JwtError:
-                apple_refresh_plain = None
+    if apple_token_already_revoked is not None:
+        apple_token_revoked = apple_token_already_revoked
+    else:
+        apple_token_revoked = False
+        if settings.siwa_revoke_configured:
+            apple_refresh_plain: str | None = None
+            if authorization_code and authorization_code.strip():
+                try:
+                    apple_refresh_plain = apple_client.exchange_authorization_code(
+                        authorization_code.strip(),
+                        now=now,
+                    )
+                except AppleAuthError as exc:
+                    raise HTTPException(status_code=502, detail=str(exc)) from exc
+            elif user["apple_refresh_token_enc"]:
+                try:
+                    apple_refresh_plain = decrypt_secret(
+                        str(user["apple_refresh_token_enc"]),
+                        settings.apple_refresh_fernet_key,
+                    )
+                except JwtError:
+                    apple_refresh_plain = None
 
-        if apple_refresh_plain:
-            try:
-                apple_client.revoke_refresh_token(apple_refresh_plain, now=now)
-                apple_token_revoked = True
-            except AppleAuthError as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            if apple_refresh_plain:
+                try:
+                    apple_client.revoke_refresh_token(apple_refresh_plain, now=now)
+                    apple_token_revoked = True
+                except AppleAuthError as exc:
+                    raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     connection.execute(
         text(
@@ -559,7 +677,13 @@ def delete_account(
         text(
             """
             UPDATE zacks_ios.entitlements
-            SET tier = 'free', auto_renew_status = false, updated_at = :now
+            SET tier = 'free',
+                product_id = NULL,
+                original_transaction_id = NULL,
+                expires_at = NULL,
+                grace_period_expires_at = NULL,
+                auto_renew_status = false,
+                updated_at = :now
             WHERE user_id = :user_id
             """
         ),

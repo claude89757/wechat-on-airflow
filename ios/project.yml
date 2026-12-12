@@ -28,6 +28,7 @@ targets:
       - path: ZacksTennisApp
         excludes:
           - "**/*.md"
+          - "**/*.storekit"
       - path: Shared
     info:
       path: ZacksTennisApp/Resources/Info.plist
@@ -48,6 +49,7 @@ targets:
               - zackstennis
         API_BASE_URL: $(API_BASE_URL)
         APP_GROUP_ID: $(APP_GROUP_ID)
+        KEYCHAIN_ACCESS_GROUP: $(KEYCHAIN_ACCESS_GROUP)
         LEGAL_BASE_URL: $(LEGAL_BASE_URL)
     entitlements:
       path: ZacksTennisApp/Resources/ZacksTennisApp.entitlements
@@ -57,6 +59,8 @@ targets:
         aps-environment: development
         com.apple.security.application-groups:
           - $(APP_GROUP_ID)
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(APP_BUNDLE_ID).shared
         com.apple.developer.usernotifications.time-sensitive: true
     settings:
       base:
@@ -87,6 +91,7 @@ targets:
       - path: ZacksTennisWidgets
       - path: Shared
       - path: ZacksTennisApp/Core/Config/AppConfig.swift
+      - path: ZacksTennisApp/Core/Auth/AuthSessionCoordinator.swift
       - path: ZacksTennisApp/Core/Auth/KeychainStore.swift
       - path: ZacksTennisApp/Core/Models/M2Models.swift
     info:
@@ -99,12 +104,15 @@ targets:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
         API_BASE_URL: $(API_BASE_URL)
         APP_GROUP_ID: $(APP_GROUP_ID)
+        KEYCHAIN_ACCESS_GROUP: $(KEYCHAIN_ACCESS_GROUP)
         LEGAL_BASE_URL: $(LEGAL_BASE_URL)
     entitlements:
       path: ZacksTennisWidgets/ZacksTennisWidgets.entitlements
       properties:
         com.apple.security.application-groups:
           - $(APP_GROUP_ID)
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(APP_BUNDLE_ID).shared
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(WIDGET_BUNDLE_ID)

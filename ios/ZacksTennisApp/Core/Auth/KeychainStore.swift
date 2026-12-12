@@ -11,12 +11,22 @@ protocol SessionStoring: Sendable {
 final class KeychainSessionStore: SessionStoring, Sendable {
     private let service: String
     private let accessGroup: String?
+    private let legacyAccessGroup: String?
     private let sessionAccount = "zacks.ios.auth.session"
     private let deviceAccount = "zacks.ios.device.id"
 
-    init(service: String = "com.zacks.tennisalerts.auth", accessGroup: String? = nil) {
+    init(
+        service: String = "com.zacks.tennisalerts.auth",
+        accessGroup: String? = nil,
+        legacyAccessGroup: String? = nil
+    ) {
         self.service = service
         self.accessGroup = accessGroup
+        if let legacyAccessGroup, legacyAccessGroup != accessGroup {
+            self.legacyAccessGroup = legacyAccessGroup
+        } else {
+            self.legacyAccessGroup = nil
+        }
     }
 
     func loadSession() -> StoredAuthSession? {
@@ -46,27 +56,45 @@ final class KeychainSessionStore: SessionStoring, Sendable {
         return fresh
     }
 
-    private func baseQuery(account: String, includeAccessGroup: Bool) -> [String: Any] {
+    private func baseQuery(account: String, group: String?) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        if includeAccessGroup, let accessGroup, !accessGroup.isEmpty {
-            query[kSecAttrAccessGroup as String] = accessGroup
+        if let group, !group.isEmpty {
+            query[kSecAttrAccessGroup as String] = group
         }
         return query
     }
 
     private func read(account: String) -> Data? {
-        if let data = readInternal(account: account, includeAccessGroup: true) {
+        if let accessGroup, !accessGroup.isEmpty,
+           let data = readInternal(account: account, group: accessGroup) {
             return data
         }
-        return readInternal(account: account, includeAccessGroup: false)
+        // Seamless upgrade migration from earlier builds using App Group or default Keychain bucket.
+        if let legacyAccessGroup, !legacyAccessGroup.isEmpty,
+           let data = readInternal(account: account, group: legacyAccessGroup) {
+            migrateToPrimary(data, account: account)
+            return data
+        }
+        if let data = readInternal(account: account, group: nil) {
+            migrateToPrimary(data, account: account)
+            return data
+        }
+        return nil
     }
 
-    private func readInternal(account: String, includeAccessGroup: Bool) -> Data? {
-        var query = baseQuery(account: account, includeAccessGroup: includeAccessGroup)
+    private func migrateToPrimary(_ data: Data, account: String) {
+        guard let accessGroup, !accessGroup.isEmpty else { return }
+        if upsertInternal(data, account: account, group: accessGroup) {
+            deleteFromOtherGroups(account: account, keeping: accessGroup)
+        }
+    }
+
+    private func readInternal(account: String, group: String?) -> Data? {
+        var query = baseQuery(account: account, group: group)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
@@ -76,16 +104,60 @@ final class KeychainSessionStore: SessionStoring, Sendable {
     }
 
     private func write(_ data: Data, account: String) {
-        if writeInternal(data, account: account, includeAccessGroup: true) {
+        if let accessGroup, !accessGroup.isEmpty,
+           upsertInternal(data, account: account, group: accessGroup) {
+            // Remove older duplicates ONLY in non-primary groups so we never wipe accessGroup itself.
+            deleteFromOtherGroups(account: account, keeping: accessGroup)
             return
         }
-        // Unsigned simulator builds without Keychain Sharing entitlement fall back cleanly.
-        _ = writeInternal(data, account: account, includeAccessGroup: false)
+        // Unsigned simulator builds without Keychain Sharing entitlement fall back cleanly
+        // and remove stale primary/legacy items if any existed.
+        if let accessGroup, !accessGroup.isEmpty {
+            SecItemDelete(baseQuery(account: account, group: accessGroup) as CFDictionary)
+        }
+        if let legacyAccessGroup, !legacyAccessGroup.isEmpty {
+            SecItemDelete(baseQuery(account: account, group: legacyAccessGroup) as CFDictionary)
+        }
+        _ = upsertInternal(data, account: account, group: nil)
     }
 
-    private func writeInternal(_ data: Data, account: String, includeAccessGroup: Bool) -> Bool {
-        let query = baseQuery(account: account, includeAccessGroup: includeAccessGroup)
-        SecItemDelete(query as CFDictionary)
+    /// Deletes stale copies of `account` in every keychain access group EXCEPT `primaryGroup`.
+    /// Never calls `SecItemDelete` without `kSecAttrAccessGroup`, which would also delete `primaryGroup`.
+    private func deleteFromOtherGroups(account: String, keeping primaryGroup: String) {
+        var query = baseQuery(account: account, group: nil)
+        query[kSecReturnAttributes as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let items = result as? [[String: Any]] else {
+            return
+        }
+        var groupsToDelete: Set<String> = []
+        for item in items {
+            if let group = item[kSecAttrAccessGroup as String] as? String,
+               !group.isEmpty,
+               group != primaryGroup {
+                groupsToDelete.insert(group)
+            }
+        }
+        for otherGroup in groupsToDelete {
+            SecItemDelete(baseQuery(account: account, group: otherGroup) as CFDictionary)
+        }
+    }
+
+    private func upsertInternal(_ data: Data, account: String, group: String?) -> Bool {
+        let query = baseQuery(account: account, group: group)
+        let updateFields: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, updateFields as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus != errSecItemNotFound {
+            return false
+        }
         var attributes = query
         attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -93,7 +165,12 @@ final class KeychainSessionStore: SessionStoring, Sendable {
     }
 
     private func delete(account: String) {
-        SecItemDelete(baseQuery(account: account, includeAccessGroup: true) as CFDictionary)
-        SecItemDelete(baseQuery(account: account, includeAccessGroup: false) as CFDictionary)
+        if let accessGroup, !accessGroup.isEmpty {
+            SecItemDelete(baseQuery(account: account, group: accessGroup) as CFDictionary)
+        }
+        if let legacyAccessGroup, !legacyAccessGroup.isEmpty {
+            SecItemDelete(baseQuery(account: account, group: legacyAccessGroup) as CFDictionary)
+        }
+        SecItemDelete(baseQuery(account: account, group: nil) as CFDictionary)
     }
 }

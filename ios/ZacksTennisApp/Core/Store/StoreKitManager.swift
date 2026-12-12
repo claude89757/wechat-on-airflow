@@ -104,6 +104,23 @@ final class StoreKitManager: ObservableObject {
         }
     }
 
+    func syncUnfinishedTransactions(
+        verifyHandler: @escaping @Sendable (String) async throws -> VerifyIapResponse,
+        onVerified: @escaping @MainActor (VerifyIapResponse) -> Void
+    ) async {
+        for await result in Transaction.unfinished {
+            guard case .verified(let transaction) = result else { continue }
+            guard Self.productIDs.contains(transaction.productID) else { continue }
+            do {
+                let verified = try await verifyHandler(result.jwsRepresentation)
+                await transaction.finish()
+                onVerified(verified)
+            } catch {
+                // Keep unfinished so next launch/sign-in can retry.
+            }
+        }
+    }
+
     func restorePurchases(
         verifyHandler: @escaping @Sendable (String) async throws -> VerifyIapResponse
     ) async throws -> VerifyIapResponse? {
@@ -113,10 +130,20 @@ final class StoreKitManager: ObservableObject {
 
         try await StoreKit.AppStore.sync()
         var latestVerified: VerifyIapResponse?
+        var lastError: Error?
         for await result in Transaction.currentEntitlements {
             guard case .verified(let transaction) = result else { continue }
             guard Self.productIDs.contains(transaction.productID) else { continue }
-            latestVerified = try await verifyHandler(result.jwsRepresentation)
+            do {
+                let verified = try await verifyHandler(result.jwsRepresentation)
+                await transaction.finish()
+                latestVerified = verified
+            } catch {
+                lastError = error
+            }
+        }
+        if latestVerified == nil, let lastError {
+            throw lastError
         }
         return latestVerified
     }

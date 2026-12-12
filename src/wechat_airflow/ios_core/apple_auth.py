@@ -19,6 +19,7 @@ APPLE_JWKS_URL: Final = "https://appleid.apple.com/auth/keys"
 APPLE_TOKEN_URL: Final = "https://appleid.apple.com/auth/token"
 APPLE_REVOKE_URL: Final = "https://appleid.apple.com/auth/revoke"
 JWKS_CACHE_TTL_SECONDS: Final = 3600
+JWKS_FORCE_REFRESH_COOLDOWN_SECONDS: Final = 60
 
 
 class AppleAuthError(RuntimeError):
@@ -50,12 +51,13 @@ class AppleAuthClient(Protocol):
 class HttpAppleAuthClient:
     """Production Sign in with Apple client with bounded JWKS caching and strict timeouts."""
 
-    def __init__(self, settings: IosSettings, *, timeout_seconds: float = 10.0) -> None:
+    def __init__(self, settings: IosSettings, *, timeout_seconds: float = 5.0) -> None:
         self._settings = settings
         self._timeout = timeout_seconds
         self._lock = threading.Lock()
         self._jwks_by_kid: dict[str, dict[str, Any]] = {}
         self._jwks_fetched_at = 0.0
+        self._last_force_fetch_at: float | None = None
 
     def _fetch_jwks(self, *, force: bool = False) -> dict[str, dict[str, Any]]:
         now_mono = time.monotonic()
@@ -64,6 +66,13 @@ class HttpAppleAuthClient:
                 not force
                 and self._jwks_by_kid
                 and (now_mono - self._jwks_fetched_at) < JWKS_CACHE_TTL_SECONDS
+            ):
+                return dict(self._jwks_by_kid)
+            if (
+                force
+                and self._jwks_by_kid
+                and self._last_force_fetch_at is not None
+                and (now_mono - self._last_force_fetch_at) < JWKS_FORCE_REFRESH_COOLDOWN_SECONDS
             ):
                 return dict(self._jwks_by_kid)
         try:
@@ -80,9 +89,12 @@ class HttpAppleAuthClient:
             for item in keys
             if isinstance(item, dict) and item.get("kid")
         }
+        fetched_mono = time.monotonic()
         with self._lock:
             self._jwks_by_kid = mapped
-            self._jwks_fetched_at = time.monotonic()
+            self._jwks_fetched_at = fetched_mono
+            if force:
+                self._last_force_fetch_at = fetched_mono
         return mapped
 
     def _client_secret(self, *, now: datetime) -> str:

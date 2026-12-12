@@ -7,6 +7,57 @@ enum CourtNotificationAction {
     static let pauseDateActionID = "PAUSE_DATE"
     static let openVenueNotificationName = Notification.Name("zacks.ios.openVenueFromPush")
     static let apnsTokenUpdatedNotificationName = Notification.Name("zacks.ios.apnsTokenUpdated")
+    static let datePausesUpdatedNotificationName = Notification.Name("zacks.ios.datePausesUpdated")
+}
+
+struct PendingVenuePushNavigation: Equatable, Sendable {
+    let venueId: String
+    let bookingDate: String?
+}
+
+/// Buffers cold-launch APNs token registrations and notification taps until AppStore attaches.
+@MainActor
+final class PushEventBridge {
+    static let shared = PushEventBridge()
+
+    private(set) var latestApnsToken: String?
+    private(set) var latestApnsEnvironment: String = ZacksAppDelegate.currentApnsEnvironment
+    private var pendingVenueNavigation: PendingVenuePushNavigation?
+
+    private init() {}
+
+    func recordApnsToken(_ token: String, environment: String) {
+        latestApnsToken = token
+        latestApnsEnvironment = environment
+        NotificationCenter.default.post(
+            name: CourtNotificationAction.apnsTokenUpdatedNotificationName,
+            object: nil,
+            userInfo: [
+                "apnsToken": token,
+                "apnsEnvironment": environment,
+            ]
+        )
+    }
+
+    func recordVenueNavigation(venueId: String, bookingDate: String?) {
+        let nav = PendingVenuePushNavigation(venueId: venueId, bookingDate: bookingDate)
+        pendingVenueNavigation = nav
+        var userInfo: [String: Any] = ["venueId": venueId]
+        if let bookingDate {
+            userInfo["bookingDate"] = bookingDate
+        }
+        NotificationCenter.default.post(
+            name: CourtNotificationAction.openVenueNotificationName,
+            object: nil,
+            userInfo: userInfo
+        )
+    }
+
+    func consumePendingVenueNavigation() -> PendingVenuePushNavigation? {
+        let nav = pendingVenueNavigation
+        pendingVenueNavigation = nil
+        return nav
+    }
 }
 
 struct ParsedPushPayload: Equatable, Sendable {
@@ -66,14 +117,10 @@ final class ZacksAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
     ) {
         let hexToken = deviceToken.map { String(format: "%02x", $0) }.joined()
-        NotificationCenter.default.post(
-            name: CourtNotificationAction.apnsTokenUpdatedNotificationName,
-            object: nil,
-            userInfo: [
-                "apnsToken": hexToken,
-                "apnsEnvironment": Self.currentApnsEnvironment,
-            ]
-        )
+        let env = Self.currentApnsEnvironment
+        Task { @MainActor in
+            PushEventBridge.shared.recordApnsToken(hexToken, environment: env)
+        }
     }
 
     func application(
@@ -104,30 +151,55 @@ final class ZacksAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
            let venueId = parsed.venueId,
            venueId != "self_test" {
             await MainActor.run {
-                NotificationCenter.default.post(
-                    name: CourtNotificationAction.openVenueNotificationName,
-                    object: nil,
-                    userInfo: ["venueId": venueId]
+                PushEventBridge.shared.recordVenueNavigation(
+                    venueId: venueId,
+                    bookingDate: parsed.bookingDate
                 )
             }
         }
     }
 
     private func handleBackgroundDatePause(bookingDate: String) async {
-        let bgTaskID = await MainActor.run {
-            UIApplication.shared.beginBackgroundTask(withName: "zacks.pauseDateFromPush")
+        final class TaskTokenBox: @unchecked Sendable {
+            var id: UIBackgroundTaskIdentifier = .invalid
         }
-        defer {
-            Task { @MainActor in
-                if bgTaskID != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTaskID)
+        let tokenBox = TaskTokenBox()
+        await MainActor.run {
+            tokenBox.id = UIApplication.shared.beginBackgroundTask(withName: "zacks.pauseDateFromPush") {
+                let activeID = tokenBox.id
+                tokenBox.id = .invalid
+                if activeID != .invalid {
+                    UIApplication.shared.endBackgroundTask(activeID)
                 }
             }
         }
+
         let config = AppConfig.load()
-        let keychain = KeychainSessionStore(accessGroup: config.appGroupID)
+        let keychain = KeychainSessionStore(
+            accessGroup: config.keychainAccessGroup,
+            legacyAccessGroup: config.appGroupID
+        )
         let coordinator = AuthSessionCoordinator(store: keychain, appGroupID: config.appGroupID)
         let client = URLSessionTennisAPIClient(baseURL: config.apiBaseURL, authCoordinator: coordinator)
-        _ = try? await client.updateDatePauses(action: "pause", dates: [bookingDate])
+        if let updated = try? await client.updateDatePauses(action: "pause", dates: [bookingDate]) {
+            await MainActor.run {
+                NotificationCenter.default.post(
+                    name: CourtNotificationAction.datePausesUpdatedNotificationName,
+                    object: nil,
+                    userInfo: [
+                        "serverDate": updated.serverDate,
+                        "pausedDates": updated.pausedDates,
+                    ]
+                )
+            }
+        }
+
+        await MainActor.run {
+            let activeID = tokenBox.id
+            tokenBox.id = .invalid
+            if activeID != .invalid {
+                UIApplication.shared.endBackgroundTask(activeID)
+            }
+        }
     }
 }

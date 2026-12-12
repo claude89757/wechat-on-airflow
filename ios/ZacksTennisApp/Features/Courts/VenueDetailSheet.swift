@@ -67,6 +67,13 @@ struct VenueDetailSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     heroHeader(meta: meta, snapshot: snapshot, isFavorite: isFavorite, palette: palette)
+
+                    if let error = store.errorMessage {
+                        FloatingToastView(message: error, isError: true, palette: palette) {
+                            withAnimation { store.errorMessage = nil }
+                        }
+                    }
+
                     datePillsStrip(palette: palette)
 
                     HStack {
@@ -148,6 +155,11 @@ struct VenueDetailSheet: View {
             }
             .safeAreaInset(edge: .bottom) {
                 stickyActionBar(palette: palette)
+            }
+            .onChange(of: store.selectedVenueInitialDateISO) { _, newDate in
+                if let newDate, !newDate.isEmpty {
+                    selectedDateISO = newDate
+                }
             }
         }
     }
@@ -295,12 +307,12 @@ struct VenueDetailSheet: View {
                             .fill(palette.surfaceSecondary)
                             .frame(height: 10)
 
-                        ForEach(row.blocks) { block in
+                        ForEach(blocksToShow.filter { $0.timelineWidthFraction > 0 }) { block in
                             let x = geo.size.width * block.timelineStartFraction
                             let w = max(10, geo.size.width * block.timelineWidthFraction)
                             Capsule()
                                 .fill(block.isPrimeEvening ? palette.accent : palette.openSlot)
-                                .frame(width: min(w, geo.size.width - x), height: 10)
+                                .frame(width: min(w, max(0, geo.size.width - x)), height: 10)
                                 .offset(x: x)
                         }
                     }
@@ -407,11 +419,8 @@ struct VenueDetailSheet: View {
             HStack(spacing: 10) {
                 Button {
                     Haptics.medium()
-                    let targetID = currentVenue.id
+                    store.requestCreateAlertAfterVenueDismiss(venueID: currentVenue.id)
                     dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        store.openCreateAlert(prefillVenueID: targetID)
-                    }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "bell.badge.fill")
@@ -446,7 +455,7 @@ struct VenueDetailSheet: View {
                         copiedBanner ? palette.openSlot : palette.accent,
                         in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                     )
-                    .foregroundStyle(copiedBanner ? Color.white : palette.accentForeground)
+                    .foregroundStyle(palette.accentForeground)
                 }
                 .buttonStyle(.plain)
                 .disabled(currentVenue.bookingChannel.copyablePayload == nil)

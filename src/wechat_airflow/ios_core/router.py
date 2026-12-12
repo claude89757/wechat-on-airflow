@@ -19,12 +19,15 @@ from wechat_airflow.host_core.domain import (
     utc_now,
 )
 
-from .apple_auth import AppleAuthClient, HttpAppleAuthClient
+from .apple_auth import AppleAuthClient, AppleAuthError, HttpAppleAuthClient
 from .auth_service import (
     IosPrincipal,
     delete_account,
+    load_stored_apple_refresh_token,
     load_user_profile,
     logout_device,
+    normalize_device_id,
+    require_active_user,
     rotate_refresh_token,
     sign_in_with_apple,
     verify_access_token,
@@ -38,6 +41,7 @@ from .domain import (
     tier_policy_payload,
 )
 from .iap_service import process_apple_notification_v2, verify_and_record_transaction
+from .jwt_crypto import encrypt_secret
 from .settings import IosSettings, load_ios_settings
 from .subscriptions_service import (
     create_subscription,
@@ -75,22 +79,18 @@ def _principal(
     now: datetime,
     required: bool,
 ) -> IosPrincipal | None:
-    authorization = request.headers.get("authorization", "")
-    if not authorization.startswith("Bearer "):
+    authorization = request.headers.get("authorization", "").strip()
+    if not authorization:
         if required:
             raise HTTPException(status_code=401, detail="请先通过 Apple 账号登录")
         return None
-    token = authorization[7:].strip()
-    if not token:
-        if required:
-            raise HTTPException(status_code=401, detail="请先通过 Apple 账号登录")
-        return None
-    try:
-        return verify_access_token(token, settings=settings, now=now)
-    except HTTPException:
-        if required:
-            raise
-        return None
+    parts = authorization.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise HTTPException(status_code=401, detail="请先通过 Apple 账号登录")
+    token = parts[1].strip()
+    # Whenever a caller explicitly supplies a Bearer token (even on optional routes like
+    # /bootstrap), an expired or invalid token MUST return 401 so iOS auto-refresh runs.
+    return verify_access_token(token, settings=settings, now=now)
 
 
 def _serialize_slot(row: dict[str, Any]) -> dict[str, Any]:
@@ -167,6 +167,7 @@ class AppleServerNotificationRequest(BaseModel):
 def ios_healthz() -> dict[str, Any]:
     ensure_ios_schema()
     schema_ready = ios_schema_ready()
+    settings = _ios_settings()
     with transaction() as connection:
         push_enabled = bool(
             connection.execute(
@@ -176,6 +177,7 @@ def ios_healthz() -> dict[str, Any]:
     return {
         "ok": schema_ready,
         "service": "zacks-ios-api",
+        "deploymentCommit": settings.deployment_commit,
         "schemaReady": schema_ready,
         "schemaRevision": IOS_SCHEMA_REVISION,
         "pushEnabled": push_enabled,
@@ -242,45 +244,47 @@ def ios_bootstrap(request: Request) -> dict[str, Any]:
         }
         if principal is not None:
             profile = load_user_profile(connection, user_id=principal.user_id, now=now)
-            if profile is not None:
-                active_subs = int(
-                    connection.execute(
-                        text(
-                            """
-                            SELECT count(*)
-                            FROM zacks_ios.subscriptions
-                            WHERE user_id = :user_id
-                              AND active = true
-                              AND paused_by_downgrade = false
-                              AND active_until > :now
-                            """
-                        ),
-                        {"user_id": principal.user_id, "now": now},
-                    ).scalar_one()
-                )
-                pushes_today = int(
-                    connection.execute(
-                        text(
-                            """
-                            SELECT COALESCE(used_count, 0)
-                            FROM zacks_ios.push_daily_claims
-                            WHERE user_id = :user_id AND shanghai_day = :today
-                            """
-                        ),
-                        {"user_id": principal.user_id, "today": shanghai_today},
-                    ).scalar_one_or_none()
-                    or 0
-                )
-                identity_payload = {
-                    "authenticated": True,
-                    "userId": profile["userId"],
-                    "shortId": profile["shortId"],
-                    "tier": profile["tier"],
-                    "activeSubscriptions": active_subs,
-                    "pushesToday": pushes_today,
-                    "preferences": profile["preferences"],
-                    "entitlement": profile["entitlement"],
-                }
+            if profile is None:
+                raise HTTPException(status_code=401, detail="账号不可用或已注销，请重新登录")
+            active_subs = int(
+                connection.execute(
+                    text(
+                        """
+                        SELECT count(*)
+                        FROM zacks_ios.subscriptions
+                        WHERE user_id = :user_id
+                          AND active = true
+                          AND paused_by_downgrade = false
+                          AND active_until > :now
+                          AND (auto_renew = false OR :tier = 'pro')
+                        """
+                    ),
+                    {"user_id": principal.user_id, "now": now, "tier": profile["tier"]},
+                ).scalar_one()
+            )
+            pushes_today = int(
+                connection.execute(
+                    text(
+                        """
+                        SELECT COALESCE(used_count, 0)
+                        FROM zacks_ios.push_daily_claims
+                        WHERE user_id = :user_id AND shanghai_day = :today
+                        """
+                    ),
+                    {"user_id": principal.user_id, "today": shanghai_today},
+                ).scalar_one_or_none()
+                or 0
+            )
+            identity_payload = {
+                "authenticated": True,
+                "userId": profile["userId"],
+                "shortId": profile["shortId"],
+                "tier": profile["tier"],
+                "activeSubscriptions": active_subs,
+                "pushesToday": pushes_today,
+                "preferences": profile["preferences"],
+                "entitlement": profile["entitlement"],
+            }
 
     try:
         visible_venues = active_venue_status(venue_rows)
@@ -415,16 +419,50 @@ def ios_auth_apple(body: AppleSignInRequest) -> dict[str, Any]:
     settings = _ios_settings()
     now = utc_now()
     apple_client = _apple_auth_client(settings)
+    normalized_device = normalize_device_id(body.deviceId)
+    if not body.identityToken.strip():
+        raise HTTPException(status_code=400, detail="缺少 Apple 登录凭证")
+    # Perform outbound Apple JWKS/token HTTP calls outside the PostgreSQL transaction.
+    try:
+        verified = apple_client.verify_identity_token(
+            body.identityToken.strip(),
+            raw_nonce=body.rawNonce.strip() if body.rawNonce and body.rawNonce.strip() else None,
+            now=now,
+        )
+    except AppleAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    encrypted_apple_refresh: str | None = None
+    if (
+        body.authorizationCode
+        and body.authorizationCode.strip()
+        and settings.siwa_revoke_configured
+    ):
+        try:
+            apple_refresh = apple_client.exchange_authorization_code(
+                body.authorizationCode.strip(),
+                now=now,
+            )
+        except AppleAuthError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if apple_refresh:
+            encrypted_apple_refresh = encrypt_secret(
+                apple_refresh, settings.apple_refresh_fernet_key
+            )
+
     with transaction() as connection:
         return sign_in_with_apple(
             connection,
             identity_token=body.identityToken,
             raw_nonce=body.rawNonce,
             authorization_code=body.authorizationCode,
-            device_id=body.deviceId,
+            device_id=normalized_device,
             settings=settings,
             apple_client=apple_client,
             now=now,
+            verified_identity=verified,
+            encrypted_apple_refresh=encrypted_apple_refresh,
+            skip_apple_http=True,
         )
 
 
@@ -434,13 +472,17 @@ def ios_auth_refresh(body: RefreshTokenRequest) -> dict[str, Any]:
     settings = _ios_settings()
     now = utc_now()
     with transaction() as connection:
-        return rotate_refresh_token(
+        result = rotate_refresh_token(
             connection,
             refresh_token=body.refreshToken,
             device_id=body.deviceId,
             settings=settings,
             now=now,
+            raise_on_replay=False,
         )
+    if result.get("_replayDetected"):
+        raise HTTPException(status_code=401, detail="检测到异常令牌重用，请重新登录")
+    return result
 
 
 @router.post("/auth/logout")
@@ -469,6 +511,39 @@ def ios_delete_account(request: Request, body: DeleteAccountRequest) -> dict[str
     principal = _principal(request, settings=settings, now=now, required=True)
     assert principal is not None
     apple_client = _apple_auth_client(settings)
+
+    # Always verify active user (and load stored Apple refresh token if needed)
+    # in a short transaction before invoking any outbound Apple HTTP calls.
+    apple_token_revoked: bool | None = None
+    if settings.siwa_revoke_configured:
+        stored_refresh: str | None = None
+        has_auth_code = bool(body.authorizationCode and body.authorizationCode.strip())
+        with transaction() as connection:
+            if has_auth_code:
+                require_active_user(connection, user_id=principal.user_id)
+            else:
+                stored_refresh = load_stored_apple_refresh_token(
+                    connection, user_id=principal.user_id, settings=settings
+                )
+        apple_refresh_plain: str | None = stored_refresh
+        if has_auth_code:
+            assert body.authorizationCode is not None
+            try:
+                apple_refresh_plain = apple_client.exchange_authorization_code(
+                    body.authorizationCode.strip(),
+                    now=now,
+                )
+            except AppleAuthError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if apple_refresh_plain:
+            try:
+                apple_client.revoke_refresh_token(apple_refresh_plain, now=now)
+                apple_token_revoked = True
+            except AppleAuthError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        else:
+            apple_token_revoked = False
+
     with transaction() as connection:
         return delete_account(
             connection,
@@ -477,6 +552,7 @@ def ios_delete_account(request: Request, body: DeleteAccountRequest) -> dict[str
             settings=settings,
             apple_client=apple_client,
             now=now,
+            apple_token_already_revoked=apple_token_revoked,
         )
 
 
@@ -516,6 +592,7 @@ def ios_update_preferences(
             user_id=principal.user_id,
             payload=body.model_dump(),
             now=now,
+            provided_fields=set(body.model_fields_set),
         )
 
 
@@ -532,6 +609,8 @@ def ios_self_test_push(request: Request) -> dict[str, Any]:
             user_id=principal.user_id,
             device_id=principal.device_id,
             now=now,
+            apns_configured=settings.apns_configured,
+            require_push_enabled=True,
         )
 
 

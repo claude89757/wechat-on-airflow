@@ -9,8 +9,9 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
-from wechat_airflow.host_core.domain import VENUES, jsonable_datetime
+from wechat_airflow.host_core.domain import SHANGHAI, VENUES, jsonable_datetime
 
+from .auth_service import require_active_user
 from .domain import resolve_inspection_window, resolve_lulu_status
 from .subscriptions_service import effective_tier
 
@@ -21,6 +22,7 @@ def build_widget_summary(
     user_id: str,
     now: datetime,
 ) -> dict[str, Any]:
+    require_active_user(connection, user_id=user_id)
     tier = effective_tier(connection, user_id, now)
     pro_active = tier == "pro"
     window = resolve_inspection_window(now)
@@ -124,14 +126,43 @@ def build_widget_summary(
             }
         )
 
+    active_sub_count = int(
+        connection.execute(
+            text(
+                """
+                SELECT count(*)
+                FROM zacks_ios.subscriptions
+                WHERE user_id = :user_id
+                  AND active = true
+                  AND paused_by_downgrade = false
+                  AND active_until > :now
+                """
+            ),
+            {"user_id": user_id, "now": now},
+        ).scalar_one()
+    )
+    shanghai_today = now.astimezone(SHANGHAI).date()
+    pushes_today = int(
+        connection.execute(
+            text(
+                """
+                SELECT COALESCE(used_count, 0)
+                FROM zacks_ios.push_daily_claims
+                WHERE user_id = :user_id AND shanghai_day = :today
+                """
+            ),
+            {"user_id": user_id, "today": shanghai_today},
+        ).scalar_one_or_none()
+        or 0
+    )
     venue_items.sort(key=lambda item: (-item["openSlots"], item["name"]))
     lulu = resolve_lulu_status(
         service_online=True,
         healthy_venues=healthy_count,
         total_venues=len(venue_rows),
         authenticated=True,
-        subscription_count=len(subscribed_venue_ids),
-        pushes_today=0,
+        subscription_count=active_sub_count,
+        pushes_today=pushes_today,
         available_slot_count=total_open,
         is_off_hours=window.is_off_hours,
     )

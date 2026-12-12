@@ -38,6 +38,32 @@ final class TimelineAndThemeTests: XCTestCase {
         XCTAssertTrue(blocks[1].isPrimeEvening)
     }
 
+    func testRejectsMalformedClockValuesAndHidesOutOfTimelineWindowBlocks() {
+        let malformed = [
+            CourtSlot(
+                eventKey: "bad1", venueId: "dsh", courtName: "1号场",
+                bookingDate: "2026-12-12", startTime: "24:30", endTime: "25:00",
+                firstObservedAt: nil, lastObservedAt: nil
+            ),
+            CourtSlot(
+                eventKey: "early", venueId: "dsh", courtName: "1号场",
+                bookingDate: "2026-12-12", startTime: "05:00", endTime: "06:30",
+                firstObservedAt: nil, lastObservedAt: nil
+            ),
+            CourtSlot(
+                eventKey: "valid", venueId: "dsh", courtName: "1号场",
+                bookingDate: "2026-12-12", startTime: "23:00", endTime: "24:00",
+                firstObservedAt: nil, lastObservedAt: nil
+            ),
+        ]
+        let blocks = SlotTimelineEngine.coalesce(slots: malformed)
+        XCTAssertEqual(blocks.count, 2)
+        XCTAssertEqual(blocks[0].rangeLabel, "05:00–06:30")
+        XCTAssertEqual(blocks[0].timelineWidthFraction, 0)
+        XCTAssertEqual(blocks[1].rangeLabel, "23:00–24:00")
+        XCTAssertEqual(blocks[1].timelineWidthFraction, 0)
+    }
+
     func testSnapshotComputesEveningRadarVectorAndPrioritizesPrimeEveningCourts() {
         let venue = VenueSummary(
             id: "dsh",

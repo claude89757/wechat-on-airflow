@@ -47,7 +47,11 @@ def enqueue_ios_pushes(
                 return 0
             return _match_and_enqueue(connection, observation, now)
     except Exception as exc:
-        LOGGER.warning("iOS push matching skipped due to isolated error: %s", type(exc).__name__)
+        LOGGER.warning(
+            "iOS push matching skipped due to isolated error: %s",
+            type(exc).__name__,
+            exc_info=True,
+        )
         return 0
 
 
@@ -187,7 +191,17 @@ def _match_and_enqueue(
                             :booking_date, :slot_start_at, 'court_alert', :tier, :collapse_id,
                             CAST(:payload AS jsonb), 'pending', 0, :next_attempt_at, :now, :now
                         )
-                        ON CONFLICT (subscription_id, event_key, device_id) DO NOTHING
+                        ON CONFLICT (subscription_id, event_key, device_id) DO UPDATE SET
+                            status = 'pending',
+                            attempt_count = 0,
+                            tier = EXCLUDED.tier,
+                            payload_json = EXCLUDED.payload_json,
+                            next_attempt_at = EXCLUDED.next_attempt_at,
+                            lease_owner = NULL,
+                            lease_until = NULL,
+                            updated_at = EXCLUDED.updated_at
+                        WHERE zacks_ios.push_outbox.status = 'cancelled_paused'
+                          AND zacks_ios.push_outbox.submitted_at IS NULL
                         RETURNING id
                         """
                     ),

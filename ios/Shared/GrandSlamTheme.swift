@@ -302,7 +302,15 @@ struct ThemePalette: Sendable {
 }
 
 enum ThemeStorageKeys {
-    static let defaultAppGroupID = "group.com.zacks.tennisalerts"
+    static var defaultAppGroupID: String {
+        if let configured = (Bundle.main.object(forInfoDictionaryKey: "APP_GROUP_ID") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !configured.isEmpty,
+           !configured.contains("$(") {
+            return configured
+        }
+        return "group.com.zacks.tennisalerts"
+    }
     static let themeKey = "zacks.grandSlamTheme.v1"
     static let appearanceKey = "zacks.appearanceMode.v1"
 
@@ -335,6 +343,7 @@ final class ThemeManager: ObservableObject {
     @Published var appearance: AppAppearanceMode {
         didSet {
             defaults.set(appearance.rawValue, forKey: ThemeStorageKeys.appearanceKey)
+            WidgetCenter.shared.reloadAllTimelines()
         }
     }
 

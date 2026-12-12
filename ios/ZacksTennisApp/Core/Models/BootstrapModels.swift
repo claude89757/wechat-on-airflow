@@ -217,21 +217,34 @@ struct VenueSlotsResponse: Codable, Equatable, Sendable {
 }
 
 enum TimestampFormatter {
-    static func relativeInspectionLabel(from isoString: String?, now: Date = Date()) -> String {
+    static func relativeTimeLabel(
+        from isoString: String?,
+        suffix: String,
+        emptyLabel: String,
+        now: Date = Date()
+    ) -> String {
         guard let isoString, let date = parseISO8601(isoString) else {
-            return "尚未巡检"
+            return emptyLabel
         }
         let elapsed = max(0, Int(now.timeIntervalSince(date)))
         if elapsed < 60 {
-            return "刚刚巡检"
+            return "刚刚\(suffix)"
         }
         if elapsed < 3600 {
-            return "\(elapsed / 60) 分钟前巡检"
+            return "\(elapsed / 60) 分钟前\(suffix)"
         }
         if elapsed < 86400 {
-            return "\(elapsed / 3600) 小时前巡检"
+            return "\(elapsed / 3600) 小时前\(suffix)"
         }
-        return "\(elapsed / 86400) 天前巡检"
+        return "\(elapsed / 86400) 天前\(suffix)"
+    }
+
+    static func relativeInspectionLabel(from isoString: String?, now: Date = Date()) -> String {
+        relativeTimeLabel(from: isoString, suffix: "巡检", emptyLabel: "尚未巡检", now: now)
+    }
+
+    static func relativePushLabel(from isoString: String?, now: Date = Date()) -> String {
+        relativeTimeLabel(from: isoString, suffix: "推送", emptyLabel: "刚刚推送", now: now)
     }
 
     static func parseISO8601(_ value: String) -> Date? {

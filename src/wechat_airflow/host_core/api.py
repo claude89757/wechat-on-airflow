@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import requests
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
@@ -112,7 +113,18 @@ async def protect_origin(request: Request, call_next):  # type: ignore[no-untype
     )
     if not allowed:
         return JSONResponse({"error": "未授权"}, status_code=401)
-    return await call_next(request)
+    response = await call_next(request)
+    if request.url.path.startswith(f"{API_PREFIX}/ios/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("Vary", "Authorization")
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error_handler(
+    _request: Request, _exc: RequestValidationError
+) -> JSONResponse:
+    return JSONResponse({"error": "请求参数格式无效"}, status_code=422)
 
 
 @app.exception_handler(HTTPException)

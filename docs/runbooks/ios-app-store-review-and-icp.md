@@ -9,7 +9,7 @@
    - 在 Apple Developer 后台为两个 Bundle ID 开启对应 Capabilities：
      - 主 App：`Sign in with Apple`、`Push Notifications`、`Time Sensitive Notifications`、`App Groups`、`In-App Purchase`。
      - Widget Extension：`App Groups`。
-2. **VPS Root-Owned Secrets**（存放在 `/etc/wechat-on-airflow/secrets/`，权限 `0600`）：
+2. **VPS Root-Owned Secrets**（存放在 `/etc/wechat-on-airflow/secrets/`，属主 `root:0`，权限 `0640` 以允许容器组 `0` 只读挂载）：
    - `apple_bundle_id`、`apple_team_id`
    - `apple_siwa_key_id`、`apple_siwa_key.p8`（用于 `/auth/token` 与删号 `/auth/revoke`）
    - `apple_apns_key_id`、`apple_apns_key.p8`（用于 APNs HTTP/2 推送）
@@ -60,7 +60,7 @@ Instant self-service account deletion (including Apple /auth/revoke) is availabl
 ```
 
 ## 4. 审核演示录屏分镜（建议 60–90 秒，深圳白天录制）
-1. 游客态打开 App：展示「噜噜」状态卡 + 27 家场馆实时空位列表 + 筛选「仅看有空场」。
+1. 游客态打开 App：展示「噜噜」状态卡 + 31 家场馆实时空位列表 + 筛选「仅看有空场」。
 2. 点开有空位的场馆详情：展示分日期场次 + 点击「一键复制订场小程序口令」震动反馈。
 3. 切到「订阅」Tab：用 Sign in with Apple 一键登录 → 创建一条晚间盯场规则 → 点击「今天」快捷静音。
 4. 切到「我的」Tab：展示 Pro 付费墙（StoreKit 2 Sandbox 7 天试用购买与恢复购买）→ 点「给自己发一条测试推送」→ 锁屏收到带网球提示音的通知并长按点「暂停该日提醒」。

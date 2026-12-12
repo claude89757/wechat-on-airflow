@@ -16,6 +16,24 @@ struct UserPreferences: Codable, Equatable, Sendable {
     var soundPreference: String
     var timeSensitiveEnabled: Bool
 
+    private enum CodingKeys: String, CodingKey {
+        case quietHoursStart
+        case quietHoursEnd
+        case weatherGateEnabled
+        case soundPreference
+        case timeSensitiveEnabled
+    }
+
+    // Explicitly encode nil quiet hours as JSON `null` so backend partial PATCH clears them cleanly.
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(quietHoursStart, forKey: .quietHoursStart)
+        try container.encode(quietHoursEnd, forKey: .quietHoursEnd)
+        try container.encode(weatherGateEnabled, forKey: .weatherGateEnabled)
+        try container.encode(soundPreference, forKey: .soundPreference)
+        try container.encode(timeSensitiveEnabled, forKey: .timeSensitiveEnabled)
+    }
+
     static let defaultValue = UserPreferences(
         quietHoursStart: nil,
         quietHoursEnd: nil,

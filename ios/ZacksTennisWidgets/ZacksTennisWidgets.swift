@@ -12,11 +12,15 @@ struct CourtWidgetEntry: TimelineEntry, Sendable {
     let date: Date
     let state: CourtWidgetState
     let theme: GrandSlamTheme
+    let appearance: AppAppearanceMode
 }
 
 struct CourtWidgetProvider: TimelineProvider {
+    private let apiClient = WidgetAPIClient()
+
     func placeholder(in context: Context) -> CourtWidgetEntry {
-        CourtWidgetEntry(
+        let groupID = AppConfig.load().appGroupID
+        return CourtWidgetEntry(
             date: Date(),
             state: .live(
                 WidgetSummaryResponse(
@@ -33,7 +37,8 @@ struct CourtWidgetProvider: TimelineProvider {
                     ]
                 )
             ),
-            theme: ThemeStorageKeys.loadTheme()
+            theme: ThemeStorageKeys.loadTheme(appGroupID: groupID),
+            appearance: ThemeStorageKeys.loadAppearance(appGroupID: groupID)
         )
     }
 
@@ -59,9 +64,10 @@ struct CourtWidgetProvider: TimelineProvider {
     }
 
     private func loadEntry() async -> CourtWidgetEntry {
-        let theme = ThemeStorageKeys.loadTheme()
-        let client = WidgetAPIClient()
-        let result = await client.fetchSummary()
+        let config = AppConfig.load()
+        let theme = ThemeStorageKeys.loadTheme(appGroupID: config.appGroupID)
+        let appearance = ThemeStorageKeys.loadAppearance(appGroupID: config.appGroupID)
+        let result = await apiClient.fetchSummary()
         let state: CourtWidgetState
         switch result {
         case .signedOut:
@@ -71,7 +77,7 @@ struct CourtWidgetProvider: TimelineProvider {
         case .loaded(let summary):
             state = summary.proActive ? .live(summary) : .upgradeRequired
         }
-        return CourtWidgetEntry(date: Date(), state: state, theme: theme)
+        return CourtWidgetEntry(date: Date(), state: state, theme: theme, appearance: appearance)
     }
 }
 
@@ -81,7 +87,8 @@ struct CourtWidgetEntryView: View {
     let entry: CourtWidgetEntry
 
     private var palette: ThemePalette {
-        entry.theme.palette(for: colorScheme)
+        let resolved: ColorScheme = entry.appearance.preferredColorScheme ?? colorScheme
+        return entry.theme.palette(for: resolved)
     }
 
     var body: some View {
@@ -90,7 +97,7 @@ struct CourtWidgetEntryView: View {
             lockedView(
                 title: "登录开启盯场",
                 subtitle: "打开 Zacks网球助手 登录",
-                url: ZacksDeepLink.paywallURL
+                url: ZacksDeepLink.alertsURL
             )
         case .upgradeRequired:
             lockedView(
@@ -102,7 +109,7 @@ struct CourtWidgetEntryView: View {
             lockedView(
                 title: "暂未同步空位",
                 subtitle: "网络恢复后将自动刷新",
-                url: URL(string: "\(ZacksDeepLink.scheme)://courts")!
+                url: ZacksDeepLink.courtsURL
             )
         case .live(let summary):
             liveView(summary: summary)
@@ -122,6 +129,7 @@ struct CourtWidgetEntryView: View {
                         .font(.headline.monospacedDigit())
                 }
             }
+            .containerBackground(for: .widget) { Color.clear }
             .widgetURL(primaryURL(for: summary))
 
         case .accessoryRectangular:
@@ -139,6 +147,7 @@ struct CourtWidgetEntryView: View {
                         .lineLimit(1)
                 }
             }
+            .containerBackground(for: .widget) { Color.clear }
             .widgetURL(primaryURL(for: summary))
 
         case .systemMedium:
@@ -196,6 +205,7 @@ struct CourtWidgetEntryView: View {
             }
             .padding(2)
             .containerBackground(palette.canvas, for: .widget)
+            .widgetURL(primaryURL(for: summary))
 
         default:
             VStack(alignment: .leading, spacing: 6) {
@@ -239,6 +249,7 @@ struct CourtWidgetEntryView: View {
                 Image(systemName: "lock.fill")
                     .font(.caption)
             }
+            .containerBackground(for: .widget) { Color.clear }
             .widgetURL(url)
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
@@ -250,6 +261,7 @@ struct CourtWidgetEntryView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
+            .containerBackground(for: .widget) { Color.clear }
             .widgetURL(url)
         default:
             VStack(alignment: .leading, spacing: 6) {
@@ -278,7 +290,7 @@ struct CourtWidgetEntryView: View {
         if let first = summary.venues.first {
             return ZacksDeepLink.url(for: first.id)
         }
-        return URL(string: "\(ZacksDeepLink.scheme)://courts")!
+        return ZacksDeepLink.courtsURL
     }
 }
 

@@ -46,6 +46,7 @@ struct CreateSubscriptionSheet: View {
     @State private var selectedWeekdays: Set<Int> = [1, 2, 3, 4, 5]
     @State private var termCode = "7d"
     @State private var isSubmitting = false
+    @State private var localError: String?
 
     private let weekdayOptions: [(Int, String)] = [
         (1, "一"), (2, "二"), (3, "三"), (4, "四"), (5, "五"), (6, "六"), (7, "日"),
@@ -105,6 +106,11 @@ struct CreateSubscriptionSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if let localError {
+                        FloatingToastView(message: localError, isError: true, palette: palette) {
+                            withAnimation { self.localError = nil }
+                        }
+                    }
                     presetSection(palette: palette)
                     venueSelectionSection(palette: palette)
                     timeWindowSection(palette: palette)
@@ -413,6 +419,7 @@ struct CreateSubscriptionSheet: View {
         let active = selectedWeekdays == days
         return Button {
             Haptics.light()
+            selectedPreset = nil
             selectedWeekdays = days
         } label: {
             Text(title)
@@ -434,7 +441,9 @@ struct CreateSubscriptionSheet: View {
                 Spacer()
                 if !store.isPro {
                     Button("Pro 解锁长期有效") {
-                        store.showingPaywall = true
+                        Haptics.light()
+                        store.requestPaywallAfterCreateSheetDismiss()
+                        dismiss()
                     }
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(palette.accent)
@@ -547,6 +556,7 @@ struct CreateSubscriptionSheet: View {
 
     private func submit() async {
         isSubmitting = true
+        localError = nil
         defer { isSubmitting = false }
         let payload = CreateSubscriptionPayload(
             venueIds: selectedVenueIDs.sorted(),
@@ -558,6 +568,9 @@ struct CreateSubscriptionSheet: View {
         if await store.createSubscription(payload) {
             Haptics.success()
             dismiss()
+        } else {
+            localError = store.errorMessage ?? "创建盯场规则失败，请稍后重试。"
+            store.errorMessage = nil
         }
     }
 }

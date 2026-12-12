@@ -23,7 +23,7 @@ from wechat_airflow.host_core.domain import (
     weekdays_from_mask,
 )
 
-from .auth_service import normalize_device_id
+from .auth_service import normalize_device_id, require_active_user
 from .domain import (
     FREE_MAX_SUBSCRIPTIONS,
     FREE_SUBSCRIPTION_TERMS,
@@ -173,6 +173,7 @@ def list_subscriptions_and_pauses(
     user_id: str,
     now: datetime,
 ) -> dict[str, Any]:
+    require_active_user(connection, user_id=user_id)
     tier = effective_tier(connection, user_id, now)
     rows = [
         dict(r)
@@ -219,6 +220,7 @@ def create_subscription(
     payload: dict[str, Any],
     now: datetime,
 ) -> dict[str, Any]:
+    require_active_user(connection, user_id=user_id)
     connection.execute(
         text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
         {"key": f"ios_sub:{user_id}"},
@@ -236,16 +238,22 @@ def create_subscription(
         tier,
         now,
     )
-    # Expire old inactive subscriptions before checking limits/dedupe.
+    mask = weekday_mask(weekdays)
+    dedupe = subscription_dedupe_key(user_id, venue_ids, start_time, end_time, mask)
+    # Expire old subscriptions before checking limits/dedupe (also clear expired pro_ongoing
+    # when user is no longer Pro or recreating the identical dedupe rule so they aren't locked out).
     connection.execute(
         text(
             """
             UPDATE zacks_ios.subscriptions
             SET active = false, updated_at = :now
-            WHERE user_id = :user_id AND active = true AND active_until <= :now
+            WHERE user_id = :user_id
+              AND active = true
+              AND active_until <= :now
+              AND (auto_renew = false OR :tier != 'pro' OR dedupe_key = :dedupe)
             """
         ),
-        {"now": now, "user_id": user_id},
+        {"now": now, "user_id": user_id, "tier": tier, "dedupe": dedupe},
     )
     active_count = int(
         connection.execute(
@@ -257,9 +265,10 @@ def create_subscription(
                   AND active = true
                   AND paused_by_downgrade = false
                   AND active_until > :now
+                  AND (auto_renew = false OR :tier = 'pro')
                 """
             ),
-            {"user_id": user_id, "now": now},
+            {"user_id": user_id, "now": now, "tier": tier},
         ).scalar_one()
     )
     max_limit = PRO_MAX_SUBSCRIPTIONS if tier == "pro" else FREE_MAX_SUBSCRIPTIONS
@@ -269,8 +278,6 @@ def create_subscription(
             detail=f"当前档位最多同时启用 {max_limit} 条订阅规则，请删除旧规则或升级 Zacks Pro",
         )
 
-    mask = weekday_mask(weekdays)
-    dedupe = subscription_dedupe_key(user_id, venue_ids, start_time, end_time, mask)
     duplicate = connection.execute(
         text(
             """
@@ -354,6 +361,7 @@ def delete_subscription(
     subscription_id: str,
     now: datetime,
 ) -> dict[str, Any]:
+    require_active_user(connection, user_id=user_id)
     connection.execute(
         text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
         {"key": f"ios_sub:{user_id}"},
@@ -394,6 +402,7 @@ def update_date_pauses(
     raw_dates: Any,
     now: datetime,
 ) -> dict[str, Any]:
+    require_active_user(connection, user_id=user_id)
     normalized_action = action.strip().lower()
     if normalized_action not in {"pause", "resume"}:
         raise HTTPException(status_code=400, detail="action 必须是 pause 或 resume")
@@ -462,6 +471,7 @@ def update_date_pauses(
                         updated_at = :now
                     WHERE user_id = :user_id
                       AND booking_date = :booking_date
+                      AND kind = 'court_alert'
                       AND status IN ('pending', 'retry')
                     """
                 ),
@@ -498,7 +508,14 @@ def register_push_device(
     payload: dict[str, Any],
     now: datetime,
 ) -> dict[str, Any]:
-    normalized_device = normalize_device_id(payload.get("deviceId") or device_id)
+    require_active_user(connection, user_id=user_id)
+    session_device = normalize_device_id(device_id)
+    raw_body_device = payload.get("deviceId")
+    if raw_body_device is not None and str(raw_body_device).strip():
+        body_device = normalize_device_id(raw_body_device)
+        if body_device != session_device:
+            raise HTTPException(status_code=403, detail="设备标识与当前登录会话不匹配")
+    normalized_device = session_device
     apns_token = str(payload.get("apnsToken") or "").strip().lower()
     if not _APNS_TOKEN_RE.fullmatch(apns_token):
         raise HTTPException(status_code=400, detail="apnsToken 格式无效")
@@ -559,23 +576,86 @@ def update_preferences(
     user_id: str,
     payload: dict[str, Any],
     now: datetime,
+    provided_fields: set[str] | None = None,
 ) -> dict[str, Any]:
-    quiet_start = payload.get("quietHoursStart")
-    quiet_end = payload.get("quietHoursEnd")
+    existing = (
+        connection.execute(
+            text(
+                """
+                SELECT quiet_hours_start, quiet_hours_end,
+                       weather_gate_enabled, sound_preference, time_sensitive_enabled
+                FROM zacks_ios.users
+                WHERE id = :user_id AND status = 'active'
+                """
+            ),
+            {"user_id": user_id},
+        )
+        .mappings()
+        .first()
+    )
+    if existing is None:
+        raise HTTPException(status_code=401, detail="账号不可用或已注销，请重新登录")
+
+    def _has(field: str) -> bool:
+        return provided_fields is None or field in provided_fields
+
+    # Backward compatibility for earlier iOS builds whose synthesized Codable omits nil
+    # quietHoursStart/quietHoursEnd when sending the full UserPreferences struct.
+    full_struct_without_quiet = (
+        provided_fields is not None
+        and {"weatherGateEnabled", "soundPreference", "timeSensitiveEnabled"}.issubset(
+            provided_fields
+        )
+        and "quietHoursStart" not in provided_fields
+        and "quietHoursEnd" not in provided_fields
+    )
+    if full_struct_without_quiet:
+        quiet_start = None
+        quiet_end = None
+    else:
+        quiet_start = (
+            payload.get("quietHoursStart")
+            if _has("quietHoursStart")
+            else existing["quiet_hours_start"]
+        )
+        quiet_end = (
+            payload.get("quietHoursEnd") if _has("quietHoursEnd") else existing["quiet_hours_end"]
+        )
     if quiet_start is not None:
-        if not isinstance(quiet_start, int) or not (0 <= quiet_start <= 23):
+        if (
+            isinstance(quiet_start, bool)
+            or not isinstance(quiet_start, int)
+            or not (0 <= quiet_start <= 23)
+        ):
             raise HTTPException(status_code=400, detail="quietHoursStart 必须在 0 到 23 之间")
     if quiet_end is not None:
-        if not isinstance(quiet_end, int) or not (0 <= quiet_end <= 23):
+        if (
+            isinstance(quiet_end, bool)
+            or not isinstance(quiet_end, int)
+            or not (0 <= quiet_end <= 23)
+        ):
             raise HTTPException(status_code=400, detail="quietHoursEnd 必须在 0 到 23 之间")
     if (quiet_start is None) != (quiet_end is None):
         raise HTTPException(status_code=400, detail="勿扰开始与结束小时必须同时设置或同时清空")
+    if quiet_start is not None and quiet_start == quiet_end:
+        raise HTTPException(status_code=400, detail="勿扰开始与结束小时不能相同")
 
-    sound = str(payload.get("soundPreference") or "tennis_pop").strip()
+    sound_raw = (
+        payload.get("soundPreference") if _has("soundPreference") else existing["sound_preference"]
+    )
+    sound = str(sound_raw or "tennis_pop").strip()
     if sound not in _VALID_SOUNDS:
         raise HTTPException(status_code=400, detail="提示音选项无效")
-    weather_gate = bool(payload.get("weatherGateEnabled", True))
-    time_sensitive = bool(payload.get("timeSensitiveEnabled", True))
+    weather_gate = (
+        bool(payload.get("weatherGateEnabled", True))
+        if _has("weatherGateEnabled")
+        else bool(existing["weather_gate_enabled"])
+    )
+    time_sensitive = (
+        bool(payload.get("timeSensitiveEnabled", True))
+        if _has("timeSensitiveEnabled")
+        else bool(existing["time_sensitive_enabled"])
+    )
 
     connection.execute(
         text(
@@ -615,8 +695,19 @@ def enqueue_self_test_push(
     user_id: str,
     device_id: str,
     now: datetime,
+    apns_configured: bool = True,
+    require_push_enabled: bool = False,
 ) -> dict[str, Any]:
     """Enqueue one rate-limited self-test push to the caller's own active device."""
+    require_active_user(connection, user_id=user_id)
+    if require_push_enabled:
+        push_enabled = bool(
+            connection.execute(
+                text("SELECT push_enabled FROM zacks_ios.runtime_control WHERE singleton = true")
+            ).scalar_one()
+        )
+        if not push_enabled or not apns_configured:
+            raise HTTPException(status_code=503, detail="推送通道暂未开启，请稍后再试")
     connection.execute(
         text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
         {"key": f"ios_self_test:{user_id}"},
@@ -717,46 +808,120 @@ def enqueue_self_test_push(
     }
 
 
+def _format_alert_history_entry(
+    venue_id: str,
+    booking_date_str: str,
+    payloads: list[dict[str, Any]],
+) -> tuple[str, str]:
+    first = payloads[0]
+    explicit_title = str(first.get("title") or "").strip()
+    explicit_body = str(first.get("body") or "").strip()
+    if explicit_title and explicit_body:
+        return explicit_title, explicit_body
+
+    venue_names: list[str] = []
+    seen_venues: set[str] = set()
+    for p in payloads:
+        vid = str(p.get("venueId") or venue_id)
+        vname = str(p.get("venueName") or VENUES.get(vid, vid))
+        if vname and vname not in seen_venues:
+            seen_venues.add(vname)
+            venue_names.append(vname)
+    primary_venue_name = venue_names[0] if venue_names else VENUES.get(venue_id, venue_id)
+    date_label = booking_date_str[5:] if len(booking_date_str) == 10 else booking_date_str
+    if explicit_title:
+        title = explicit_title
+    elif len(venue_names) > 1:
+        title = f"{primary_venue_name}等 {len(venue_names)} 家球场 · {date_label} 有空场"
+    else:
+        title = f"{primary_venue_name} · {date_label} 有空场"
+
+    snippets: list[str] = []
+    seen_snippets: set[str] = set()
+    multi_venue = len(venue_names) > 1
+    for p in payloads:
+        start = str(p.get("startTime") or "").strip()
+        end = str(p.get("endTime") or "").strip()
+        court = str(p.get("courtName") or "").strip()
+        time_part = f"{start}-{end}" if start and end else start
+        vprefix = f"{p.get('venueName')} " if multi_venue and p.get("venueName") else ""
+        snippet = f"{vprefix}{time_part} {court}".strip()
+        if snippet and snippet not in seen_snippets:
+            seen_snippets.add(snippet)
+            snippets.append(snippet)
+    if snippets:
+        preview = "、".join(snippets[:3])
+        suffix = f" 等共 {len(snippets)} 个空位" if len(snippets) > 3 else ""
+        body = explicit_body or f"{preview}{suffix}"
+    else:
+        body = explicit_body or f"{booking_date_str} 匹配到可订空场"
+    return title, body
+
+
 def list_alert_history(
     connection: Connection,
     *,
     user_id: str,
     now: datetime,
 ) -> list[dict[str, Any]]:
-    rows = connection.execute(
-        text(
-            """
-            SELECT id, venue_id, booking_date, kind, status, payload_json,
-                   submitted_at, created_at
-            FROM zacks_ios.push_outbox
-            WHERE user_id = :user_id
-              AND kind = 'court_alert'
-              AND status = 'submitted'
-              AND created_at >= :since
-            ORDER BY submitted_at DESC NULLS LAST, created_at DESC
-            LIMIT 50
-            """
-        ),
-        {"user_id": user_id, "since": now - timedelta(days=7)},
-    ).mappings()
-    items: list[dict[str, Any]] = []
+    require_active_user(connection, user_id=user_id)
+    rows = list(
+        connection.execute(
+            text(
+                """
+                SELECT id, venue_id, booking_date, kind, status, payload_json,
+                       apns_id, event_key, submitted_at, created_at
+                FROM zacks_ios.push_outbox
+                WHERE user_id = :user_id
+                  AND kind = 'court_alert'
+                  AND status = 'submitted'
+                  AND created_at >= :since
+                ORDER BY submitted_at DESC NULLS LAST, created_at DESC
+                LIMIT 200
+                """
+            ),
+            {"user_id": user_id, "since": now - timedelta(days=7)},
+        ).mappings()
+    )
+    grouped: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    group_index_by_key: dict[str, int] = {}
+    seen_event_per_group: dict[int, set[str]] = {}
     for row in rows:
         raw_payload = row["payload_json"]
         payload = raw_payload if isinstance(raw_payload, dict) else json.loads(str(raw_payload))
-        booking_date = row["booking_date"]
+        apns_id = str(row["apns_id"] or "").strip()
+        event_key = str(row["event_key"] or row["id"])
+        group_key = f"apns:{apns_id}" if apns_id else f"event:{event_key}"
+        if group_key in group_index_by_key:
+            idx = group_index_by_key[group_key]
+            if event_key not in seen_event_per_group[idx]:
+                seen_event_per_group[idx].add(event_key)
+                grouped[idx][1].append(payload)
+        else:
+            idx = len(grouped)
+            group_index_by_key[group_key] = idx
+            seen_event_per_group[idx] = {event_key}
+            grouped.append((dict(row), [payload]))
+
+    items: list[dict[str, Any]] = []
+    for entry_row, payloads in grouped[:50]:
+        booking_date = entry_row["booking_date"]
+        booking_date_str = (
+            booking_date.isoformat() if isinstance(booking_date, date) else str(booking_date)
+        )
+        venue_id = str(entry_row["venue_id"])
+        title, body = _format_alert_history_entry(venue_id, booking_date_str, payloads)
         items.append(
             {
-                "id": str(row["id"]),
-                "venueId": str(row["venue_id"]),
-                "venueName": VENUES.get(str(row["venue_id"]), str(row["venue_id"])),
-                "bookingDate": (
-                    booking_date.isoformat()
-                    if isinstance(booking_date, date)
-                    else str(booking_date)
+                "id": str(entry_row["id"]),
+                "venueId": venue_id,
+                "venueName": VENUES.get(venue_id, venue_id),
+                "bookingDate": booking_date_str,
+                "title": title,
+                "body": body,
+                "submittedAt": jsonable_datetime(
+                    entry_row["submitted_at"] or entry_row["created_at"]
                 ),
-                "title": str(payload.get("title") or ""),
-                "body": str(payload.get("body") or ""),
-                "submittedAt": jsonable_datetime(row["submitted_at"] or row["created_at"]),
             }
         )
     return items

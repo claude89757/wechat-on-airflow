@@ -22,16 +22,36 @@ struct WidgetSummaryResponse: Codable, Equatable, Sendable {
 enum ZacksDeepLink: Equatable, Sendable {
     case venue(String)
     case paywall
+    case alerts
+    case account
     case courts
 
     static let scheme = "zackstennis"
 
+    static var courtsURL: URL {
+        URL(string: "\(scheme)://courts")!
+    }
+
     static func url(for venueID: String) -> URL {
-        URL(string: "\(scheme)://venue/\(venueID)")!
+        let trimmed = venueID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "\(scheme)://venue/\(encoded)") else {
+            return courtsURL
+        }
+        return url
     }
 
     static var paywallURL: URL {
         URL(string: "\(scheme)://paywall")!
+    }
+
+    static var alertsURL: URL {
+        URL(string: "\(scheme)://alerts")!
+    }
+
+    static var accountURL: URL {
+        URL(string: "\(scheme)://account")!
     }
 
     static func parse(_ url: URL) -> ZacksDeepLink? {
@@ -46,6 +66,10 @@ enum ZacksDeepLink: Equatable, Sendable {
             return .courts
         case "paywall":
             return .paywall
+        case "alerts":
+            return .alerts
+        case "account":
+            return .account
         default:
             return .courts
         }
