@@ -34,8 +34,18 @@ final class AppStore: ObservableObject {
     private let snapshotCache: any SnapshotStoring
     private let sharedDefaults: UserDefaults
     private static let favoritesStorageKey = "zacks.favoriteVenueIDs.v1"
+    private static let selectedCityStorageKey = "zacks.selectedCityCode.v1"
+    private static let selectedSportStorageKey = "zacks.selectedSportType.v1"
 
     @Published var selectedTab: AppTab = .courts
+    @Published var selectedCityCode: String = "shenzhen"
+    @Published var selectedSportType: String = "tennis"
+    @Published var catalog: CatalogPayload?
+    @Published var demandRequests: [VenueRequestItem] = []
+    @Published var demandSummary: DemandSummary?
+    @Published var isLoadingDemandRequests = false
+    @Published var inFlightDemandVotes: Set<String> = []
+    @Published var inFlightDemandTags: Set<String> = []
     @Published var bootstrap: IosBootstrapResponse? {
         didSet {
             daySnapshotsByKey.removeAll(keepingCapacity: true)
@@ -114,9 +124,13 @@ final class AppStore: ObservableObject {
         self.sharedDefaults = defaults
         let savedFavorites = defaults.stringArray(forKey: Self.favoritesStorageKey) ?? []
         self.favoriteVenueIDs = Set(savedFavorites)
+        self.selectedCityCode = defaults.string(forKey: Self.selectedCityStorageKey) ?? "shenzhen"
+        self.selectedSportType = defaults.string(forKey: Self.selectedSportStorageKey) ?? "tennis"
         self.selectedDateISO = SlotTimelineEngine.upcomingDateOptions(count: 1).first?.isoDate ?? ""
         if let cached = self.snapshotCache.loadBootstrap() {
             self.bootstrap = cached
+            self.catalog = cached.catalog
+            self.demandSummary = cached.catalog?.demandSummary
             self.isShowingCachedSnapshot = true
         }
         self.isAuthenticated = store.loadSession() != nil
@@ -125,6 +139,37 @@ final class AppStore: ObservableObject {
             self.latestApnsEnvironment = PushEventBridge.shared.latestApnsEnvironment
         }
         observeSystemNotifications()
+    }
+
+    var activeCatalogSelection: ActiveCatalogEntry {
+        if let active = bootstrap?.activeSelection {
+            return active
+        }
+        if let match = catalog?.activeEntries.first(where: {
+            $0.cityCode == selectedCityCode && $0.sportType == selectedSportType
+        }) {
+            return match
+        }
+        return .shenzhenTennis
+    }
+
+    var developingDemandCount: Int {
+        demandSummary?.developingCount ?? catalog?.demandSummary.developingCount ?? 0
+    }
+
+    func selectCitySport(cityCode: String, sportType: String) async {
+        let normalizedCity = cityCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedSport = sportType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedCity.isEmpty, !normalizedSport.isEmpty else { return }
+        if selectedCityCode == normalizedCity && selectedSportType == normalizedSport {
+            return
+        }
+        selectedCityCode = normalizedCity
+        selectedSportType = normalizedSport
+        sharedDefaults.set(normalizedCity, forKey: Self.selectedCityStorageKey)
+        sharedDefaults.set(normalizedSport, forKey: Self.selectedSportStorageKey)
+        selectedDistrict = nil
+        await refresh()
     }
 
     var dateOptions: [BookingDateOption] {
@@ -486,17 +531,29 @@ final class AppStore: ObservableObject {
                 let startEpoch = self.authEpoch
 
                 do {
-                    let fresh = try await self.apiClient.fetchBootstrap()
+                    let fresh = try await self.apiClient.fetchBootstrap(
+                        city: self.selectedCityCode,
+                        sport: self.selectedSportType
+                    )
                     if self.authEpoch != startEpoch {
                         self.needsAnotherRefresh = true
                         continue
                     }
                     self.bootstrap = fresh
+                    if let freshCatalog = fresh.catalog {
+                        self.catalog = freshCatalog
+                        self.demandSummary = freshCatalog.demandSummary
+                    }
+                    if let active = fresh.activeSelection {
+                        self.selectedCityCode = active.cityCode
+                        self.selectedSportType = active.sportType
+                    }
                     self.isShowingCachedSnapshot = false
                     self.errorMessage = nil
                     self.lastSuccessfulRefreshAt = Date()
                     self.isAuthenticated = fresh.identity.authenticated
-                    if let prefs = fresh.identity.preferences {
+                    if var prefs = fresh.identity.preferences {
+                        prefs.soundPreference = NotificationSoundCatalog.normalize(prefs.soundPreference)
                         self.lastConfirmedPreferences = prefs
                         if self.preferenceSaveTask == nil {
                             self.preferences = prefs
@@ -611,8 +668,10 @@ final class AppStore: ObservableObject {
             isAuthenticated = true
             preferenceSaveTask?.cancel()
             pendingPreferencesToSave = nil
-            preferences = response.user.preferences
-            lastConfirmedPreferences = response.user.preferences
+            var normalizedPrefs = response.user.preferences
+            normalizedPrefs.soundPreference = NotificationSoundCatalog.normalize(normalizedPrefs.soundPreference)
+            preferences = normalizedPrefs
+            lastConfirmedPreferences = normalizedPrefs
             statusBanner = "已通过 Apple 登录"
             errorMessage = nil
             WidgetCenter.shared.reloadAllTimelines()
@@ -703,6 +762,8 @@ final class AppStore: ObservableObject {
             metrics: current.metrics,
             tierPolicy: current.tierPolicy,
             subscriptionCatalog: current.subscriptionCatalog,
+            activeSelection: current.activeSelection,
+            catalog: current.catalog,
             identity: IdentitySummary(
                 authenticated: false,
                 userId: nil,
@@ -761,7 +822,8 @@ final class AppStore: ObservableObject {
             while let next = self.pendingPreferencesToSave {
                 self.pendingPreferencesToSave = nil
                 do {
-                    let saved = try await self.apiClient.updatePreferences(next)
+                    var saved = try await self.apiClient.updatePreferences(next)
+                    saved.soundPreference = NotificationSoundCatalog.normalize(saved.soundPreference)
                     self.lastConfirmedPreferences = saved
                     if self.pendingPreferencesToSave == nil {
                         self.preferences = saved
@@ -858,6 +920,198 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func loadDemandRequests(
+        status: String? = nil,
+        city: String? = nil,
+        sport: String? = nil,
+        mine: Bool = false,
+        query: String? = nil
+    ) async {
+        isLoadingDemandRequests = true
+        defer { isLoadingDemandRequests = false }
+        do {
+            let response = try await apiClient.fetchVenueRequests(
+                status: status,
+                city: city,
+                sport: sport,
+                mine: mine,
+                query: query
+            )
+            demandRequests = response.items
+            demandSummary = response.summary
+            errorMessage = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+            await handleUnauthorizedIfSessionCleared(error)
+        }
+    }
+
+    func fetchSimilarDemandRequests(
+        query: String,
+        city: String?,
+        sport: String?
+    ) async -> [SimilarVenueRequestMatch] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return [] }
+        do {
+            return try await apiClient.fetchSimilarVenueRequests(query: trimmed, city: city, sport: sport)
+        } catch {
+            return []
+        }
+    }
+
+    func loadDemandDetail(id: String) async -> VenueRequestItem? {
+        do {
+            let res = try await apiClient.fetchVenueRequestDetail(id: id)
+            if let idx = demandRequests.firstIndex(where: { $0.id == id }) {
+                demandRequests[idx] = res.request
+            }
+            return res.request
+        } catch is CancellationError {
+            return nil
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    func submitDemandRequest(_ payload: CreateVenueRequestPayload) async -> VenueRequestItem? {
+        guard isAuthenticated else {
+            statusBanner = "请先在「我的」登录 Apple 账号后再提交需求单"
+            return nil
+        }
+        do {
+            let res = try await apiClient.createVenueRequest(payload)
+            demandRequests.insert(res.request, at: 0)
+            statusBanner = res.message
+            errorMessage = nil
+            return res.request
+        } catch is CancellationError {
+            return nil
+        } catch {
+            errorMessage = error.localizedDescription
+            await handleUnauthorizedIfSessionCleared(error)
+            return nil
+        }
+    }
+
+    func toggleDemandVote(id: String) async -> ToggleVoteResponse? {
+        guard isAuthenticated else {
+            statusBanner = "请先在「我的」登录 Apple 账号即可 +1 投票"
+            return nil
+        }
+        guard !inFlightDemandVotes.contains(id) else { return nil }
+        inFlightDemandVotes.insert(id)
+        defer { inFlightDemandVotes.remove(id) }
+
+        do {
+            let res = try await apiClient.toggleVenueRequestVote(id: id)
+            if let idx = demandRequests.firstIndex(where: { $0.id == id }) {
+                demandRequests[idx] = demandRequests[idx].updatingVote(
+                    myVoted: res.myVoted,
+                    voteCount: res.voteCount
+                )
+            }
+            statusBanner = res.myVoted ? "已 +1 投票，感谢支持！" : "已取消投票"
+            errorMessage = nil
+            return res
+        } catch is CancellationError {
+            return nil
+        } catch {
+            errorMessage = error.localizedDescription
+            await handleUnauthorizedIfSessionCleared(error)
+            return nil
+        }
+    }
+
+    func toggleDemandTag(id: String, tagCode: String) async -> ToggleTagResponse? {
+        guard isAuthenticated else {
+            statusBanner = "请先在「我的」登录 Apple 账号即可快捷表态"
+            return nil
+        }
+        let key = "\(id):\(tagCode)"
+        guard !inFlightDemandTags.contains(key) else { return nil }
+        inFlightDemandTags.insert(key)
+        defer { inFlightDemandTags.remove(key) }
+
+        do {
+            let res = try await apiClient.toggleVenueRequestTag(id: id, tagCode: tagCode)
+            if let idx = demandRequests.firstIndex(where: { $0.id == id }) {
+                demandRequests[idx] = demandRequests[idx].updatingTags(
+                    tagCounts: res.tagCounts,
+                    myTags: res.myTags
+                )
+            }
+            return res
+        } catch is CancellationError {
+            return nil
+        } catch {
+            errorMessage = error.localizedDescription
+            await handleUnauthorizedIfSessionCleared(error)
+            return nil
+        }
+    }
+
+    func submitDemandPrivateNote(id: String, noteText: String) async -> Bool {
+        guard isAuthenticated else {
+            statusBanner = "请先在「我的」登录 Apple 账号后再补充线索"
+            return false
+        }
+        do {
+            let res = try await apiClient.submitVenueRequestPrivateNote(id: id, noteText: noteText)
+            statusBanner = res.message
+            errorMessage = nil
+            return res.saved
+        } catch is CancellationError {
+            return false
+        } catch {
+            errorMessage = error.localizedDescription
+            await handleUnauthorizedIfSessionCleared(error)
+            return false
+        }
+    }
+
+    func reportDemandRequest(id: String, reason: String, detail: String? = nil) async -> Bool {
+        guard isAuthenticated else {
+            statusBanner = "请先登录 Apple 账号后再提交举报"
+            return false
+        }
+        do {
+            let res = try await apiClient.reportVenueRequest(id: id, reason: reason, detail: detail)
+            statusBanner = res.message
+            errorMessage = nil
+            return res.reported
+        } catch is CancellationError {
+            return false
+        } catch {
+            errorMessage = error.localizedDescription
+            await handleUnauthorizedIfSessionCleared(error)
+            return false
+        }
+    }
+
+    func blockDemandSubmitter(userID: String) async -> Bool {
+        guard isAuthenticated else {
+            statusBanner = "请先登录 Apple 账号"
+            return false
+        }
+        do {
+            let res = try await apiClient.blockUser(blockedUserId: userID)
+            demandRequests.removeAll { $0.submitterRef == userID }
+            statusBanner = res.message
+            errorMessage = nil
+            return res.blocked
+        } catch is CancellationError {
+            return false
+        } catch {
+            errorMessage = error.localizedDescription
+            await handleUnauthorizedIfSessionCleared(error)
+            return false
+        }
+    }
+
     private func handleUnauthorizedIfSessionCleared(_ error: Error) async {
         guard let apiError = error as? APIError,
               case .serverError(let statusCode, _) = apiError,
@@ -911,7 +1165,7 @@ final class AppStore: ObservableObject {
                 deviceID: deviceID,
                 apnsToken: token,
                 apnsEnvironment: latestApnsEnvironment,
-                appVersion: config.appVersion,
+                appVersion: "\(config.appVersion) (\(config.buildNumber))",
                 iosVersion: UIDevice.current.systemVersion,
                 notificationsAuthorized: authorized
             )

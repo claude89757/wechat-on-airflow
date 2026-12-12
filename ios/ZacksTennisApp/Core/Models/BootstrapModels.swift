@@ -8,8 +8,36 @@ struct IosBootstrapResponse: Codable, Equatable, Sendable {
     let metrics: BootstrapMetrics
     let tierPolicy: TierPolicyMap
     let subscriptionCatalog: SubscriptionCatalog
+    let activeSelection: ActiveCatalogEntry?
+    let catalog: CatalogPayload?
     let identity: IdentitySummary
     let venues: [VenueSummary]
+
+    init(
+        generatedAt: String,
+        service: ServiceMeta,
+        inspectionWindow: InspectionWindow,
+        lulu: LuluStatus,
+        metrics: BootstrapMetrics,
+        tierPolicy: TierPolicyMap,
+        subscriptionCatalog: SubscriptionCatalog,
+        activeSelection: ActiveCatalogEntry? = nil,
+        catalog: CatalogPayload? = nil,
+        identity: IdentitySummary,
+        venues: [VenueSummary]
+    ) {
+        self.generatedAt = generatedAt
+        self.service = service
+        self.inspectionWindow = inspectionWindow
+        self.lulu = lulu
+        self.metrics = metrics
+        self.tierPolicy = tierPolicy
+        self.subscriptionCatalog = subscriptionCatalog
+        self.activeSelection = activeSelection
+        self.catalog = catalog
+        self.identity = identity
+        self.venues = venues
+    }
 }
 
 struct ServiceMeta: Codable, Equatable, Sendable {

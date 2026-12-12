@@ -23,6 +23,7 @@ from wechat_airflow.host_core.domain import (
     weekdays_from_mask,
 )
 
+from .apns import DEFAULT_SOUND_PREFERENCE, VALID_SOUND_PREFERENCES
 from .auth_service import normalize_device_id, require_active_user
 from .domain import (
     FREE_MAX_SUBSCRIPTIONS,
@@ -33,7 +34,7 @@ from .domain import (
 )
 
 _APNS_TOKEN_RE: Final = re.compile(r"^[0-9a-fA-F]{32,256}$")
-_VALID_SOUNDS: Final = {"tennis_pop", "default"}
+_VALID_SOUNDS: Final = VALID_SOUND_PREFERENCES
 _VALID_APNS_ENVS: Final = {"production", "sandbox"}
 _MAX_PAUSE_DATES_PER_REQUEST: Final = 31
 _MAX_PAUSE_HORIZON_DAYS: Final = 365
@@ -644,7 +645,7 @@ def update_preferences(
     sound_raw = (
         payload.get("soundPreference") if _has("soundPreference") else existing["sound_preference"]
     )
-    sound = str(sound_raw or "tennis_pop").strip()
+    sound = str(sound_raw or DEFAULT_SOUND_PREFERENCE).strip()
     if sound not in _VALID_SOUNDS:
         raise HTTPException(status_code=400, detail="提示音选项无效")
     weather_gate = (

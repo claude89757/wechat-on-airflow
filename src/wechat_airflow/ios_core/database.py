@@ -16,6 +16,7 @@ from sqlalchemy.exc import DBAPIError
 from wechat_airflow.host_core.database import get_engine
 from wechat_airflow.host_core.domain import DURABLE_VENUES, utc_now
 
+from .demand_service import INITIAL_SEED_REQUESTS, seed_initial_venue_requests
 from .schema import IOS_SCHEMA_STATEMENTS, IOS_SCHEMA_VERSION
 
 IOS_SCHEMA_LOCK: Final = 819204512
@@ -25,7 +26,11 @@ IOS_SCHEMA_REVISION: Final = (
     + ":"
     + hashlib.sha256(
         json.dumps(
-            [IOS_SCHEMA_STATEMENTS, sorted(DURABLE_VENUES.items())],
+            [
+                IOS_SCHEMA_STATEMENTS,
+                sorted(DURABLE_VENUES.items()),
+                [item["id"] for item in INITIAL_SEED_REQUESTS],
+            ],
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode()
@@ -79,6 +84,7 @@ def _apply_ios_schema(connection: Connection) -> None:
             ),
             {"venue_id": venue_id, "updated_at": now},
         )
+    seed_initial_venue_requests(connection, now=now)
     connection.execute(
         text(
             """

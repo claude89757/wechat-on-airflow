@@ -21,6 +21,7 @@ from wechat_airflow.host_core.settings import HostCoreSettings, load_settings
 from wechat_airflow.host_core.weather import evaluate_weather
 
 from .apns import (
+    DEFAULT_SOUND_PREFERENCE,
     ApnsTokenProvider,
     ApnsTransport,
     CurlHttp2ApnsTransport,
@@ -471,7 +472,7 @@ def _process_batch(
             connection.execute(
                 text(
                     """
-                    SELECT apns_token, apns_environment, notifications_authorized, revoked_at
+                    SELECT apns_token, apns_environment, app_version, notifications_authorized, revoked_at
                     FROM zacks_ios.push_devices
                     WHERE user_id = :user_id AND device_id = :device_id
                     """
@@ -719,7 +720,10 @@ def _process_batch(
 
         apns_token = str(device["apns_token"])
         apns_env = str(device["apns_environment"] or "production")
-        sound_pref = str(user["sound_preference"] or "tennis_pop")
+        device_app_version = (
+            str(device["app_version"]).strip() if device.get("app_version") is not None else None
+        )
+        sound_pref = str(user["sound_preference"] or DEFAULT_SOUND_PREFERENCE)
         time_sensitive = is_pro and bool(user["time_sensitive_enabled"])
 
     refund_uid = user_id if quota_claimed else None
@@ -752,6 +756,7 @@ def _process_batch(
         mini_program_name=mini_name,
         mini_program_link=mini_link,
         self_test=self_test,
+        device_app_version=device_app_version,
     )
     try:
         bearer_jwt = token_provider.token(now)

@@ -38,7 +38,7 @@ struct UserPreferences: Codable, Equatable, Sendable {
         quietHoursStart: nil,
         quietHoursEnd: nil,
         weatherGateEnabled: true,
-        soundPreference: "tennis_pop",
+        soundPreference: "pure_rally",
         timeSensitiveEnabled: true
     )
 }

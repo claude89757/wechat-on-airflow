@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -17,6 +18,57 @@ APNS_SANDBOX_HOST: Final = "https://api.sandbox.push.apple.com"
 APNS_TOKEN_TTL_SECONDS: Final = 2700  # Apple allows 60 min; refresh every 45 min.
 APNS_INVALID_TOKEN_REASONS: Final = {"BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"}
 APNS_RETRYABLE_STATUSES: Final = {429, 500, 503}
+
+DEFAULT_SOUND_PREFERENCE: Final = "pure_rally"
+CUSTOM_SOUND_FILES: Final[dict[str, str]] = {
+    "pure_rally": "pure_rally.caf",
+    "wimbledon_strike": "wimbledon_strike.caf",
+    "court_bounce": "court_bounce.caf",
+    "ace_chime": "ace_chime.caf",
+    "clay_marimba": "clay_marimba.caf",
+    "usopen_pulse": "usopen_pulse.caf",
+    "tennis_pop": "tennis_pop.caf",
+}
+VALID_SOUND_PREFERENCES: Final[frozenset[str]] = frozenset({*CUSTOM_SOUND_FILES.keys(), "default"})
+_EXTENDED_SOUNDS_MIN_BUILD: Final = 4
+_BUILD_NUMBER_RE: Final = re.compile(r"(?:\((\d+)\)|\+(\d+))\s*$")
+_SEMVER_RE: Final = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def device_supports_extended_sounds(app_version: str | None) -> bool:
+    """Return False for Build 1–3 binaries that only bundled `tennis_pop.caf`."""
+    if not app_version:
+        return True
+    trimmed = app_version.strip()
+    if not trimmed:
+        return True
+    build_match = _BUILD_NUMBER_RE.search(trimmed)
+    if build_match:
+        raw_build = build_match.group(1) or build_match.group(2)
+        if raw_build is not None:
+            return int(raw_build) >= _EXTENDED_SOUNDS_MIN_BUILD
+    semver = _SEMVER_RE.match(trimmed)
+    if semver:
+        major = int(semver.group(1))
+        minor = int(semver.group(2))
+        patch = int(semver.group(3) or 0)
+        return (major, minor, patch) > (1, 0, 0)
+    return True
+
+
+def resolve_apns_sound(
+    sound_preference: str,
+    *,
+    device_app_version: str | None = None,
+) -> str:
+    normalized = (sound_preference or "").strip()
+    if normalized == "default" or normalized not in CUSTOM_SOUND_FILES:
+        return "default"
+    if normalized == "tennis_pop":
+        return "tennis_pop.caf"
+    if device_app_version is not None and not device_supports_extended_sounds(device_app_version):
+        return "tennis_pop.caf"
+    return CUSTOM_SOUND_FILES[normalized]
 
 
 @dataclass(frozen=True)
@@ -80,8 +132,12 @@ def build_apns_payload(
     mini_program_name: str | None = None,
     mini_program_link: str | None = None,
     self_test: bool = False,
+    device_app_version: str | None = None,
 ) -> dict[str, Any]:
-    sound_file = "tennis_pop.caf" if sound_preference == "tennis_pop" else "default"
+    sound_file = resolve_apns_sound(
+        sound_preference,
+        device_app_version=device_app_version,
+    )
     interruption_level = "time-sensitive" if time_sensitive else "active"
     payload: dict[str, Any] = {
         "aps": {
