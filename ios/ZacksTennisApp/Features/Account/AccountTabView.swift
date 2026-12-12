@@ -25,40 +25,57 @@ struct AccountTabView: View {
         let palette = themeManager.palette(for: colorScheme)
 
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    headerBar(palette: palette)
+            List {
+                accountSection(palette: palette)
 
-                    identityAndProCard(palette: palette)
-
-                    if store.isAdmin {
-                        adminWorkspaceEntryCard(palette: palette)
-                    }
-
-                    GrandSlamThemePickerSection(themeManager: themeManager, palette: palette)
-
-                    if store.isAuthenticated {
-                        pushExperienceCard(palette: palette)
-                    }
-
-                    legalAndAboutCard(palette: palette)
-
-                    if store.isAuthenticated {
-                        accountSafetyCard(palette: palette)
-                    }
-
-                    Text("Zacks网球助手 v\(store.config.appVersion) (\(store.config.buildNumber)) · 个人网球日程与空场提醒效率工具")
-                        .font(.caption2)
-                        .foregroundStyle(palette.textTertiary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 4)
+                if store.isAuthenticated {
+                    notificationSection(palette: palette)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 96)
+
+                generalSection(palette: palette)
+                legalSection(palette: palette)
+
+                if store.isAuthenticated {
+                    Section {
+                        Button("退出登录") {
+                            Haptics.light()
+                            Task { await store.signOutCurrentDevice() }
+                        }
+                    }
+
+                    Section {
+                        Button(role: .destructive) {
+                            Haptics.medium()
+                            if store.hasActiveAutoRenewingSubscription {
+                                showingActiveSubWarning = true
+                            } else {
+                                showingDeleteConfirm = true
+                            }
+                        } label: {
+                            HStack {
+                                Text("删除账号并清除数据")
+                                Spacer(minLength: 8)
+                                if store.isDeletingAccount {
+                                    ProgressView()
+                                }
+                            }
+                        }
+                        .disabled(store.isDeletingAccount)
+                    }
+                }
+
+                Section {
+                    Text("Zacks网球助手 v\(store.config.appVersion) (\(store.config.buildNumber)) · 个人网球日程与空场提醒效率工具")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .listRowBackground(Color.clear)
+                }
             }
-            .background(palette.canvas.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
+            .listStyle(.insetGrouped)
+            .navigationTitle("我的")
+            .tint(palette.accent)
             .onAppear {
                 syncQuietHoursState()
             }
@@ -68,7 +85,6 @@ struct AccountTabView: View {
             .manageSubscriptionsSheet(isPresented: $showingManageSubscriptions)
             .sheet(isPresented: $showingSoundPicker) {
                 SoundPickerSheet(store: store, themeManager: themeManager)
-                    .preferredColorScheme(themeManager.appearance.preferredColorScheme)
             }
             .sheet(isPresented: $showingCityDemandSheet) {
                 CityDemandSheet(
@@ -76,11 +92,10 @@ struct AccountTabView: View {
                     themeManager: themeManager,
                     initialSegment: .board
                 )
-                .preferredColorScheme(themeManager.appearance.preferredColorScheme)
             }
             .sheet(isPresented: $showingAdminWorkspace) {
                 AdminWorkspaceSheet(store: store, themeManager: themeManager)
-                    .preferredColorScheme(themeManager.appearance.preferredColorScheme)
+                    .presentationDragIndicator(.visible)
             }
             .offerCodeRedemption(isPresented: $showingOfferCodeSheet) { result in
                 switch result {
@@ -121,19 +136,36 @@ struct AccountTabView: View {
         }
     }
 
-    private func headerBar(palette: ThemePalette) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("PROFILE · 主题与推送")
-                .font(.caption2.weight(.bold))
-                .tracking(0.8)
-                .foregroundStyle(palette.textTertiary)
-            Text("我的")
-                .font(.system(size: 30, weight: .bold, design: .rounded))
-                .foregroundStyle(palette.textPrimary)
+    // MARK: - Account
+
+    private func accountSection(palette: ThemePalette) -> some View {
+        Section {
+            if store.isAuthenticated {
+                accountHeaderRow(palette: palette)
+            } else {
+                signedOutHeaderRow()
+                AppleSignInCard(
+                    store: store,
+                    palette: palette,
+                    compact: true
+                )
+                .listRowSeparator(.hidden)
+            }
+
+            proRow(palette: palette)
+
+            if store.isAuthenticated {
+                Button("恢复购买") {
+                    Task { await runRestoreFromAccount() }
+                }
+                Button("兑换优惠码") {
+                    showingOfferCodeSheet = true
+                }
+            }
         }
     }
 
-    private func identityAndProCard(palette: ThemePalette) -> some View {
+    private func accountHeaderRow(palette: ThemePalette) -> some View {
         let idSummary = store.bootstrap?.identity
         let maxRules = store.isPro
             ? (store.bootstrap?.tierPolicy.pro.maxSubscriptions ?? 20)
@@ -144,157 +176,378 @@ struct AccountTabView: View {
         let activeRules = idSummary?.activeSubscriptions ?? 0
         let pushesToday = idSummary?.pushesToday ?? 0
 
-        return VStack(alignment: .leading, spacing: 14) {
-            if store.isAuthenticated {
-                HStack(spacing: 12) {
-                    GrandSlamCourtEmblem(theme: themeManager.theme, size: 46)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .stroke(Color.white.opacity(0.25), lineWidth: 1)
-                        )
+        return HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "person.crop.circle.fill")
+                .font(.largeTitle)
+                .foregroundStyle(palette.accent)
+                .accessibilityHidden(true)
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 7) {
-                            Text("球友 #\(idSummary?.shortId ?? "ZACKS")")
-                                .font(.headline.weight(.bold))
-                                .foregroundStyle(.white)
+            VStack(alignment: .leading, spacing: 4) {
+                let titleText = Text("球友 #\(idSummary?.shortId ?? "ZACKS")")
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                let tierPill = Text(store.isPro ? "Zacks Pro" : "免费版")
+                    .font(.caption2.weight(.semibold))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        store.isPro ? palette.accentSoft : Color(uiColor: .tertiarySystemFill),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(store.isPro ? palette.accent : Color.secondary)
 
-                            Text(store.isPro ? "Zacks Pro" : "免费版")
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(
-                                    store.isPro ? palette.heroHighlight : Color.white.opacity(0.18),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(store.isPro ? Color(hex: 0x0B110D) : .white)
-                        }
-
-                        Text("活跃规则 \(activeRules)/\(maxRules) 条 · 今日已推 \(pushesToday)/\(dailyLimit) 次")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(Color.white.opacity(0.78))
-                    }
-                    Spacer()
-                }
-
-                if store.isPro {
-                    if let entitlement = store.bootstrap?.identity.entitlement {
-                        if entitlement.source == "owner_comp" {
-                            Text("内部体验会员 · 长期有效")
-                                .font(.caption2)
-                                .foregroundStyle(Color.white.opacity(0.75))
-                        } else if let expires = entitlement.expiresAt {
-                            let formattedDate = VenueSummary.formatFullDateWithWeekday(String(expires.prefix(10)))
-                            Text(
-                                store.hasActiveAutoRenewingSubscription
-                                    ? "自动续期中 · 当前周期至 \(formattedDate)"
-                                    : "已关闭自动续费 · 有效期至 \(formattedDate)"
-                            )
-                            .font(.caption2)
-                            .foregroundStyle(Color.white.opacity(0.75))
-                        }
-                    }
-
+                ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
-                        proActionPill("管理订阅") { showingManageSubscriptions = true }
-                        proActionPill("兑换优惠码") { showingOfferCodeSheet = true }
-                        proActionPill("恢复购买") {
-                            Task { await runRestoreFromAccount() }
-                        }
+                        titleText
+                        tierPill
                     }
-                } else {
-                    Button {
-                        Haptics.medium()
-                        store.showingPaywall = true
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("升级 Zacks Pro · 7 天免费试用")
-                                    .font(.subheadline.weight(.bold))
-                                Text("20 条长期规则 · 专注模式穿透 · 锁屏与桌面小组件")
-                                    .font(.caption2)
-                                    .opacity(0.80)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.bold))
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .background(
-                            palette.isDark ? palette.accent : Color.white,
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    VStack(alignment: .leading, spacing: 4) {
+                        titleText
+                        tierPill
+                    }
+                }
+
+                Text("活跃规则 \(activeRules)/\(maxRules) 条 · 今日已推 \(pushesToday)/\(dailyLimit) 次")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+
+                if store.isPro, let entitlement = idSummary?.entitlement {
+                    if entitlement.source == "owner_comp" {
+                        Text("内部体验会员 · 长期有效")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else if let expires = entitlement.expiresAt {
+                        let formattedDate = VenueSummary.formatFullDateWithWeekday(String(expires.prefix(10)))
+                        Text(
+                            store.hasActiveAutoRenewingSubscription
+                                ? "自动续期中 · 当前周期至 \(formattedDate)"
+                                : "已关闭自动续费 · 有效期至 \(formattedDate)"
                         )
-                        .foregroundStyle(palette.isDark ? palette.accentForeground : Color(hex: 0x101915))
-                    }
-                    .buttonStyle(.plain)
-
-                    HStack(spacing: 14) {
-                        Button("恢复购买") {
-                            Task { await runRestoreFromAccount() }
-                        }
-                        Button("兑换苹果优惠码") {
-                            showingOfferCodeSheet = true
-                        }
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.white.opacity(0.82))
-                    .buttonStyle(.plain)
-                }
-            } else {
-                HStack(spacing: 12) {
-                    GrandSlamCourtEmblem(theme: themeManager.theme, size: 46)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("登录同步你的盯场空间")
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(.white)
-                        Text("使用 Apple 匿名账号，免手机号开启推送与多设备同步")
-                            .font(.caption2)
-                            .foregroundStyle(Color.white.opacity(0.78))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                     }
                 }
-
-                AppleSignInCard(
-                    store: store,
-                    palette: palette,
-                    compact: true,
-                    forceLightButton: true
-                )
-
-                Button {
-                    Haptics.light()
-                    store.showingPaywall = true
-                } label: {
-                    HStack {
-                        Label("了解 Zacks Pro（7 天免费试用）", systemImage: "sparkles")
-                            .font(.caption.weight(.bold))
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.bold))
-                    }
-                    .foregroundStyle(palette.heroHighlight)
-                    .padding(.top, 2)
-                }
-                .buttonStyle(.plain)
             }
+            Spacer(minLength: 0)
         }
-        .padding(16)
-        .background(
-            LinearGradient(
-                colors: palette.proColors,
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(Color.white.opacity(0.14), lineWidth: 1)
-        )
-        .shadow(color: palette.cardShadow.opacity(1.5), radius: 18, x: 0, y: 8)
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
     }
 
-    private func adminWorkspaceEntryCard(palette: ThemePalette) -> some View {
+    private func signedOutHeaderRow() -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "person.crop.circle")
+                .font(.largeTitle)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("登录同步你的盯场空间")
+                    .font(.headline)
+                Text("使用 Apple 匿名账号，免手机号开启推送与多设备同步")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func proRow(palette: ThemePalette) -> some View {
+        if store.isPro {
+            Button {
+                Haptics.light()
+                showingManageSubscriptions = true
+            } label: {
+                disclosureLabel(palette: palette) {
+                    Label {
+                        Text("管理订阅")
+                            .foregroundStyle(palette.textPrimary)
+                    } icon: {
+                        Image(systemName: "creditcard")
+                            .foregroundStyle(palette.accent)
+                    }
+                }
+            }
+        } else {
+            Button {
+                Haptics.medium()
+                store.showingPaywall = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "sparkles")
+                        .font(.title3)
+                        .foregroundStyle(palette.accent)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(store.isAuthenticated ? "升级 Zacks Pro · 7 天免费试用" : "了解 Zacks Pro · 7 天免费试用")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(palette.textPrimary)
+                        Text("20 条长期规则 · 专注模式穿透 · 锁屏与桌面小组件")
+                            .font(.footnote)
+                            .foregroundStyle(palette.textSecondary)
+                    }
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+        }
+    }
+
+    // MARK: - Notifications
+
+    private func notificationSection(palette: ThemePalette) -> some View {
+        Section {
+            pushPermissionRow(palette: palette)
+
+            Button {
+                Haptics.light()
+                showingSoundPicker = true
+            } label: {
+                HStack(spacing: 8) {
+                    Label {
+                        Text("空场提醒音")
+                            .foregroundStyle(palette.textPrimary)
+                    } icon: {
+                        Image(systemName: "speaker.wave.2")
+                            .foregroundStyle(palette.accent)
+                    }
+                    Spacer(minLength: 8)
+                    Text(NotificationSoundCatalog.displayName(for: store.preferences.soundPreference))
+                        .foregroundStyle(palette.textSecondary)
+                        .multilineTextAlignment(.trailing)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+
+            Toggle(isOn: Binding(
+                get: { store.preferences.weatherGateEnabled },
+                set: { newValue in
+                    var updated = store.preferences
+                    updated.weatherGateEnabled = newValue
+                    Task { await store.savePreferences(updated) }
+                }
+            )) {
+                settingLabel("降雨自动静默", subtitle: "按打球日预报过滤暴雨时段", systemImage: "cloud.rain", palette: palette)
+            }
+
+            timeSensitiveRow(palette: palette)
+
+            Toggle(isOn: Binding(
+                get: { quietHoursEnabled },
+                set: { enabled in
+                    Haptics.light()
+                    var updated = store.preferences
+                    updated.quietHoursStart = enabled ? quietStartHour : nil
+                    updated.quietHoursEnd = enabled ? quietEndHour : nil
+                    Task { await store.savePreferences(updated) }
+                }
+            )) {
+                settingLabel(
+                    "夜间勿扰",
+                    subtitle: quietHoursEnabled ? nil : "未开启，全天候接收",
+                    systemImage: "moon",
+                    palette: palette
+                )
+            }
+
+            if quietHoursEnabled {
+                DatePicker(
+                    "开始",
+                    selection: quietHourBinding(hour: $quietStartHour),
+                    displayedComponents: .hourAndMinute
+                )
+                DatePicker(
+                    "结束",
+                    selection: quietHourBinding(hour: $quietEndHour),
+                    displayedComponents: .hourAndMinute
+                )
+            }
+
+            Button {
+                Haptics.light()
+                Task { await store.triggerSelfTestPush() }
+            } label: {
+                HStack {
+                    Text("发送测试推送")
+                    Spacer(minLength: 8)
+                    if store.isSendingTestPush {
+                        ProgressView()
+                    }
+                }
+            }
+            .disabled(store.isSendingTestPush)
+        } header: {
+            Text("通知")
+        } footer: {
+            if quietHoursEnabled {
+                Text("勿扰时段内不推送空场提醒，按整点生效。")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pushPermissionRow(palette: ThemePalette) -> some View {
+        let isPushReady = store.notificationAuthStatus == .authorized || store.notificationAuthStatus == .provisional
+
+        if isPushReady {
+            HStack {
+                Label("系统通知", systemImage: "bell")
+                Spacer(minLength: 8)
+                Text("已开启")
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+        } else if store.notificationAuthStatus == .denied {
+            Button {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            } label: {
+                HStack {
+                    Label("系统通知已关闭", systemImage: "bell.slash")
+                        .foregroundStyle(palette.warning)
+                    Spacer(minLength: 8)
+                    Text("前往系统设置")
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+        } else {
+            Button {
+                Task { await store.requestPushPermission() }
+            } label: {
+                Label("开启系统通知", systemImage: "bell.badge")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func timeSensitiveRow(palette: ThemePalette) -> some View {
+        if store.isPro {
+            Toggle(isOn: Binding(
+                get: { store.preferences.timeSensitiveEnabled },
+                set: { newValue in
+                    var updated = store.preferences
+                    updated.timeSensitiveEnabled = newValue
+                    Task { await store.savePreferences(updated) }
+                }
+            )) {
+                settingLabel("穿透专注模式", subtitle: "空场提醒瞬间穿透静音与工作专注", systemImage: "bolt.shield", palette: palette)
+            }
+        } else {
+            Button {
+                Haptics.light()
+                store.showingPaywall = true
+            } label: {
+                HStack(spacing: 8) {
+                    settingLabel("穿透专注模式", subtitle: "Pro 功能 · 空场提醒穿透静音与工作专注", systemImage: "lock", palette: palette)
+                    Spacer(minLength: 8)
+                    Text("升级解锁")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                }
+                .contentShape(Rectangle())
+            }
+        }
+    }
+
+    private func settingLabel(_ title: String, subtitle: String?, systemImage: String, palette: ThemePalette) -> some View {
+        Label {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .foregroundStyle(palette.textPrimary)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.footnote)
+                        .foregroundStyle(palette.textSecondary)
+                }
+            }
+        } icon: {
+            Image(systemName: systemImage)
+                .foregroundStyle(palette.accent)
+        }
+    }
+
+    /// Bridges a whole-hour `Int` state to the `Date` a system time picker needs. Minutes are discarded
+    /// because the backend stores quiet hours as whole hours (0–23).
+    private func quietHourBinding(hour: Binding<Int>) -> Binding<Date> {
+        Binding<Date>(
+            get: {
+                Calendar.current.date(bySettingHour: hour.wrappedValue, minute: 0, second: 0, of: Date()) ?? Date()
+            },
+            set: { newDate in
+                let newHour = Calendar.current.component(.hour, from: newDate)
+                guard newHour != hour.wrappedValue else { return }
+                hour.wrappedValue = newHour
+                persistQuietHours()
+            }
+        )
+    }
+
+    // MARK: - General
+
+    private func generalSection(palette: ThemePalette) -> some View {
+        Section("通用") {
+            NavigationLink {
+                AppearanceSettingsView(themeManager: themeManager)
+            } label: {
+                HStack {
+                    Label("外观", systemImage: "paintpalette")
+                    Spacer(minLength: 8)
+                    Text(themeManager.theme.accentColorName)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+
+            Button {
+                Haptics.light()
+                showingCityDemandSheet = true
+            } label: {
+                HStack(spacing: 8) {
+                    Label {
+                        Text("城市与场馆需求")
+                            .foregroundStyle(palette.textPrimary)
+                    } icon: {
+                        Image(systemName: "map")
+                            .foregroundStyle(palette.accent)
+                    }
+                    Spacer(minLength: 8)
+                    if store.developingDemandCount > 0 {
+                        Text("\(store.developingDemandCount) 项开发中")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(palette.textSecondary)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+
+            if store.isAdmin {
+                adminWorkspaceRow(palette: palette)
+            }
+        }
+    }
+
+    private func adminWorkspaceRow(palette: ThemePalette) -> some View {
         let pendingReq = store.adminPendingSummary?.pendingRequests ?? 0
         let openRep = store.adminPendingSummary?.openReports ?? 0
 
@@ -302,452 +555,69 @@ struct AccountTabView: View {
             Haptics.medium()
             showingAdminWorkspace = true
         } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "shield.checkered")
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(palette.accent)
-                    .frame(width: 40, height: 40)
-                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text("运营工作台")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(palette.textPrimary)
-                        Text("Admin")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(palette.accentSoft, in: Capsule())
-                            .foregroundStyle(palette.accent)
-                    }
-                    Text("审批场馆需求、处理举报与管理内部体验 Pro")
-                        .font(.caption2)
-                        .foregroundStyle(palette.textSecondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 6)
-
+            HStack(spacing: 8) {
+                settingLabel("运营工作台", subtitle: "审批场馆需求、处理举报与管理内部体验 Pro", systemImage: "shield.checkered", palette: palette)
+                Spacer(minLength: 8)
                 if pendingReq + openRep > 0 {
                     Text("待办 \(pendingReq + openRep)")
-                        .font(.caption2.weight(.bold).monospacedDigit())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(palette.warning.opacity(0.18), in: Capsule())
+                        .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(palette.warning)
                 }
-
                 Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
+                    .font(.footnote.weight(.semibold))
                     .foregroundStyle(palette.textTertiary)
+                    .accessibilityHidden(true)
             }
-            .padding(14)
-            .slamCard(palette: palette, cornerRadius: 20)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
     }
 
-    private func proActionPill(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .background(Color.white.opacity(0.15), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .foregroundStyle(.white)
-        }
-        .buttonStyle(.plain)
-    }
+    // MARK: - Legal
 
-    private func pushExperienceCard(palette: ThemePalette) -> some View {
-        let isPushReady = store.notificationAuthStatus == .authorized || store.notificationAuthStatus == .provisional
-
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("推送与提醒体验")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(palette.textPrimary)
-                Spacer()
-                if isPushReady {
-                    Text("通知已就绪")
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(palette.openSlotSoft, in: Capsule())
-                        .foregroundStyle(palette.openSlot)
-                } else if store.notificationAuthStatus == .denied {
-                    Button("前往系统设置") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            UIApplication.shared.open(url)
-                        }
-                    }
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(palette.warning)
-                } else {
-                    Button("开启通知") {
-                        Task { await store.requestPushPermission() }
-                    }
-                    .font(.caption2.weight(.bold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(palette.accent, in: Capsule())
-                    .foregroundStyle(palette.accentForeground)
-                    .buttonStyle(.plain)
-                }
-            }
-
-            // Sound picker row (opens dedicated sheet with instant audio audition)
-            Button {
-                Haptics.light()
-                showingSoundPicker = true
-            } label: {
-                HStack(spacing: 10) {
-                    prefIcon("speaker.wave.2.fill", palette: palette)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("放场提示音")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(palette.textPrimary)
-                        Text("点击可试听 6 款网球主题立体声提示音")
-                            .font(.caption2)
-                            .foregroundStyle(palette.textTertiary)
-                    }
-                    Spacer(minLength: 8)
-                    HStack(spacing: 4) {
-                        Text(NotificationSoundCatalog.displayName(for: store.preferences.soundPreference))
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.bold))
-                    }
-                    .foregroundStyle(palette.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(palette.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-            }
-            .buttonStyle(.plain)
-
-            Divider().overlay(palette.border)
-
-            // Rain weather gate
-            HStack(spacing: 10) {
-                prefIcon("cloud.rain.fill", palette: palette)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("降雨天气自动静默")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(palette.textPrimary)
-                    Text("按打球日预报过滤暴雨时段")
-                        .font(.caption2)
-                        .foregroundStyle(palette.textTertiary)
-                }
-                Spacer()
-                Toggle("", isOn: Binding(
-                    get: { store.preferences.weatherGateEnabled },
-                    set: { newValue in
-                        var updated = store.preferences
-                        updated.weatherGateEnabled = newValue
-                        Task { await store.savePreferences(updated) }
-                    }
-                ))
-                .labelsHidden()
-                .tint(palette.accent)
-            }
-
-            Divider().overlay(palette.border)
-
-            // Time Sensitive (Pro)
-            HStack(spacing: 10) {
-                prefIcon("bolt.shield.fill", palette: palette)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text("穿透专注模式")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(palette.textPrimary)
-                        if !store.isPro {
-                            Text("Pro")
-                                .font(.system(size: 10, weight: .bold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(palette.accentSoft, in: Capsule())
-                                .foregroundStyle(palette.accent)
-                        }
-                    }
-                    Text("放场瞬间穿透静音与工作专注")
-                        .font(.caption2)
-                        .foregroundStyle(palette.textTertiary)
-                }
-                Spacer()
-                if store.isPro {
-                    Toggle("", isOn: Binding(
-                        get: { store.preferences.timeSensitiveEnabled },
-                        set: { newValue in
-                            var updated = store.preferences
-                            updated.timeSensitiveEnabled = newValue
-                            Task { await store.savePreferences(updated) }
-                        }
-                    ))
-                    .labelsHidden()
-                    .tint(palette.accent)
-                } else {
-                    Button("升级解锁") {
-                        Haptics.light()
-                        store.showingPaywall = true
-                    }
-                    .font(.caption2.weight(.bold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(palette.accentSoft, in: Capsule())
-                    .foregroundStyle(palette.accent)
-                    .buttonStyle(.plain)
-                }
-            }
-
-            Divider().overlay(palette.border)
-
-            // Quiet hours
-            VStack(spacing: 10) {
-                HStack(spacing: 10) {
-                    prefIcon("moon.fill", palette: palette)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("自定义夜间勿扰")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(palette.textPrimary)
-                        Text(quietHoursEnabled ? String(format: "%02d:00 – %02d:00 暂不推送", quietStartHour, quietEndHour) : "未开启，全天候接收")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(palette.textTertiary)
-                    }
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { quietHoursEnabled },
-                        set: { enabled in
-                            Haptics.light()
-                            var updated = store.preferences
-                            updated.quietHoursStart = enabled ? quietStartHour : nil
-                            updated.quietHoursEnd = enabled ? quietEndHour : nil
-                            Task { await store.savePreferences(updated) }
-                        }
-                    ))
-                    .labelsHidden()
-                    .tint(palette.accent)
-                }
-
-                if quietHoursEnabled {
-                    HStack(spacing: 10) {
-                        quietHourMenu(
-                            label: "开始",
-                            selectedHour: $quietStartHour,
-                            disallowedHour: quietEndHour,
-                            palette: palette
-                        )
-                        quietHourMenu(
-                            label: "结束",
-                            selectedHour: $quietEndHour,
-                            disallowedHour: quietStartHour,
-                            palette: palette
-                        )
-                    }
-                }
-            }
-
-            // Self-test push CTA
-            Button {
-                Haptics.medium()
-                Task { await store.triggerSelfTestPush() }
-            } label: {
-                HStack(spacing: 8) {
-                    if store.isSendingTestPush {
-                        ProgressView().tint(palette.accent)
-                    } else {
-                        Image(systemName: "paperplane.fill")
-                            .font(.caption.weight(.bold))
-                        Text("给自己发一条测试推送")
-                            .font(.subheadline.weight(.bold))
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .foregroundStyle(palette.accent)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(palette.accent.opacity(0.38), lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-            .disabled(store.isSendingTestPush)
-        }
-        .padding(16)
-        .slamCard(palette: palette)
-    }
-
-    private func prefIcon(_ systemName: String, palette: ThemePalette) -> some View {
-        Image(systemName: systemName)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(palette.accent)
-            .frame(width: 32, height: 32)
-            .background(palette.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
-    private func legalAndAboutCard(palette: ThemePalette) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                Haptics.light()
-                showingCityDemandSheet = true
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "map.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(palette.accent)
-                        .frame(width: 24)
-                    Text("城市与场馆开通进度")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(palette.textPrimary)
-                    Spacer()
-                    if store.developingDemandCount > 0 {
-                        Text("\(store.developingDemandCount) 项开发中")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(palette.accentSoft, in: Capsule())
-                            .foregroundStyle(palette.accent)
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(palette.textTertiary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 13)
-            }
-            .buttonStyle(.plain)
-            Divider().overlay(palette.border).padding(.leading, 46)
-            legalLinkRow(title: "隐私政策", icon: "hand.raised.fill", url: store.config.privacyPolicyURL, palette: palette)
-            Divider().overlay(palette.border).padding(.leading, 46)
-            legalLinkRow(title: "服务条款与自动续期说明", icon: "doc.text.fill", url: store.config.termsOfServiceURL, palette: palette)
-            Divider().overlay(palette.border).padding(.leading, 46)
-            legalLinkRow(title: "技术支持与反馈", icon: "questionmark.circle.fill", url: store.config.supportURL, palette: palette)
-
-            Divider().overlay(palette.border)
-
+    private func legalSection(palette: ThemePalette) -> some View {
+        Section {
+            legalLinkRow(title: "隐私政策", systemImage: "hand.raised", url: store.config.privacyPolicyURL, palette: palette)
+            legalLinkRow(title: "服务条款与自动续期说明", systemImage: "doc.text", url: store.config.termsOfServiceURL, palette: palette)
+            legalLinkRow(title: "技术支持与反馈", systemImage: "questionmark.circle", url: store.config.supportURL, palette: palette)
+        } footer: {
             Text("本应用定位为个人网球日程与空场提醒效率工具，与各场馆方无官方隶属关系。空位信息仅供参考，实际预订与交易请前往对应场馆官方小程序完成。")
-                .font(.caption2)
-                .foregroundStyle(palette.textTertiary)
-                .padding(14)
         }
-        .slamCard(palette: palette, cornerRadius: 20)
     }
 
-    private func legalLinkRow(title: String, icon: String, url: URL, palette: ThemePalette) -> some View {
+    private func legalLinkRow(title: String, systemImage: String, url: URL, palette: ThemePalette) -> some View {
         Link(destination: url) {
-            HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .font(.subheadline)
-                    .foregroundStyle(palette.accent)
-                    .frame(width: 24)
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(palette.textPrimary)
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.textTertiary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 13)
-        }
-    }
-
-    private func accountSafetyCard(palette: ThemePalette) -> some View {
-        VStack(spacing: 0) {
-            Button {
-                Haptics.light()
-                Task { await store.signOutCurrentDevice() }
-            } label: {
-                HStack {
-                    Text("退出当前设备登录")
-                        .font(.subheadline.weight(.medium))
+            HStack(spacing: 8) {
+                Label {
+                    Text(title)
                         .foregroundStyle(palette.textPrimary)
-                    Spacer()
+                } icon: {
+                    Image(systemName: systemImage)
+                        .foregroundStyle(palette.accent)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 13)
+                Spacer(minLength: 8)
+                Image(systemName: "arrow.up.forward")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(palette.textTertiary)
+                    .accessibilityHidden(true)
             }
-            .buttonStyle(.plain)
-
-            Divider().overlay(palette.border)
-
-            Button {
-                Haptics.medium()
-                if store.hasActiveAutoRenewingSubscription {
-                    showingActiveSubWarning = true
-                } else {
-                    showingDeleteConfirm = true
-                }
-            } label: {
-                HStack {
-                    Text("删除账号并清除数据")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.red)
-                    Spacer()
-                    if store.isDeletingAccount {
-                        ProgressView()
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 13)
-            }
-            .buttonStyle(.plain)
-            .disabled(store.isDeletingAccount)
-        }
-        .slamCard(palette: palette, cornerRadius: 20)
-    }
-
-    private func quietHourMenu(
-        label: String,
-        selectedHour: Binding<Int>,
-        disallowedHour: Int,
-        palette: ThemePalette
-    ) -> some View {
-        Menu {
-            ForEach(0 ..< 24, id: \.self) { hour in
-                Button {
-                    Haptics.light()
-                    selectedHour.wrappedValue = hour
-                    persistQuietHours()
-                } label: {
-                    let formatted = String(format: "%02d:00", hour)
-                    if selectedHour.wrappedValue == hour {
-                        Label(formatted, systemImage: "checkmark")
-                    } else {
-                        Text(formatted)
-                    }
-                }
-                .disabled(hour == disallowedHour)
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Text(label)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(palette.textSecondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 4)
-                Text(String(format: "%02d:00", selectedHour.wrappedValue))
-                    .font(.subheadline.weight(.bold).monospacedDigit())
-                    .foregroundStyle(palette.accent)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(palette.accent)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity)
-            .background(palette.surfaceSecondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
         }
     }
+
+    /// Standard row trailing chevron for button rows that open another screen.
+    private func disclosureLabel<Content: View>(palette: ThemePalette, @ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 8) {
+            content()
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(palette.textTertiary)
+                .accessibilityHidden(true)
+        }
+        .contentShape(Rectangle())
+    }
+
+    // MARK: - Actions
 
     private func runRestoreFromAccount() async {
         do {

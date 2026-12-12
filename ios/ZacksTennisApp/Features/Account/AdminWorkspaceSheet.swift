@@ -92,14 +92,12 @@ struct AdminWorkspaceSheet: View {
                     await reloadAll()
                 }
             }
-            .background(palette.canvas.ignoresSafeArea())
-            .navigationTitle("运营工作台 · Admin")
+            .background(palette.canvas)
+            .navigationTitle("运营工作台")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { dismiss() }
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(palette.textSecondary)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -107,9 +105,8 @@ struct AdminWorkspaceSheet: View {
                         Task { await reloadAll() }
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(palette.accent)
                     }
+                    .accessibilityLabel("刷新运营数据")
                 }
             }
             .task {
@@ -128,9 +125,11 @@ struct AdminWorkspaceSheet: View {
                         Task { await reloadAll() }
                     }
                 )
-                .preferredColorScheme(themeManager.appearance.preferredColorScheme)
+                .presentationDragIndicator(.visible)
             }
         }
+        .tint(palette.accent)
+        .presentationDragIndicator(.visible)
     }
 
     private func tabBar(palette: ThemePalette) -> some View {

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WidgetKit
 
 enum GrandSlamTheme: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -45,7 +46,38 @@ enum GrandSlamTheme: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
+    /// Semantic palette: neutrals come from the system (Apple HIG `color.md`, `dark-mode.md`),
+    /// only the accent and the Pro hero gradient are theme-specific.
     func palette(for colorScheme: ColorScheme) -> ThemePalette {
+        let raw = brandPalette(for: colorScheme)
+        let isDark = colorScheme == .dark
+        return ThemePalette(
+            isDark: isDark,
+            canvas: SemanticColors.canvas,
+            surface: SemanticColors.surface,
+            surfaceSecondary: SemanticColors.surfaceSecondary,
+            border: SemanticColors.separator,
+            textPrimary: Color(uiColor: .label),
+            textSecondary: SemanticColors.textSecondary,
+            textTertiary: SemanticColors.textTertiary,
+            accent: raw.accent,
+            accentSecondary: raw.accentSecondary,
+            accentForeground: raw.accentForeground,
+            accentSoft: raw.accent.opacity(isDark ? 0.18 : 0.12),
+            openSlot: SemanticColors.available,
+            openSlotSoft: SemanticColors.available.opacity(isDark ? 0.18 : 0.12),
+            warning: SemanticColors.attention,
+            warningSoft: SemanticColors.attention.opacity(isDark ? 0.18 : 0.12),
+            heroColors: raw.heroColors,
+            proColors: raw.proColors,
+            heroPrimaryText: raw.heroPrimaryText,
+            heroSecondaryText: raw.heroSecondaryText,
+            heroHighlight: raw.heroHighlight,
+            cardShadow: .clear
+        )
+    }
+
+    private func brandPalette(for colorScheme: ColorScheme) -> ThemePalette {
         let isDark = colorScheme == .dark
         switch (self, isDark) {
         case (.wimbledon, false):
@@ -58,7 +90,7 @@ enum GrandSlamTheme: String, CaseIterable, Identifiable, Codable, Sendable {
                 textPrimary: Color(hex: 0x101915),
                 textSecondary: Color(hex: 0x52615A),
                 textTertiary: Color(hex: 0x86948D),
-                accent: Color(hex: 0x134E3A),
+                accent: Color(hex: 0x1B6E2B),
                 accentSecondary: Color(hex: 0x6B3FA0),
                 accentForeground: Color.white,
                 accentSoft: Color(hex: 0x134E3A).opacity(0.10),
@@ -108,7 +140,7 @@ enum GrandSlamTheme: String, CaseIterable, Identifiable, Codable, Sendable {
                 textPrimary: Color(hex: 0x1F1A17),
                 textSecondary: Color(hex: 0x635952),
                 textTertiary: Color(hex: 0x998D84),
-                accent: Color(hex: 0xC85A32),
+                accent: Color(hex: 0xB34A20),
                 accentSecondary: Color(hex: 0x176B52),
                 accentForeground: Color.white,
                 accentSoft: Color(hex: 0xC85A32).opacity(0.11),
@@ -158,7 +190,7 @@ enum GrandSlamTheme: String, CaseIterable, Identifiable, Codable, Sendable {
                 textPrimary: Color(hex: 0x0D1B2A),
                 textSecondary: Color(hex: 0x4D637A),
                 textTertiary: Color(hex: 0x8297AD),
-                accent: Color(hex: 0x0071C5),
+                accent: Color(hex: 0x0066B3),
                 accentSecondary: Color(hex: 0x0D9488),
                 accentForeground: Color.white,
                 accentSoft: Color(hex: 0x0071C5).opacity(0.10),
@@ -252,28 +284,30 @@ enum GrandSlamTheme: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
-enum AppAppearanceMode: String, CaseIterable, Identifiable, Codable, Sendable {
-    case system
-    case light
-    case dark
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .system: return "跟随系统"
-        case .light: return "浅色"
-        case .dark: return "深色"
-        }
+/// System-backed colors. Secondary/tertiary text are tuned to stay ≥ 4.5:1 on grouped backgrounds
+/// (iOS' stock `secondaryLabel` is ~3.3:1 on white).
+enum SemanticColors {
+    private static func dynamic(light: UInt32, dark: UInt32) -> Color {
+        Color(uiColor: UIColor { traits in
+            let hex = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(
+                red: CGFloat((hex >> 16) & 0xFF) / 255,
+                green: CGFloat((hex >> 8) & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255,
+                alpha: 1
+            )
+        })
     }
 
-    var preferredColorScheme: ColorScheme? {
-        switch self {
-        case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
-        }
-    }
+    static let canvas = Color(uiColor: .systemGroupedBackground)
+    static let surface = Color(uiColor: .secondarySystemGroupedBackground)
+    static let surfaceSecondary = Color(uiColor: .tertiarySystemGroupedBackground)
+    static let separator = Color(uiColor: .separator)
+    static let textSecondary = dynamic(light: 0x4A4A4F, dark: 0xB0B0B6)
+    static let textTertiary = dynamic(light: 0x6B6B70, dark: 0x9A9AA0)
+    /// "Bookable" — one color, one meaning, in every theme.
+    static let available = dynamic(light: 0x167035, dark: 0x34D399)
+    static let attention = dynamic(light: 0xB45309, dark: 0xFBBF24)
 }
 
 struct ThemePalette: Sendable {
@@ -323,10 +357,6 @@ enum ThemeStorageKeys {
         return raw.flatMap(GrandSlamTheme.init(rawValue:)) ?? .wimbledon
     }
 
-    static func loadAppearance(appGroupID: String = defaultAppGroupID) -> AppAppearanceMode {
-        let raw = sharedDefaults(appGroupID: appGroupID).string(forKey: appearanceKey)
-        return raw.flatMap(AppAppearanceMode.init(rawValue:)) ?? .system
-    }
 }
 
 @MainActor
@@ -340,25 +370,17 @@ final class ThemeManager: ObservableObject {
         }
     }
 
-    @Published var appearance: AppAppearanceMode {
-        didSet {
-            defaults.set(appearance.rawValue, forKey: ThemeStorageKeys.appearanceKey)
-            WidgetCenter.shared.reloadAllTimelines()
-        }
-    }
-
     init(appGroupID: String = ThemeStorageKeys.defaultAppGroupID) {
         let defaults = ThemeStorageKeys.sharedDefaults(appGroupID: appGroupID)
         self.defaults = defaults
         self.theme = defaults.string(forKey: ThemeStorageKeys.themeKey)
             .flatMap(GrandSlamTheme.init(rawValue:)) ?? .wimbledon
-        self.appearance = defaults.string(forKey: ThemeStorageKeys.appearanceKey)
-            .flatMap(AppAppearanceMode.init(rawValue:)) ?? .system
+        // The in-app Light/Dark override was removed (HIG: follow the system appearance).
+        defaults.removeObject(forKey: ThemeStorageKeys.appearanceKey)
     }
 
     func palette(for colorScheme: ColorScheme) -> ThemePalette {
-        let resolved: ColorScheme = appearance.preferredColorScheme ?? colorScheme
-        return theme.palette(for: resolved)
+        theme.palette(for: colorScheme)
     }
 }
 
