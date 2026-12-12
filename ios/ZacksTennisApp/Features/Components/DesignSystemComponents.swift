@@ -23,20 +23,20 @@ struct SlamCardModifier: ViewModifier {
     var cornerRadius: CGFloat = 20
     var highlighted: Bool = false
 
-    /// Grouped-list style container: system fill, no shadow, no decorative stroke
-    /// (Apple HIG `lists-and-tables.md`). `highlighted` adds a single accent outline.
     func body(content: Content) -> some View {
         content
             .background(
-                RoundedRectangle(cornerRadius: min(cornerRadius, 20), style: .continuous)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(palette.surface)
+                    .shadow(color: palette.cardShadow, radius: 14, x: 0, y: 6)
             )
-            .overlay {
-                if highlighted {
-                    RoundedRectangle(cornerRadius: min(cornerRadius, 20), style: .continuous)
-                        .stroke(palette.accent, lineWidth: 2)
-                }
-            }
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(
+                        highlighted ? palette.accent.opacity(0.65) : palette.border,
+                        lineWidth: highlighted ? 1.5 : 1
+                    )
+            )
     }
 }
 
@@ -58,7 +58,13 @@ struct GrandSlamCourtEmblem: View {
 
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                .fill(primary)
+                .fill(
+                    LinearGradient(
+                        colors: [primary, primary.opacity(0.82)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
 
             // Crisp miniature tennis court lines
             RoundedRectangle(cornerRadius: size * 0.12, style: .continuous)
@@ -80,8 +86,7 @@ struct GrandSlamCourtEmblem: View {
     }
 }
 
-/// Compact live status pill (icon + text, never color alone). The pulse only runs
-/// when Reduce Motion is off.
+/// Compact live pulsing status pill replacing the legacy Lulu + Off-hours wall.
 struct LiveStatusPill: View {
     let healthyCount: Int
     let totalCount: Int
@@ -90,7 +95,6 @@ struct LiveStatusPill: View {
     let palette: ThemePalette
     let onTap: () -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulsing = false
 
     private var statusColor: Color {
@@ -110,34 +114,26 @@ struct LiveStatusPill: View {
             HStack(spacing: 6) {
                 Circle()
                     .fill(statusColor)
-                    .frame(width: 8, height: 8)
-                    .scaleEffect(pulsing && !reduceMotion ? 1.18 : 0.9)
-                    .opacity(pulsing && !reduceMotion ? 1.0 : 0.8)
-                    .animation(
-                        reduceMotion ? nil : .easeInOut(duration: 1.6).repeatForever(autoreverses: true),
-                        value: pulsing
-                    )
+                    .frame(width: 7, height: 7)
+                    .scaleEffect(pulsing ? 1.18 : 0.85)
+                    .opacity(pulsing ? 1.0 : 0.55)
+                    .animation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true), value: pulsing)
 
                 Text(labelText)
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(statusColor)
-                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 6)
-            .frame(minHeight: 44)
             .background(statusColor.opacity(0.13), in: Capsule())
-            .contentShape(Capsule())
+            .overlay(Capsule().stroke(statusColor.opacity(0.24), lineWidth: 1))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(labelText)
-        .accessibilityHint("查看各场馆同步状态")
-        .onAppear { pulsing = !reduceMotion }
-        .onChange(of: reduceMotion) { _, newValue in pulsing = !newValue }
+        .onAppear { pulsing = true }
     }
 }
 
-/// Feedback banner used by `RootTabView`. Errors stay until dismissed; success banners auto-dismiss upstream.
+/// Sleek floating feedback toast that auto-dismisses cleanly.
 struct FloatingToastView: View {
     let message: String
     let isError: Bool
@@ -145,30 +141,30 @@ struct FloatingToastView: View {
     let onDismiss: () -> Void
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+        HStack(spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(isError ? palette.warning : palette.accent)
-                .accessibilityHidden(true)
             Text(message)
-                .font(.subheadline)
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(palette.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .lineLimit(2)
+            Spacer(minLength: 4)
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(palette.textSecondary)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(palette.textTertiary)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("关闭提示")
         }
-        .padding(.leading, 14)
-        .padding(.vertical, 4)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .accessibilityElement(children: .contain)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(isError ? palette.warning.opacity(0.4) : palette.accent.opacity(0.35), lineWidth: 1)
+        )
+        .shadow(color: palette.cardShadow.opacity(1.6), radius: 16, x: 0, y: 8)
     }
 }
 
@@ -186,79 +182,243 @@ struct SyncStatusSheet: View {
         let venues = store.bootstrap?.venues ?? []
 
         NavigationStack {
-            List {
-                Section {
-                    Label(
-                        window?.isOffHours == true ? "部分场馆夜间休馆" : "全城实时巡检运行中",
-                        systemImage: window?.isOffHours == true ? "moon.stars.fill" : "waveform.path.ecg"
-                    )
-                    .font(.headline)
-                    .foregroundStyle(palette.textPrimary)
-
-                    if let localTime = window?.localTimeLabel {
-                        LabeledContent("深圳时间") {
-                            Text(localTime)
-                                .monospacedDigit()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label(
+                                window?.isOffHours == true ? "部分场馆夜间休馆" : "全城实时巡检运行中",
+                                systemImage: window?.isOffHours == true ? "moon.stars.fill" : "waveform.path.ecg"
+                            )
+                            .font(.headline)
+                            .foregroundStyle(palette.textPrimary)
+                            Spacer()
+                            if let localTime = window?.localTimeLabel {
+                                Text("深圳 \(localTime)")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(palette.textSecondary)
+                            }
                         }
-                    }
 
-                    if let msg = window?.message {
-                        Text(msg)
-                            .font(.footnote)
-                            .foregroundStyle(palette.textSecondary)
-                    }
-                }
-
-                Section {
-                    LabeledContent("监测场馆", value: "\(metrics?.totalVenues ?? venues.count)")
-                    LabeledContent("巡检健康", value: "\(metrics?.healthyVenues ?? 0)")
-                    LabeledContent("当前有空", value: "\(metrics?.venuesWithSlots ?? 0)")
-                } header: {
-                    Text("概览")
-                }
-                .monospacedDigit()
-
-                Section {
-                    ForEach(venues, id: \.id) { venue in
-                        HStack(spacing: 10) {
-                            Image(systemName: venue.healthy ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .foregroundStyle(venue.healthy ? palette.openSlot : palette.warning)
-                                .accessibilityHidden(true)
-                            Text(venue.name)
-                                .font(.body)
-                                .foregroundStyle(palette.textPrimary)
-                            Spacer(minLength: 8)
-                            Text(TimestampFormatter.relativeInspectionLabel(from: venue.lastInspectionAt))
-                                .font(.footnote)
+                        if let msg = window?.message {
+                            Text(msg)
+                                .font(.caption)
                                 .foregroundStyle(palette.textSecondary)
-                                .multilineTextAlignment(.trailing)
                         }
-                        .accessibilityElement(children: .combine)
-                        .accessibilityValue(venue.healthy ? "同步正常" : "同步异常")
+
+                        HStack(spacing: 10) {
+                            metricTile(title: "监测场馆", value: "\(metrics?.totalVenues ?? venues.count)", palette: palette)
+                            metricTile(title: "巡检健康", value: "\(metrics?.healthyVenues ?? 0)", palette: palette)
+                            metricTile(title: "当前有空", value: "\(metrics?.venuesWithSlots ?? 0)", palette: palette)
+                        }
                     }
-                } header: {
-                    Text("各场馆同步状态")
+                    .padding(16)
+                    .slamCard(palette: palette)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("各场馆同步状态")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(palette.textPrimary)
+
+                        VStack(spacing: 0) {
+                            ForEach(Array(venues.enumerated()), id: \.element.id) { idx, venue in
+                                HStack(spacing: 10) {
+                                    Circle()
+                                        .fill(venue.healthy ? palette.openSlot : palette.warning)
+                                        .frame(width: 8, height: 8)
+                                    Text(venue.name)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(palette.textPrimary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(TimestampFormatter.relativeInspectionLabel(from: venue.lastInspectionAt))
+                                        .font(.caption2)
+                                        .foregroundStyle(palette.textTertiary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+                                if idx < venues.count - 1 {
+                                    Divider().overlay(palette.border)
+                                }
+                            }
+                        }
+                        .slamCard(palette: palette, cornerRadius: 16)
+                    }
                 }
+                .padding(16)
             }
-            .listStyle(.insetGrouped)
+            .background(palette.canvas.ignoresSafeArea())
             .navigationTitle("全城同步健康")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { dismiss() }
+                        .foregroundStyle(palette.accent)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         Task { await store.refresh() }
                     } label: {
                         Image(systemName: "arrow.clockwise")
+                            .foregroundStyle(palette.accent)
                     }
-                    .accessibilityLabel("刷新")
                 }
             }
         }
-        .tint(palette.accent)
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+    }
+
+    private func metricTile(title: String, value: String, palette: ThemePalette) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value)
+                .font(.title3.weight(.bold).monospacedDigit())
+                .foregroundStyle(palette.accent)
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(palette.textTertiary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(palette.surfaceSecondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+/// Compact Grand Slam theme switcher sheet accessible directly from Tab 1 or Tab 3.
+struct GrandSlamThemeSheet: View {
+    @ObservedObject var themeManager: ThemeManager
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let palette = themeManager.palette(for: colorScheme)
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    GrandSlamThemePickerSection(themeManager: themeManager, palette: palette)
+                }
+                .padding(16)
+            }
+            .background(palette.canvas.ignoresSafeArea())
+            .navigationTitle("大满贯主题")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .fontWeight(.semibold)
+                        .foregroundStyle(palette.accent)
+                }
+            }
+        }
+    }
+}
+
+struct GrandSlamThemePickerSection: View {
+    @ObservedObject var themeManager: ThemeManager
+    let palette: ThemePalette
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("四大满贯主题色")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(palette.textPrimary)
+                    Text("实时同步全站界面与桌面小组件")
+                        .font(.caption2)
+                        .foregroundStyle(palette.textTertiary)
+                }
+                Spacer()
+                Text(themeManager.theme.displayName)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(palette.accentSoft, in: Capsule())
+            }
+
+            LazyVGrid(columns: columns, spacing: 10) {
+                ForEach(GrandSlamTheme.allCases) { item in
+                    let isSelected = themeManager.theme == item
+                    Button {
+                        Haptics.light()
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                            themeManager.theme = item
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                GrandSlamCourtEmblem(theme: item, size: 32)
+                                Spacer()
+                                if isSelected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(palette.accent)
+                                } else {
+                                    HStack(spacing: 4) {
+                                        ForEach(item.previewHexes, id: \.self) { hex in
+                                            Circle()
+                                                .fill(Color(hex: hex))
+                                                .frame(width: 9, height: 9)
+                                                .overlay(Circle().stroke(Color.black.opacity(0.12), lineWidth: 0.5))
+                                        }
+                                    }
+                                }
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.displayName)
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(palette.textPrimary)
+                                Text(item.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(palette.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            isSelected ? palette.accentSoft : palette.surfaceSecondary.opacity(0.75),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(isSelected ? palette.accent : palette.border, lineWidth: isSelected ? 1.8 : 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // Light / Dark / System segmented pill
+            HStack(spacing: 6) {
+                ForEach(AppAppearanceMode.allCases) { mode in
+                    let active = themeManager.appearance == mode
+                    Button {
+                        Haptics.light()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            themeManager.appearance = mode
+                        }
+                    } label: {
+                        Text(mode.label)
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                active ? palette.accent : palette.surfaceSecondary,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .foregroundStyle(active ? palette.accentForeground : palette.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(16)
+        .slamCard(palette: palette)
     }
 }
