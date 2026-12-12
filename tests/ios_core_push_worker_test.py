@@ -358,6 +358,46 @@ class _RecordingApnsTransport:
         return self.response
 
 
+def test_outbox_rematch_reopens_terminal_unsubmitted_statuses() -> None:
+    """Stale scrape / weather / quota cancels must rematch when the slot returns."""
+    from pathlib import Path
+
+    matching_src = (
+        Path(__file__).resolve().parents[1] / "src/wechat_airflow/ios_core/matching.py"
+    ).read_text(encoding="utf-8")
+    assert "submitted_at IS NULL" in matching_src
+    for status in (
+        "cancelled_paused",
+        "expired",
+        "cancelled_weather",
+        "cancelled_quota",
+        "cancelled_quiet_hours",
+        "cancelled_downgrade",
+    ):
+        assert f"'{status}'" in matching_src
+    # Never reopen a successfully submitted alert via ON CONFLICT rematch.
+    assert (
+        "status = 'submitted'" not in matching_src.split("ON CONFLICT")[1].split("RETURNING id")[0]
+    )
+
+
+def test_register_push_device_revokes_stale_rows_sharing_apns_token() -> None:
+    """Same APNs token under a new device_id must not keep the old row active."""
+    from pathlib import Path
+
+    service_src = (
+        Path(__file__).resolve().parents[1] / "src/wechat_airflow/ios_core/subscriptions_service.py"
+    ).read_text(encoding="utf-8")
+    assert "WHERE apns_token = :apns_token" in service_src
+    assert "AND device_id <> :device_id" in service_src
+    assert "AND revoked_at IS NULL" in service_src
+    register_fn = service_src.split("def register_push_device(", 1)[1].split(
+        "\ndef update_preferences(", 1
+    )[0]
+    assert "UPDATE zacks_ios.push_devices" in register_fn
+    assert "revoked_at = COALESCE(revoked_at, :now)" in register_fn
+
+
 def test_m2_end_to_end_lifecycle_on_real_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
     url_raw = os.environ.get("ZACKS_TEST_DATABASE_URL", "")
     if not url_raw:
@@ -570,6 +610,32 @@ def test_m2_end_to_end_lifecycle_on_real_postgres(monkeypatch: pytest.MonkeyPatc
             assert tomorrow.isoformat() in resume_res["changedDates"]
             re_enqueued = enqueue_ios_pushes(conn, obs, now + timedelta(seconds=2))
             assert re_enqueued == 1
+
+            # Temporary freshness miss marks the outbox expired; a later healthy
+            # observation for the same event_key must rematch (not silently drop).
+            conn.execute(
+                text(
+                    """
+                    UPDATE zacks_ios.push_outbox
+                    SET status = 'expired', updated_at = :now
+                    WHERE event_key = :event_key
+                    """
+                ),
+                {"now": now, "event_key": slot_key},
+            )
+            expired_rematch = enqueue_ios_pushes(conn, obs, now + timedelta(seconds=4))
+            assert expired_rematch == 1
+            rematch_status = conn.execute(
+                text(
+                    """
+                    SELECT status FROM zacks_ios.push_outbox
+                    WHERE event_key = :event_key
+                    """
+                ),
+                {"event_key": slot_key},
+            ).scalar_one()
+            assert rematch_status == "pending"
+
             # Re-pause so step 5 still tests self-test push cleanly.
             update_date_pauses(
                 conn, user_id=user_id, action="pause", raw_dates=[tomorrow.isoformat()], now=now
@@ -598,9 +664,32 @@ def test_m2_end_to_end_lifecycle_on_real_postgres(monkeypatch: pytest.MonkeyPatc
         assert len(transport.sent) == 1
         assert transport.sent[0]["environment"] == "sandbox"
 
-        # 6. Logout device + delete account revokes Apple refresh token & anonymizes user.
+        # 6. Reinstall under a new device_id with the same APNs token must revoke
+        # the previous device row so stale matching cannot keep sending.
+        reinstall_device = str(uuid.uuid4())
         with host_database.transaction(engine) as conn:
-            logout_device(conn, user_id=user_id, device_id=device_id, now=now)
+            register_push_device(
+                conn,
+                user_id=user_id,
+                device_id=reinstall_device,
+                payload={"apnsToken": "a" * 64, "apnsEnvironment": "sandbox"},
+                now=now + timedelta(seconds=5),
+            )
+            stale = conn.execute(
+                text(
+                    """
+                    SELECT revoked_at IS NOT NULL AS revoked
+                    FROM zacks_ios.push_devices
+                    WHERE device_id = :device_id
+                    """
+                ),
+                {"device_id": device_id},
+            ).scalar_one()
+            assert stale is True
+
+        # 7. Logout device + delete account revokes Apple refresh token & anonymizes user.
+        with host_database.transaction(engine) as conn:
+            logout_device(conn, user_id=user_id, device_id=reinstall_device, now=now)
             deleted = delete_account(
                 conn,
                 user_id=user_id,

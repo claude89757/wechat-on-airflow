@@ -562,6 +562,24 @@ def register_push_device(
             "now": now,
         },
     )
+    # Reinstall / account switch often keeps the same APNs token under a new
+    # device_id. Without revoking the stale row, matching still enqueues for the
+    # old user and the worker delivers court alerts to whoever currently owns
+    # the token.
+    connection.execute(
+        text(
+            """
+            UPDATE zacks_ios.push_devices
+            SET revoked_at = COALESCE(revoked_at, :now),
+                notifications_authorized = false,
+                updated_at = :now
+            WHERE apns_token = :apns_token
+              AND device_id <> :device_id
+              AND revoked_at IS NULL
+            """
+        ),
+        {"now": now, "apns_token": apns_token, "device_id": normalized_device},
+    )
     return {
         "success": True,
         "deviceId": normalized_device,
