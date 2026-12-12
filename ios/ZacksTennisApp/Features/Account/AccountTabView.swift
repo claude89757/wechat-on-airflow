@@ -11,6 +11,8 @@ struct AccountTabView: View {
     @State private var showingActiveSubWarning = false
     @State private var showingManageSubscriptions = false
     @State private var showingOfferCodeSheet = false
+    @State private var showingSoundPicker = false
+    @State private var showingCityDemandSheet = false
     @State private var quietStartHour = 23
     @State private var quietEndHour = 7
 
@@ -59,6 +61,18 @@ struct AccountTabView: View {
                 syncQuietHoursState()
             }
             .manageSubscriptionsSheet(isPresented: $showingManageSubscriptions)
+            .sheet(isPresented: $showingSoundPicker) {
+                SoundPickerSheet(store: store, themeManager: themeManager)
+                    .preferredColorScheme(themeManager.appearance.preferredColorScheme)
+            }
+            .sheet(isPresented: $showingCityDemandSheet) {
+                CityDemandSheet(
+                    store: store,
+                    themeManager: themeManager,
+                    initialSegment: .board
+                )
+                .preferredColorScheme(themeManager.appearance.preferredColorScheme)
+            }
             .offerCodeRedemption(isPresented: $showingOfferCodeSheet) { result in
                 switch result {
                 case .success:
@@ -320,44 +334,28 @@ struct AccountTabView: View {
                 }
             }
 
-            // Sound menu row (guaranteed single-line)
-            HStack(spacing: 10) {
-                prefIcon("speaker.wave.2.fill", palette: palette)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("放场提示音")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(palette.textPrimary)
-                    Text("收到空场通知时的专属提示音")
-                        .font(.caption2)
-                        .foregroundStyle(palette.textTertiary)
-                }
-                Spacer(minLength: 8)
-                Menu {
-                    Button {
-                        updateSoundPreference("tennis_pop")
-                    } label: {
-                        if store.preferences.soundPreference == "tennis_pop" {
-                            Label("清脆网球音", systemImage: "checkmark")
-                        } else {
-                            Text("清脆网球音")
-                        }
+            // Sound picker row (opens dedicated sheet with instant audio audition)
+            Button {
+                Haptics.light()
+                showingSoundPicker = true
+            } label: {
+                HStack(spacing: 10) {
+                    prefIcon("speaker.wave.2.fill", palette: palette)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("放场提示音")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.textPrimary)
+                        Text("点击可试听 6 款网球主题立体声提示音")
+                            .font(.caption2)
+                            .foregroundStyle(palette.textTertiary)
                     }
-                    Button {
-                        updateSoundPreference("default")
-                    } label: {
-                        if store.preferences.soundPreference == "default" {
-                            Label("系统默认", systemImage: "checkmark")
-                        } else {
-                            Text("系统默认")
-                        }
-                    }
-                } label: {
+                    Spacer(minLength: 8)
                     HStack(spacing: 4) {
-                        Text(store.preferences.soundPreference == "tennis_pop" ? "清脆网球音" : "系统默认")
+                        Text(NotificationSoundCatalog.displayName(for: store.preferences.soundPreference))
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                        Image(systemName: "chevron.up.chevron.down")
+                        Image(systemName: "chevron.right")
                             .font(.caption2.weight(.bold))
                     }
                     .foregroundStyle(palette.accent)
@@ -366,6 +364,7 @@ struct AccountTabView: View {
                     .background(palette.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }
+            .buttonStyle(.plain)
 
             Divider().overlay(palette.border)
 
@@ -530,6 +529,36 @@ struct AccountTabView: View {
 
     private func legalAndAboutCard(palette: ThemePalette) -> some View {
         VStack(alignment: .leading, spacing: 0) {
+            Button {
+                Haptics.light()
+                showingCityDemandSheet = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "map.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(palette.accent)
+                        .frame(width: 24)
+                    Text("城市与场馆开通进度")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(palette.textPrimary)
+                    Spacer()
+                    if store.developingDemandCount > 0 {
+                        Text("\(store.developingDemandCount) 项开发中")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(palette.accentSoft, in: Capsule())
+                            .foregroundStyle(palette.accent)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.textTertiary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 13)
+            }
+            .buttonStyle(.plain)
+            Divider().overlay(palette.border).padding(.leading, 46)
             legalLinkRow(title: "隐私政策", icon: "hand.raised.fill", url: store.config.privacyPolicyURL, palette: palette)
             Divider().overlay(palette.border).padding(.leading, 46)
             legalLinkRow(title: "服务条款与自动续期说明", icon: "doc.text.fill", url: store.config.termsOfServiceURL, palette: palette)
@@ -666,13 +695,6 @@ struct AccountTabView: View {
         } catch {
             store.errorMessage = error.localizedDescription
         }
-    }
-
-    private func updateSoundPreference(_ sound: String) {
-        Haptics.light()
-        var updated = store.preferences
-        updated.soundPreference = sound
-        Task { await store.savePreferences(updated) }
     }
 
     private func syncQuietHoursState() {

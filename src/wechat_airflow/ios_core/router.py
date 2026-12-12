@@ -19,6 +19,7 @@ from wechat_airflow.host_core.domain import (
     utc_now,
 )
 
+from .apns import DEFAULT_SOUND_PREFERENCE
 from .apple_auth import AppleAuthClient, AppleAuthError, HttpAppleAuthClient
 from .auth_service import (
     IosPrincipal,
@@ -33,6 +34,19 @@ from .auth_service import (
     verify_access_token,
 )
 from .database import IOS_SCHEMA_REVISION, ensure_ios_schema, ios_schema_ready
+from .demand_service import (
+    block_user,
+    build_catalog_payload,
+    create_venue_request,
+    find_similar_requests,
+    get_venue_request_detail,
+    list_venue_requests,
+    report_content,
+    resolve_active_catalog_entry,
+    submit_private_note,
+    toggle_request_tag,
+    toggle_request_vote,
+)
 from .domain import (
     booking_channel_for_venue,
     resolve_inspection_window,
@@ -138,8 +152,30 @@ class UpdatePreferencesRequest(BaseModel):
     quietHoursStart: int | None = None
     quietHoursEnd: int | None = None
     weatherGateEnabled: bool = True
-    soundPreference: str = "tennis_pop"
+    soundPreference: str = DEFAULT_SOUND_PREFERENCE
     timeSensitiveEnabled: bool = True
+
+
+class CreateVenueRequestPayload(BaseModel):
+    cityCode: str | None = None
+    cityName: str
+    sportType: str = "tennis"
+    venueName: str
+    privateBookingNotes: str | None = None
+
+
+class PrivateNotePayload(BaseModel):
+    noteText: str
+
+
+class ContentReportPayload(BaseModel):
+    reason: str
+    detail: str | None = None
+    targetType: str = "venue_request"
+
+
+class BlockUserPayload(BaseModel):
+    blockedUserId: str
 
 
 class CreateSubscriptionRequest(BaseModel):
@@ -186,16 +222,25 @@ def ios_healthz() -> dict[str, Any]:
 
 
 @router.get("/bootstrap")
-def ios_bootstrap(request: Request) -> dict[str, Any]:
+def ios_bootstrap(
+    request: Request,
+    city: str | None = None,
+    sport: str | None = None,
+) -> dict[str, Any]:
     """Guest-friendly bootstrap payload with optional Apple-authenticated summary."""
     ensure_ios_schema()
     settings = _ios_settings()
     now = utc_now()
+    active_entry = resolve_active_catalog_entry(city, sport)
+    active_venue_ids = set(active_entry.venue_ids())
     principal = _principal(request, settings=settings, now=now, required=False)
     inspection_window = resolve_inspection_window(now)
     shanghai_today = now.astimezone(SHANGHAI).date()
 
     with transaction() as connection:
+        catalog_payload = build_catalog_payload(
+            connection, comments_mode=settings.demand_comments_mode
+        )
         venue_rows = [
             dict(row)
             for row in connection.execute(
@@ -302,6 +347,8 @@ def ios_bootstrap(request: Request) -> dict[str, Any]:
     venues_with_slots = 0
     for row in visible_venues:
         venue_id = str(row["venue_id"])
+        if venue_id not in active_venue_ids:
+            continue
         venue_slots = slots_by_venue.get(venue_id, [])
         slot_count = len(venue_slots)
         total_available_slots += slot_count
@@ -349,9 +396,198 @@ def ios_bootstrap(request: Request) -> dict[str, Any]:
         },
         "tierPolicy": tier_policy_payload(),
         "subscriptionCatalog": subscription_products_payload(),
+        "activeSelection": active_entry.to_dict(),
+        "catalog": catalog_payload,
         "identity": identity_payload,
         "venues": venues,
     }
+
+
+@router.get("/catalog")
+def ios_catalog() -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    with transaction() as connection:
+        catalog = build_catalog_payload(connection, comments_mode=settings.demand_comments_mode)
+    return {"generatedAt": now.isoformat(), **catalog}
+
+
+@router.get("/requests")
+def ios_list_requests(
+    request: Request,
+    status: str | None = None,
+    city: str | None = None,
+    sport: str | None = None,
+    mine: bool = False,
+    q: str | None = None,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=False)
+    with transaction() as connection:
+        return list_venue_requests(
+            connection,
+            user_id=principal.user_id if principal else None,
+            status_filter=status,
+            city_code=city,
+            sport_type=sport,
+            mine_only=mine,
+            query=q,
+            comments_mode=settings.demand_comments_mode,
+        )
+
+
+@router.get("/requests/similar")
+def ios_similar_requests(
+    q: str = "",
+    city: str | None = None,
+    sport: str | None = None,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    with transaction() as connection:
+        matches = find_similar_requests(
+            connection,
+            query=q,
+            city_name_or_code=city,
+            sport_type=sport,
+        )
+    return {"matches": matches}
+
+
+@router.get("/requests/{request_id}")
+def ios_get_request(request_id: str, request: Request) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=False)
+    with transaction() as connection:
+        return get_venue_request_detail(
+            connection,
+            request_id=request_id,
+            user_id=principal.user_id if principal else None,
+            comments_mode=settings.demand_comments_mode,
+        )
+
+
+@router.post("/requests", status_code=201)
+def ios_create_request(
+    request: Request,
+    body: CreateVenueRequestPayload,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        return create_venue_request(
+            connection,
+            user_id=principal.user_id,
+            payload=body.model_dump(),
+            now=now,
+        )
+
+
+@router.post("/requests/{request_id}/vote")
+def ios_toggle_request_vote(request_id: str, request: Request) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        return toggle_request_vote(
+            connection,
+            request_id=request_id,
+            user_id=principal.user_id,
+            now=now,
+        )
+
+
+@router.post("/requests/{request_id}/tags/{tag_code}")
+def ios_toggle_request_tag(
+    request_id: str,
+    tag_code: str,
+    request: Request,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        return toggle_request_tag(
+            connection,
+            request_id=request_id,
+            user_id=principal.user_id,
+            tag_code=tag_code,
+            now=now,
+        )
+
+
+@router.post("/requests/{request_id}/notes", status_code=201)
+def ios_submit_private_note(
+    request_id: str,
+    request: Request,
+    body: PrivateNotePayload,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        return submit_private_note(
+            connection,
+            request_id=request_id,
+            user_id=principal.user_id,
+            note_text=body.noteText,
+            now=now,
+        )
+
+
+@router.post("/requests/{request_id}/report", status_code=201)
+def ios_report_request(
+    request_id: str,
+    request: Request,
+    body: ContentReportPayload,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        return report_content(
+            connection,
+            target_type=body.targetType,
+            target_id=request_id,
+            reporter_user_id=principal.user_id,
+            reason=body.reason,
+            detail=body.detail,
+            now=now,
+        )
+
+
+@router.post("/blocks", status_code=201)
+def ios_block_user(
+    request: Request,
+    body: BlockUserPayload,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        return block_user(
+            connection,
+            blocker_user_id=principal.user_id,
+            blocked_user_id=body.blockedUserId,
+            now=now,
+        )
 
 
 @router.get("/venues/{venue_id}/slots")

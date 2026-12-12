@@ -7,6 +7,7 @@ struct CourtsTabView: View {
 
     @State private var showingSyncSheet = false
     @State private var showingThemeSheet = false
+    @State private var cityDemandLaunch: CityDemandLaunchContext?
 
     var body: some View {
         let palette = themeManager.palette(for: colorScheme)
@@ -42,7 +43,7 @@ struct CourtsTabView: View {
 
                         if !others.isEmpty {
                             sectionHeader(
-                                title: pinned.isEmpty ? "深圳监测场馆" : "更多场馆",
+                                title: pinned.isEmpty ? "\(store.activeCatalogSelection.cityName)监测场馆" : "更多场馆",
                                 count: others.count,
                                 systemImage: "sportscourt",
                                 palette: palette
@@ -51,6 +52,8 @@ struct CourtsTabView: View {
                                 venueCard(venue: venue, palette: palette)
                             }
                         }
+
+                        demandDiscoveryFooterCard(palette: palette)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -83,6 +86,16 @@ struct CourtsTabView: View {
                 GrandSlamThemeSheet(themeManager: themeManager)
                     .preferredColorScheme(themeManager.appearance.preferredColorScheme)
             }
+            .sheet(item: $cityDemandLaunch) { ctx in
+                CityDemandSheet(
+                    store: store,
+                    themeManager: themeManager,
+                    initialSegment: ctx.initialSegment,
+                    openSubmitImmediately: ctx.openSubmitImmediately,
+                    initialSubmitPrefill: ctx.initialSubmitPrefill
+                )
+                .preferredColorScheme(themeManager.appearance.preferredColorScheme)
+            }
         }
     }
 
@@ -93,11 +106,33 @@ struct CourtsTabView: View {
         let isOffHours = store.bootstrap?.inspectionWindow.isOffHours ?? false
 
         return HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("SHENZHEN · \(themeManager.theme.cityTag)")
-                    .font(.caption2.weight(.bold))
-                    .tracking(0.8)
-                    .foregroundStyle(palette.textTertiary)
+            VStack(alignment: .leading, spacing: 4) {
+                Button {
+                    Haptics.light()
+                    cityDemandLaunch = CityDemandLaunchContext(initialSegment: .switcher)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "mappin.and.ellipse")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(palette.accent)
+                        Text(store.activeCatalogSelection.pillLabel)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(palette.textPrimary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(palette.surface, in: Capsule())
+                    .overlay(
+                        Capsule().stroke(palette.accent.opacity(0.45), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换城市、运动或查看场馆开通进度")
+
                 Text("找场")
                     .font(.system(size: 30, weight: .bold, design: .rounded))
                     .foregroundStyle(palette.textPrimary)
@@ -670,15 +705,71 @@ struct CourtsTabView: View {
         }
     }
 
+    private func demandDiscoveryFooterCard(palette: ThemePalette) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("没找到你的城市或常去球场？")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(palette.textPrimary)
+                Text("支持提交其他城市网球场、羽毛球/匹克球馆接入需求，球友投票高优先排期上线。")
+                    .font(.caption)
+                    .foregroundStyle(palette.textSecondary)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    Haptics.light()
+                    cityDemandLaunch = CityDemandLaunchContext(initialSegment: .board)
+                } label: {
+                    Text(
+                        store.developingDemandCount > 0
+                            ? "查看进度（\(store.developingDemandCount) 项开发中）"
+                            : "查看开通进度"
+                    )
+                    .font(.caption.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(palette.surfaceSecondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .foregroundStyle(palette.textPrimary)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Haptics.medium()
+                    cityDemandLaunch = CityDemandLaunchContext(
+                        initialSegment: .board,
+                        openSubmitImmediately: true
+                    )
+                } label: {
+                    Text("+ 提交新需求单")
+                        .font(.caption.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(palette.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(palette.accentForeground)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .slamCard(palette: palette, cornerRadius: 20)
+        .padding(.top, 4)
+    }
+
     private func emptyStateCard(palette: ThemePalette) -> some View {
-        VStack(spacing: 12) {
+        let trimmedSearch = store.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(spacing: 12) {
             Image(systemName: "sportscourt")
                 .font(.largeTitle)
                 .foregroundStyle(palette.accent.opacity(0.75))
-            Text("当前筛选条件下暂无匹配场馆")
+            Text(trimmedSearch.isEmpty ? "当前筛选条件下暂无匹配场馆" : "暂未收录「\(trimmedSearch)」")
                 .font(.headline)
                 .foregroundStyle(palette.textPrimary)
-            Text("可以切换日期、放宽筛选条件，或直接新建一条盯场规则等待退场放号。")
+            Text(
+                trimmedSearch.isEmpty
+                    ? "可以切换日期、放宽筛选条件，或直接新建一条盯场规则等待退场放号。"
+                    : "欢迎提交该城市或场馆的接入需求单，呼声越高越快排期上线！"
+            )
                 .font(.caption)
                 .foregroundStyle(palette.textSecondary)
                 .multilineTextAlignment(.center)
@@ -700,14 +791,30 @@ struct CourtsTabView: View {
                 .background(palette.surfaceSecondary, in: Capsule())
                 .foregroundStyle(palette.textPrimary)
 
-                Button("新建盯场") {
-                    store.openCreateAlert()
+                if !trimmedSearch.isEmpty {
+                    Button("提交该场馆需求") {
+                        Haptics.medium()
+                        cityDemandLaunch = CityDemandLaunchContext(
+                            initialSegment: .board,
+                            openSubmitImmediately: true,
+                            initialSubmitPrefill: trimmedSearch
+                        )
+                    }
+                    .font(.subheadline.weight(.bold))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(palette.accent, in: Capsule())
+                    .foregroundStyle(palette.accentForeground)
+                } else {
+                    Button("新建盯场") {
+                        store.openCreateAlert()
+                    }
+                    .font(.subheadline.weight(.bold))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(palette.accent, in: Capsule())
+                    .foregroundStyle(palette.accentForeground)
                 }
-                .font(.subheadline.weight(.bold))
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(palette.accent, in: Capsule())
-                .foregroundStyle(palette.accentForeground)
             }
             .buttonStyle(.plain)
             .padding(.top, 4)

@@ -62,6 +62,8 @@ class _FakeConnection:
             return _FakeResult(rows=self._slot_rows)
         if "FROM zacks_ios.runtime_control" in sql:
             return _FakeResult(scalar=False)
+        if "FROM zacks_ios.venue_requests" in sql:
+            return _FakeResult(rows=[])
         raise AssertionError(f"Unexpected SQL in test: {sql}")
 
 

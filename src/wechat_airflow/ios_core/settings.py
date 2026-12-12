@@ -73,6 +73,7 @@ class IosSettings:
     refresh_token_ttl_days: int
     refresh_grace_seconds: int
     deployment_commit: str
+    demand_comments_mode: str = "disabled"
 
     @property
     def siwa_revoke_configured(self) -> bool:
@@ -106,6 +107,13 @@ def load_ios_settings() -> IosSettings:
     ).digest()
     apple_refresh_fernet_key = base64.urlsafe_b64encode(fernet_raw).decode()
 
+    raw_comments_mode = (
+        os.environ.get("IOS_DEMAND_COMMENTS_MODE", "disabled").strip().lower() or "disabled"
+    )
+    demand_comments_mode = (
+        raw_comments_mode if raw_comments_mode in {"disabled", "moderated", "open"} else "disabled"
+    )
+
     return IosSettings(
         bundle_id=bundle_id,
         apple_team_id=team_id,
@@ -120,4 +128,5 @@ def load_ios_settings() -> IosSettings:
         refresh_token_ttl_days=_positive_int("IOS_REFRESH_TOKEN_TTL_DAYS", 90),
         refresh_grace_seconds=_positive_int("IOS_REFRESH_GRACE_SECONDS", 30),
         deployment_commit=os.environ.get("DEPLOYMENT_COMMIT", "unknown").strip() or "unknown",
+        demand_comments_mode=demand_comments_mode,
     )

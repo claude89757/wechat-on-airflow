@@ -22,12 +22,20 @@ enum APIError: LocalizedError, Equatable, Sendable {
 
 private struct ServerErrorEnvelope: Decodable {
     let error: String?
+    let detail: String?
+
+    var bestMessage: String? {
+        if let error, !error.isEmpty { return error }
+        if let detail, !detail.isEmpty { return detail }
+        return nil
+    }
 }
 
 private struct EmptyResponse: Decodable {}
 
 protocol TennisAPIClient: Sendable {
     func fetchBootstrap() async throws -> IosBootstrapResponse
+    func fetchBootstrap(city: String?, sport: String?) async throws -> IosBootstrapResponse
     func fetchVenueSlots(venueID: String) async throws -> VenueSlotsResponse
     func signInWithApple(
         payload: AppleSignInPayload,
@@ -51,6 +59,93 @@ protocol TennisAPIClient: Sendable {
     func updateDatePauses(action: String, dates: [String]) async throws -> DatePausesResponse
     func fetchAlertHistory() async throws -> AlertHistoryResponse
     func verifyAppleTransaction(jwsRepresentation: String) async throws -> VerifyIapResponse
+
+    func fetchCatalog() async throws -> CatalogPayload
+    func fetchVenueRequests(
+        status: String?,
+        city: String?,
+        sport: String?,
+        mine: Bool,
+        query: String?
+    ) async throws -> VenueRequestsResponse
+    func fetchSimilarVenueRequests(
+        query: String,
+        city: String?,
+        sport: String?
+    ) async throws -> [SimilarVenueRequestMatch]
+    func fetchVenueRequestDetail(id: String) async throws -> VenueRequestDetailResponse
+    func createVenueRequest(_ payload: CreateVenueRequestPayload) async throws -> CreateVenueRequestResponse
+    func toggleVenueRequestVote(id: String) async throws -> ToggleVoteResponse
+    func toggleVenueRequestTag(id: String, tagCode: String) async throws -> ToggleTagResponse
+    func submitVenueRequestPrivateNote(id: String, noteText: String) async throws -> PrivateNoteResponse
+    func reportVenueRequest(id: String, reason: String, detail: String?) async throws -> ReportContentResponse
+    func blockUser(blockedUserId: String) async throws -> BlockUserResponse
+}
+
+extension TennisAPIClient {
+    func fetchBootstrap(city: String?, sport: String?) async throws -> IosBootstrapResponse {
+        try await fetchBootstrap()
+    }
+
+    func fetchCatalog() async throws -> CatalogPayload {
+        throw APIError.networkUnavailable("目录服务未配置")
+    }
+
+    func fetchVenueRequests(
+        status: String?,
+        city: String?,
+        sport: String?,
+        mine: Bool,
+        query: String?
+    ) async throws -> VenueRequestsResponse {
+        VenueRequestsResponse(
+            items: [],
+            summary: DemandSummary(
+                totalApproved: 0,
+                developingCount: 0,
+                evaluatingCount: 0,
+                collectedCount: 0,
+                launchedCount: 0
+            ),
+            featureFlags: .disabled
+        )
+    }
+
+    func fetchSimilarVenueRequests(
+        query: String,
+        city: String?,
+        sport: String?
+    ) async throws -> [SimilarVenueRequestMatch] {
+        []
+    }
+
+    func fetchVenueRequestDetail(id: String) async throws -> VenueRequestDetailResponse {
+        throw APIError.serverError(statusCode: 404, message: "未找到该需求单")
+    }
+
+    func createVenueRequest(_ payload: CreateVenueRequestPayload) async throws -> CreateVenueRequestResponse {
+        throw APIError.networkUnavailable("需求提交暂不可用")
+    }
+
+    func toggleVenueRequestVote(id: String) async throws -> ToggleVoteResponse {
+        throw APIError.networkUnavailable("投票服务暂不可用")
+    }
+
+    func toggleVenueRequestTag(id: String, tagCode: String) async throws -> ToggleTagResponse {
+        throw APIError.networkUnavailable("表态服务暂不可用")
+    }
+
+    func submitVenueRequestPrivateNote(id: String, noteText: String) async throws -> PrivateNoteResponse {
+        throw APIError.networkUnavailable("线索提交暂不可用")
+    }
+
+    func reportVenueRequest(id: String, reason: String, detail: String?) async throws -> ReportContentResponse {
+        throw APIError.networkUnavailable("举报服务暂不可用")
+    }
+
+    func blockUser(blockedUserId: String) async throws -> BlockUserResponse {
+        throw APIError.networkUnavailable("屏蔽服务暂不可用")
+    }
 }
 
 final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
@@ -69,10 +164,22 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
     }
 
     func fetchBootstrap() async throws -> IosBootstrapResponse {
+        try await fetchBootstrap(city: nil, sport: nil)
+    }
+
+    func fetchBootstrap(city: String?, sport: String?) async throws -> IosBootstrapResponse {
+        var queryItems: [URLQueryItem] = []
+        if let city, !city.isEmpty {
+            queryItems.append(URLQueryItem(name: "city", value: city))
+        }
+        if let sport, !sport.isEmpty {
+            queryItems.append(URLQueryItem(name: "sport", value: sport))
+        }
         let existingSession = await authCoordinator?.currentSession()
         let response: IosBootstrapResponse = try await send(
             method: "GET",
             pathComponents: ["api", "ios", "bootstrap"],
+            queryItems: queryItems,
             authMode: .optional
         )
         // Defense in depth: if a server returned 200 guest while we still hold a local session,
@@ -99,6 +206,7 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
             return try await send(
                 method: "GET",
                 pathComponents: ["api", "ios", "bootstrap"],
+                queryItems: queryItems,
                 authMode: .optional
             )
         }
@@ -252,6 +360,137 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
         )
     }
 
+    func fetchCatalog() async throws -> CatalogPayload {
+        try await send(
+            method: "GET",
+            pathComponents: ["api", "ios", "catalog"],
+            authMode: .none
+        )
+    }
+
+    func fetchVenueRequests(
+        status: String?,
+        city: String?,
+        sport: String?,
+        mine: Bool,
+        query: String?
+    ) async throws -> VenueRequestsResponse {
+        var items: [URLQueryItem] = []
+        if let status, !status.isEmpty {
+            items.append(URLQueryItem(name: "status", value: status))
+        }
+        if let city, !city.isEmpty {
+            items.append(URLQueryItem(name: "city", value: city))
+        }
+        if let sport, !sport.isEmpty {
+            items.append(URLQueryItem(name: "sport", value: sport))
+        }
+        if mine {
+            items.append(URLQueryItem(name: "mine", value: "true"))
+        }
+        if let query, !query.isEmpty {
+            items.append(URLQueryItem(name: "q", value: query))
+        }
+        return try await send(
+            method: "GET",
+            pathComponents: ["api", "ios", "requests"],
+            queryItems: items,
+            authMode: .optional
+        )
+    }
+
+    func fetchSimilarVenueRequests(
+        query: String,
+        city: String?,
+        sport: String?
+    ) async throws -> [SimilarVenueRequestMatch] {
+        var items = [URLQueryItem(name: "q", value: query)]
+        if let city, !city.isEmpty {
+            items.append(URLQueryItem(name: "city", value: city))
+        }
+        if let sport, !sport.isEmpty {
+            items.append(URLQueryItem(name: "sport", value: sport))
+        }
+        let wrapped: SimilarVenueRequestsResponse = try await send(
+            method: "GET",
+            pathComponents: ["api", "ios", "requests", "similar"],
+            queryItems: items,
+            authMode: .none
+        )
+        return wrapped.matches
+    }
+
+    func fetchVenueRequestDetail(id: String) async throws -> VenueRequestDetailResponse {
+        try await send(
+            method: "GET",
+            pathComponents: ["api", "ios", "requests", id],
+            authMode: .optional
+        )
+    }
+
+    func createVenueRequest(_ payload: CreateVenueRequestPayload) async throws -> CreateVenueRequestResponse {
+        try await send(
+            method: "POST",
+            path: "api/ios/requests",
+            body: payload,
+            authMode: .required
+        )
+    }
+
+    func toggleVenueRequestVote(id: String) async throws -> ToggleVoteResponse {
+        try await send(
+            method: "POST",
+            pathComponents: ["api", "ios", "requests", id, "vote"],
+            authMode: .required
+        )
+    }
+
+    func toggleVenueRequestTag(id: String, tagCode: String) async throws -> ToggleTagResponse {
+        try await send(
+            method: "POST",
+            pathComponents: ["api", "ios", "requests", id, "tags", tagCode],
+            authMode: .required
+        )
+    }
+
+    func submitVenueRequestPrivateNote(id: String, noteText: String) async throws -> PrivateNoteResponse {
+        struct Body: Encodable {
+            let noteText: String
+        }
+        return try await send(
+            method: "POST",
+            pathComponents: ["api", "ios", "requests", id, "notes"],
+            body: Body(noteText: noteText),
+            authMode: .required
+        )
+    }
+
+    func reportVenueRequest(id: String, reason: String, detail: String?) async throws -> ReportContentResponse {
+        struct Body: Encodable {
+            let reason: String
+            let detail: String?
+            let targetType: String
+        }
+        return try await send(
+            method: "POST",
+            pathComponents: ["api", "ios", "requests", id, "report"],
+            body: Body(reason: reason, detail: detail, targetType: "venue_request"),
+            authMode: .required
+        )
+    }
+
+    func blockUser(blockedUserId: String) async throws -> BlockUserResponse {
+        struct Body: Encodable {
+            let blockedUserId: String
+        }
+        return try await send(
+            method: "POST",
+            path: "api/ios/blocks",
+            body: Body(blockedUserId: blockedUserId),
+            authMode: .required
+        )
+    }
+
     private enum AuthMode {
         case none
         case optional
@@ -270,9 +509,16 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
     private func send<T: Decodable>(
         method: String,
         pathComponents: [String],
+        queryItems: [URLQueryItem] = [],
         authMode: AuthMode
     ) async throws -> T {
-        try await execute(method: method, pathComponents: pathComponents, encodedBody: nil, authMode: authMode)
+        try await execute(
+            method: method,
+            pathComponents: pathComponents,
+            queryItems: queryItems,
+            encodedBody: nil,
+            authMode: authMode
+        )
     }
 
     private func send<T: Decodable, B: Encodable>(
@@ -283,7 +529,29 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
     ) async throws -> T {
         let encoded = try JSONEncoder().encode(body)
         let components = path.split(separator: "/").map(String.init)
-        return try await execute(method: method, pathComponents: components, encodedBody: encoded, authMode: authMode)
+        return try await execute(
+            method: method,
+            pathComponents: components,
+            queryItems: [],
+            encodedBody: encoded,
+            authMode: authMode
+        )
+    }
+
+    private func send<T: Decodable, B: Encodable>(
+        method: String,
+        pathComponents: [String],
+        body: B,
+        authMode: AuthMode
+    ) async throws -> T {
+        let encoded = try JSONEncoder().encode(body)
+        return try await execute(
+            method: method,
+            pathComponents: pathComponents,
+            queryItems: [],
+            encodedBody: encoded,
+            authMode: authMode
+        )
     }
 
     private static func isUnauthorizedError(_ error: Error) -> Bool {
@@ -298,6 +566,7 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
     private func execute<T: Decodable>(
         method: String,
         pathComponents: [String],
+        queryItems: [URLQueryItem] = [],
         encodedBody: Data?,
         authMode: AuthMode,
         allowRefreshRetry: Bool = true
@@ -312,8 +581,16 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
             throw APIError.serverError(statusCode: 401, message: "请先通过 Apple 账号登录")
         }
 
-        let endpoint = pathComponents.reduce(baseURL) { url, component in
+        let pathURL = pathComponents.reduce(baseURL) { url, component in
             url.appending(component: component)
+        }
+        let endpoint: URL
+        if queryItems.isEmpty {
+            endpoint = pathURL
+        } else {
+            var comps = URLComponents(url: pathURL, resolvingAgainstBaseURL: false)
+            comps?.queryItems = queryItems
+            endpoint = comps?.url ?? pathURL
         }
         var request = URLRequest(url: endpoint)
         request.httpMethod = method
@@ -357,6 +634,7 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
                 return try await execute(
                     method: method,
                     pathComponents: pathComponents,
+                    queryItems: queryItems,
                     encodedBody: encodedBody,
                     authMode: authMode,
                     allowRefreshRetry: false
@@ -366,6 +644,7 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
                     return try await execute(
                         method: method,
                         pathComponents: pathComponents,
+                        queryItems: queryItems,
                         encodedBody: encodedBody,
                         authMode: .none,
                         allowRefreshRetry: false
@@ -380,7 +659,7 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
             let fallback = http.statusCode == 503
                 ? "场馆巡检服务暂时不可用，请稍后重试。"
                 : "请求失败（HTTP \(http.statusCode)）。"
-            throw APIError.serverError(statusCode: http.statusCode, message: envelope?.error ?? fallback)
+            throw APIError.serverError(statusCode: http.statusCode, message: envelope?.bestMessage ?? fallback)
         }
 
         if T.self == EmptyResponse.self {

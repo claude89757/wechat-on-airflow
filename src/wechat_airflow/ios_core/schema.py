@@ -37,7 +37,7 @@ IOS_SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
         quiet_hours_start smallint,
         quiet_hours_end smallint,
         weather_gate_enabled boolean NOT NULL DEFAULT true,
-        sound_preference text NOT NULL DEFAULT 'tennis_pop',
+        sound_preference text NOT NULL DEFAULT 'pure_rally',
         time_sensitive_enabled boolean NOT NULL DEFAULT true,
         created_at timestamptz NOT NULL,
         last_active_at timestamptz NOT NULL,
@@ -241,6 +241,106 @@ IOS_SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
         used_count integer NOT NULL DEFAULT 0,
         updated_at timestamptz NOT NULL,
         PRIMARY KEY (user_id, shanghai_day)
+    )
+    """,
+    "ALTER TABLE zacks_ios.users ALTER COLUMN sound_preference SET DEFAULT 'pure_rally'",
+    """
+    CREATE TABLE IF NOT EXISTS zacks_ios.venue_requests (
+        id text PRIMARY KEY,
+        city_code text NOT NULL,
+        city_name text NOT NULL,
+        sport_type text NOT NULL,
+        sport_name text NOT NULL,
+        venue_name text NOT NULL,
+        normalized_key text NOT NULL,
+        private_booking_notes text,
+        status text NOT NULL DEFAULT 'collected',
+        moderation_status text NOT NULL DEFAULT 'pending_review',
+        merged_into_id text REFERENCES zacks_ios.venue_requests(id) ON DELETE SET NULL,
+        submitted_by_user_id text REFERENCES zacks_ios.users(id) ON DELETE SET NULL,
+        latest_update text NOT NULL DEFAULT '',
+        timeline_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+        vote_count integer NOT NULL DEFAULT 0,
+        is_seed boolean NOT NULL DEFAULT false,
+        created_at timestamptz NOT NULL,
+        updated_at timestamptz NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ios_venue_requests_public_idx
+        ON zacks_ios.venue_requests(moderation_status, status, vote_count DESC, updated_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ios_venue_requests_submitter_idx
+        ON zacks_ios.venue_requests(submitted_by_user_id, created_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ios_venue_requests_city_sport_idx
+        ON zacks_ios.venue_requests(city_code, sport_type, moderation_status)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS zacks_ios.venue_request_votes (
+        request_id text NOT NULL REFERENCES zacks_ios.venue_requests(id) ON DELETE CASCADE,
+        user_id text NOT NULL REFERENCES zacks_ios.users(id) ON DELETE CASCADE,
+        created_at timestamptz NOT NULL,
+        PRIMARY KEY (request_id, user_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ios_venue_request_votes_user_idx
+        ON zacks_ios.venue_request_votes(user_id, created_at DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS zacks_ios.venue_request_tags (
+        request_id text NOT NULL REFERENCES zacks_ios.venue_requests(id) ON DELETE CASCADE,
+        user_id text NOT NULL REFERENCES zacks_ios.users(id) ON DELETE CASCADE,
+        tag_code text NOT NULL,
+        created_at timestamptz NOT NULL,
+        PRIMARY KEY (request_id, user_id, tag_code)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS zacks_ios.venue_request_notes (
+        id text PRIMARY KEY,
+        request_id text NOT NULL REFERENCES zacks_ios.venue_requests(id) ON DELETE CASCADE,
+        user_id text REFERENCES zacks_ios.users(id) ON DELETE SET NULL,
+        note_text text NOT NULL,
+        created_at timestamptz NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ios_venue_request_notes_user_idx
+        ON zacks_ios.venue_request_notes(user_id, created_at DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS zacks_ios.venue_request_comments (
+        id text PRIMARY KEY,
+        request_id text NOT NULL REFERENCES zacks_ios.venue_requests(id) ON DELETE CASCADE,
+        user_id text REFERENCES zacks_ios.users(id) ON DELETE SET NULL,
+        body text NOT NULL,
+        is_official boolean NOT NULL DEFAULT false,
+        moderation_status text NOT NULL DEFAULT 'pending_review',
+        created_at timestamptz NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS zacks_ios.content_reports (
+        id text PRIMARY KEY,
+        target_type text NOT NULL,
+        target_id text NOT NULL,
+        reporter_user_id text REFERENCES zacks_ios.users(id) ON DELETE SET NULL,
+        reason text NOT NULL,
+        detail text,
+        status text NOT NULL DEFAULT 'open',
+        created_at timestamptz NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS zacks_ios.user_blocks (
+        blocker_user_id text NOT NULL REFERENCES zacks_ios.users(id) ON DELETE CASCADE,
+        blocked_user_id text NOT NULL REFERENCES zacks_ios.users(id) ON DELETE CASCADE,
+        created_at timestamptz NOT NULL,
+        PRIMARY KEY (blocker_user_id, blocked_user_id)
     )
     """,
 )

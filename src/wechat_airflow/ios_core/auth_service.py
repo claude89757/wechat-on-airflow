@@ -13,6 +13,7 @@ from sqlalchemy.engine import Connection
 
 from wechat_airflow.host_core.domain import UUID_PATTERN, jsonable_datetime, random_token
 
+from .apns import DEFAULT_SOUND_PREFERENCE
 from .apple_auth import AppleAuthClient, AppleAuthError, VerifiedAppleIdentity
 from .jwt_crypto import (
     JwtError,
@@ -163,7 +164,7 @@ def load_user_profile(
             "quietHoursStart": user["quiet_hours_start"],
             "quietHoursEnd": user["quiet_hours_end"],
             "weatherGateEnabled": bool(user["weather_gate_enabled"]),
-            "soundPreference": str(user["sound_preference"] or "tennis_pop"),
+            "soundPreference": str(user["sound_preference"] or DEFAULT_SOUND_PREFERENCE),
             "timeSensitiveEnabled": bool(user["time_sensitive_enabled"]),
         },
         "createdAt": jsonable_datetime(user["created_at"]),
@@ -260,7 +261,7 @@ def sign_in_with_apple(
                 )
                 VALUES (
                     :id, :sub, 'active', :apple_refresh_enc,
-                    true, 'tennis_pop', true, :now, :now, :now
+                    true, :default_sound, true, :now, :now, :now
                 )
                 """
             ),
@@ -268,6 +269,7 @@ def sign_in_with_apple(
                 "id": user_id,
                 "sub": verified.subject,
                 "apple_refresh_enc": encrypted_apple_refresh,
+                "default_sound": DEFAULT_SOUND_PREFERENCE,
                 "now": now,
             },
         )
@@ -688,6 +690,85 @@ def delete_account(
             """
         ),
         {"now": now, "user_id": user_id},
+    )
+    # Clean up demand-board personal links, votes, tags, blocks, and private notes.
+    voted_request_ids = [
+        str(rid)
+        for rid in connection.execute(
+            text(
+                """
+                DELETE FROM zacks_ios.venue_request_votes
+                WHERE user_id = :user_id
+                RETURNING request_id
+                """
+            ),
+            {"user_id": user_id},
+        ).scalars()
+    ]
+    if voted_request_ids:
+        connection.execute(
+            text(
+                """
+                UPDATE zacks_ios.venue_requests r
+                SET vote_count = (
+                        SELECT count(*)
+                        FROM zacks_ios.venue_request_votes v
+                        WHERE v.request_id = r.id
+                    ),
+                    updated_at = :now
+                WHERE r.id = ANY(:ids)
+                """
+            ),
+            {"ids": voted_request_ids, "now": now},
+        )
+    connection.execute(
+        text("DELETE FROM zacks_ios.venue_request_tags WHERE user_id = :user_id"),
+        {"user_id": user_id},
+    )
+    connection.execute(
+        text(
+            """
+            DELETE FROM zacks_ios.user_blocks
+            WHERE blocker_user_id = :user_id OR blocked_user_id = :user_id
+            """
+        ),
+        {"user_id": user_id},
+    )
+    connection.execute(
+        text(
+            """
+            UPDATE zacks_ios.venue_requests
+            SET submitted_by_user_id = NULL,
+                private_booking_notes = NULL,
+                updated_at = :now
+            WHERE submitted_by_user_id = :user_id
+            """
+        ),
+        {"user_id": user_id, "now": now},
+    )
+    connection.execute(
+        text("DELETE FROM zacks_ios.venue_request_notes WHERE user_id = :user_id"),
+        {"user_id": user_id},
+    )
+    connection.execute(
+        text(
+            """
+            UPDATE zacks_ios.venue_request_comments
+            SET user_id = NULL
+            WHERE user_id = :user_id
+            """
+        ),
+        {"user_id": user_id},
+    )
+    connection.execute(
+        text(
+            """
+            UPDATE zacks_ios.content_reports
+            SET reporter_user_id = NULL
+            WHERE reporter_user_id = :user_id
+            """
+        ),
+        {"user_id": user_id},
     )
     connection.execute(
         text(
