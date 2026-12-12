@@ -1,15 +1,13 @@
 import SwiftUI
 import UIKit
 
-/// 「盯场」tab: the user's alert rules, today's push quota, muted dates and recent pushes.
-/// Built on a system inset-grouped `List` so spacing, Dynamic Type and Liquid Glass behave natively.
 struct SubscriptionsTabView: View {
     @ObservedObject var store: AppStore
     @ObservedObject var themeManager: ThemeManager
     @Environment(\.colorScheme) private var colorScheme
     @State private var ruleToDelete: IosSubscriptionItem?
 
-    private static let weekdayNames = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+    private let weekdayLabels = ["一", "二", "三", "四", "五", "六", "日"]
 
     private var upcomingThreeDays: [(iso: String, shortLabel: String, datePart: String, weekdayLabel: String)] {
         let baseISO = store.subscriptionsData?.serverDate
@@ -39,35 +37,28 @@ struct SubscriptionsTabView: View {
         }
     }
 
-    private var maxRuleCount: Int {
-        store.subscriptionsData?.maxSubscriptions ?? (store.isPro ? 20 : 2)
-    }
-
     var body: some View {
         let palette = themeManager.palette(for: colorScheme)
 
         NavigationStack {
-            Group {
-                if store.isAuthenticated {
-                    rulesList(palette: palette)
-                } else {
-                    guestView(palette: palette)
-                }
-            }
-            .navigationTitle("盯场")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                if store.isAuthenticated {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            Haptics.light()
-                            createRule()
-                        } label: {
-                            Label("新建规则", systemImage: "plus")
-                        }
-                        .accessibilityLabel("新建规则")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    headerBar(palette: palette)
+
+                    if !store.isAuthenticated {
+                        guestOnboardingView(palette: palette)
+                    } else {
+                        authenticatedRadarView(palette: palette)
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 84)
+            }
+            .background(palette.canvas.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+            .refreshable {
+                await store.refresh()
             }
             .confirmationDialog(
                 "确认删除这条盯场规则？",
@@ -88,424 +79,569 @@ struct SubscriptionsTabView: View {
                 }
             } message: {
                 if let target = ruleToDelete {
-                    Text("\(target.venueNames.joined(separator: "、"))（\(target.startTime)–\(target.endTime)）将不再发送空场提醒。")
+                    Text("\(target.venueNames.joined(separator: "、"))（\(target.startTime)–\(target.endTime)）将不再发送空场推送。")
                 }
             }
         }
-        .tint(palette.accent)
     }
 
-    /// Plus button: free users who already filled their quota go straight to the paywall;
-    /// everyone else opens the editor (the server still enforces the quota on save).
-    private func createRule() {
-        let atQuota = !store.isPro && store.eligibleSubscriptionCount >= maxRuleCount
-        if atQuota {
-            store.showingPaywall = true
-        } else {
-            store.openCreateAlert()
-        }
-    }
+    private func headerBar(palette: ThemePalette) -> some View {
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("RADAR · 退场秒推")
+                    .font(.caption2.weight(.bold))
+                    .tracking(0.8)
+                    .foregroundStyle(palette.textTertiary)
+                Text("盯场")
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .foregroundStyle(palette.textPrimary)
+            }
 
-    // MARK: - Not signed in
+            Spacer()
 
-    private func guestView(palette: ThemePalette) -> some View {
-        ScrollView {
-            ContentUnavailableView {
-                Label("登录后开启盯场", systemImage: "bell.badge")
-            } description: {
-                Text("选好常去的场馆和时段，有人退场时第一时间推送「空场提醒」到你的手机。免费版支持 2 条规则，仅使用 Apple 匿名标识，不索要手机号。")
-            } actions: {
-                AppleSignInCard(
-                    store: store,
-                    title: "登录开启盯场",
-                    subtitle: "",
-                    palette: palette,
-                    compact: true
-                )
-                .frame(maxWidth: 320)
-
-                Button("查看 Pro 会员权益") {
-                    Haptics.light()
-                    store.showingPaywall = true
+            if store.isAuthenticated {
+                Button {
+                    Haptics.medium()
+                    store.openCreateAlert()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.bold))
+                        Text("新建规则")
+                            .font(.caption.weight(.bold))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(palette.accent, in: Capsule())
+                    .foregroundStyle(palette.accentForeground)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
             }
-            .padding(.top, 24)
         }
-        .background(palette.canvas)
     }
 
-    // MARK: - Signed in
+    // MARK: - Guest Onboarding (Lock-screen Push Preview!)
 
-    private func rulesList(palette: ThemePalette) -> some View {
-        let items = store.subscriptionsData?.subscriptions ?? []
-        let eligibleCount = store.eligibleSubscriptionCount
-        let notificationsOff = store.notificationAuthStatus != .authorized
-            && store.notificationAuthStatus != .provisional
+    private func guestOnboardingView(palette: ThemePalette) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            // Lock-screen preview hero
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Label("锁屏秒推实景效果", systemImage: "bell.badge.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(palette.heroHighlight)
+                    Spacer()
+                    Text("穿透专注模式")
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.16), in: Capsule())
+                        .foregroundStyle(.white)
+                }
 
-        return List {
-            if notificationsOff {
-                notificationBannerSection(palette: palette)
-            }
+                // Simulated iOS Lock-screen notification card
+                HStack(alignment: .top, spacing: 11) {
+                    GrandSlamCourtEmblem(theme: themeManager.theme, size: 38)
 
-            if items.isEmpty {
-                Section {
-                    ContentUnavailableView {
-                        Label("还没有盯场规则", systemImage: "bell.badge")
-                    } description: {
-                        Text("选好常去的场馆和时段，有人退场时立刻推送空场提醒。")
-                    } actions: {
-                        Button {
-                            Haptics.medium()
-                            createRule()
-                        } label: {
-                            Text("新建盯场规则")
-                                .padding(.horizontal, 8)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text("深圳湾 · 12-13 周日 有空场")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(Color(hex: 0x0F172A))
+                            Spacer()
+                            Text("刚刚")
+                                .font(.caption2)
+                                .foregroundStyle(Color(hex: 0x64748B))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
+                        Text("19:30–21:30 1号风雨场、20:00–22:00 2号场")
+                            .font(.caption2)
+                            .foregroundStyle(Color(hex: 0x475569))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .listRowBackground(Color.clear)
                 }
-            } else {
-                Section {
-                    if store.bootstrap?.inspectionWindow.isOffHours == true {
-                        Label {
-                            Text("当前为深圳凌晨休巡时段（00:00–08:00），08:00 起恢复巡检，匹配到空位会自动推送。")
-                                .font(.footnote)
-                                .foregroundStyle(palette.textSecondary)
-                        } icon: {
-                            Image(systemName: "moon.stars")
-                                .foregroundStyle(palette.textSecondary)
-                        }
-                    }
-                    ForEach(items) { item in
-                        ruleRow(item: item, palette: palette)
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    Haptics.light()
-                                    ruleToDelete = item
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                            }
-                            .accessibilityAction(named: "删除") {
-                                ruleToDelete = item
-                            }
-                    }
-                } header: {
-                    Text("我的规则 (\(eligibleCount)/\(maxRuleCount))")
-                        .monospacedDigit()
-                }
+                .padding(12)
+                .background(Color.white.opacity(0.95), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .shadow(color: Color.black.opacity(0.18), radius: 12, x: 0, y: 6)
 
-                if !store.isPro {
-                    Section {
-                        Button {
-                            Haptics.light()
-                            store.showingPaywall = true
-                        } label: {
-                            HStack {
-                                Text("免费版最多 \(maxRuleCount) 条规则 · 升级 Pro 可创建 20 条")
-                                    .font(.subheadline)
-                                    .foregroundStyle(palette.textPrimary)
-                                    .multilineTextAlignment(.leading)
-                                Spacer(minLength: 8)
-                                Image(systemName: "chevron.right")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(palette.textTertiary)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                    }
-                }
+                Text("31 个深圳场馆全天候自动盯梢，有人退场 30 秒内原生推送到你手机，再也不用手动狂刷小程序。")
+                    .font(.caption)
+                    .foregroundStyle(palette.heroSecondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(16)
+            .background(
+                LinearGradient(
+                    colors: palette.heroColors,
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+            )
+            .shadow(color: palette.cardShadow.opacity(1.5), radius: 18, x: 0, y: 8)
 
-                pushQuotaSection(palette: palette)
-                muteDatesSection(palette: palette)
+            // 3 concise value tiles
+            HStack(spacing: 10) {
+                valueTile(value: "2 条免费", label: "开箱即用", palette: palette)
+                valueTile(value: "免手机号", label: "Apple 匿名", palette: palette)
+                valueTile(value: "一键静音", label: "订好即停", palette: palette)
             }
 
-            recentPushSection(palette: palette)
-        }
-        .listStyle(.insetGrouped)
-        .refreshable {
-            await store.refresh()
-        }
-    }
+            // Sign in CTA card
+            AppleSignInCard(
+                store: store,
+                title: "登录开启专属盯场雷达",
+                subtitle: "免费版支持 2 条盯场规则与每日 10 次推送；随时可升级 Pro 解锁 20 条长期规则与桌面小组件。",
+                palette: palette
+            )
+            .padding(16)
+            .slamCard(palette: palette)
 
-    // MARK: Notification permission
-
-    private func notificationBannerSection(palette: ThemePalette) -> some View {
-        let isDenied = store.notificationAuthStatus == .denied
-        return Section {
-            VStack(alignment: .leading, spacing: 8) {
-                Label {
+            // Subtle Pro preview link
+            Button {
+                Haptics.light()
+                store.showingPaywall = true
+            } label: {
+                HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(isDenied ? "系统通知权限已关闭" : "系统通知尚未开启")
-                            .font(.subheadline.weight(.semibold))
+                        Text("查看 Zacks Pro 会员权益")
+                            .font(.subheadline.weight(.bold))
                             .foregroundStyle(palette.textPrimary)
-                        Text(isDenied ? "请在 iOS 设置中允许通知，否则无法收到空场提醒。" : "开启通知后，空场提醒才能第一时间弹到锁屏。")
-                            .font(.footnote)
+                        Text("20 条长期规则 · 专注模式穿透 · 7 天免费试用")
+                            .font(.caption2)
                             .foregroundStyle(palette.textSecondary)
                     }
-                } icon: {
-                    Image(systemName: "bell.slash")
-                        .foregroundStyle(palette.warning)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(palette.accent)
                 }
-                Button("去开启通知") {
-                    Haptics.medium()
-                    if isDenied {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            UIApplication.shared.open(url)
-                        }
-                    } else {
-                        Task { await store.requestPushPermission() }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
+                .padding(14)
+                .slamCard(palette: palette, cornerRadius: 18)
             }
-            .padding(.vertical, 4)
+            .buttonStyle(.plain)
         }
     }
 
-    // MARK: Rule row
-
-    private func ruleRow(item: IosSubscriptionItem, palette: ThemePalette) -> some View {
-        let isRunning = item.active && item.eligible
-        let termText: String = {
-            if item.pausedByDowngrade { return "降级暂停" }
-            if !item.eligible { return "已过期" }
-            return item.autoRenew ? "长期有效" : "\(item.durationDays) 天"
-        }()
-        let statusText = isRunning ? "盯场中 · \(termText)" : "已暂停 · \(termText)"
-        let window = Self.timeWindow(start: item.startTime, end: item.endTime)
-
-        return VStack(alignment: .leading, spacing: 6) {
-            Text(Self.ruleTitle(item))
-                .font(.headline)
-                .foregroundStyle(palette.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Label {
-                Text(statusText)
-                    .font(.footnote)
-            } icon: {
-                Image(systemName: isRunning ? "checkmark.circle" : "pause.circle")
-            }
-            .foregroundStyle(isRunning ? palette.textSecondary : palette.warning)
-
-            Text("\(Self.weekdaySummary(item.weekdays)) · \(item.startTime)–\(item.endTime)")
-                .font(.subheadline.monospacedDigit())
-                .foregroundStyle(palette.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Text(item.venueNames.joined(separator: "、"))
-                .font(.subheadline)
-                .foregroundStyle(palette.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if let window {
-                AvailabilityTimelineBar(
-                    blocks: [window],
-                    palette: palette,
-                    height: 6,
-                    showsAxis: false,
-                    accessibilitySummary: "盯场时段 \(item.startTime) 至 \(item.endTime)"
-                )
-                .padding(.top, 2)
-            }
+    private func valueTile(value: String, label: String, palette: ThemePalette) -> some View {
+        VStack(spacing: 3) {
+            Text(value)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(palette.accent)
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(palette.textTertiary)
         }
-        .padding(.vertical, 4)
-        .opacity(isRunning ? 1.0 : 0.75)
-        .accessibilityElement(children: .combine)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+        .slamCard(palette: palette, cornerRadius: 16)
     }
 
-    // MARK: Daily push quota
+    // MARK: - Authenticated Radar View
 
-    private func pushQuotaSection(palette: ThemePalette) -> some View {
+    private func authenticatedRadarView(palette: ThemePalette) -> some View {
+        let items = store.subscriptionsData?.subscriptions ?? []
+        let maxCount = store.subscriptionsData?.maxSubscriptions ?? (store.isPro ? 20 : 2)
+        let eligibleCount = store.eligibleSubscriptionCount
         let pushesToday = store.pushesToday
         let dailyLimit = store.dailyPushLimit
-        let exhausted = store.isDailyPushQuotaExhausted
+        let isQuotaExhausted = store.isDailyPushQuotaExhausted
 
-        return Section("今日推送额度") {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    if exhausted {
-                        Label("今日额度已用完", systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(palette.warning)
-                    } else {
-                        Text("已推送")
+        return VStack(alignment: .leading, spacing: 16) {
+            // Quick notification permission nudge if not authorized
+            if store.notificationAuthStatus != .authorized && store.notificationAuthStatus != .provisional {
+                let isDenied = store.notificationAuthStatus == .denied
+                HStack(spacing: 12) {
+                    Image(systemName: "bell.slash.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(palette.warning)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isDenied ? "系统通知权限已关闭" : "系统推送尚未开启")
+                            .font(.subheadline.weight(.bold))
                             .foregroundStyle(palette.textPrimary)
+                        Text(isDenied ? "请在 iOS 设置中重新允许通知，否则无法收到空场秒推。" : "开启通知权限后，放号才能第一时间弹到锁屏。")
+                            .font(.caption2)
+                            .foregroundStyle(palette.textSecondary)
                     }
                     Spacer()
-                    Text("\(pushesToday) / \(dailyLimit) 次")
-                        .monospacedDigit()
-                        .foregroundStyle(palette.textSecondary)
+                    Button(isDenied ? "去设置" : "开启") {
+                        Haptics.medium()
+                        if isDenied {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        } else {
+                            Task { await store.requestPushPermission() }
+                        }
+                    }
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(palette.accent, in: Capsule())
+                    .foregroundStyle(palette.accentForeground)
+                    .buttonStyle(.plain)
                 }
-                .font(.subheadline)
+                .padding(14)
+                .slamCard(palette: palette, cornerRadius: 18, highlighted: true)
+            }
 
-                ProgressView(value: Double(min(pushesToday, max(dailyLimit, 1))), total: Double(max(dailyLimit, 1)))
-                    .tint(exhausted ? palette.warning : palette.accent)
-                    .accessibilityHidden(true)
+            // Daily Push Quota Progress / Exhausted Alert Card
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 8) {
+                    Image(systemName: isQuotaExhausted ? "exclamationmark.triangle.fill" : "bolt.horizontal.circle.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(isQuotaExhausted ? palette.warning : palette.accent)
+                    Text(isQuotaExhausted ? "今日推送额度已用完" : "今日空场推送额度")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(palette.textPrimary)
+                    Spacer()
+                    Text("\(pushesToday) / \(dailyLimit) 次")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(isQuotaExhausted ? palette.warningSoft : palette.accentSoft, in: Capsule())
+                        .foregroundStyle(isQuotaExhausted ? palette.warning : palette.accent)
+                }
 
-                if exhausted {
-                    Text(
-                        store.isPro
-                            ? "已达今日 \(dailyLimit) 次推送上限，明日 00:00 自动重置。可缩小规则时段以减少非目标通知。"
-                            : "免费版每日限推 \(dailyLimit) 次，今日额度已满，新空位将暂缓推送，明日 00:00 自动重置。"
-                    )
-                    .font(.footnote)
-                    .foregroundStyle(palette.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                GeometryReader { geo in
+                    let ratio = dailyLimit > 0 ? min(1.0, Double(pushesToday) / Double(dailyLimit)) : 0
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(palette.surfaceSecondary)
+                            .frame(height: 6)
+                        Capsule()
+                            .fill(isQuotaExhausted ? palette.warning : palette.accent)
+                            .frame(width: max(ratio > 0 ? 8 : 0, geo.size.width * ratio), height: 6)
+                    }
+                }
+                .frame(height: 6)
 
-                    if !store.isPro {
-                        Button("升级 Pro 每天 200 次") {
-                            Haptics.medium()
+                if isQuotaExhausted {
+                    HStack(alignment: .center, spacing: 10) {
+                        Text(
+                            store.isPro
+                                ? "已达今日 200 次推送上限，明日 00:00 自动重置。可缩小规则时段以减少非目标通知。"
+                                : "免费版每日限推 \(dailyLimit) 次，今日额度已满，新空位将暂缓推送，明日 00:00 自动重置。"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(palette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        if !store.isPro {
+                            Button("升级 200 次/天") {
+                                Haptics.medium()
+                                store.showingPaywall = true
+                            }
+                            .font(.caption2.weight(.bold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(palette.accent, in: Capsule())
+                            .foregroundStyle(palette.accentForeground)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .slamCard(palette: palette, cornerRadius: 18, highlighted: isQuotaExhausted)
+
+            // Quick Play-Day Mute Card
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("已订好场？一键静音当天推送")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(palette.textPrimary)
+                    Spacer()
+                    Text("锁屏长按也支持")
+                        .font(.caption2)
+                        .foregroundStyle(palette.textTertiary)
+                }
+
+                HStack(spacing: 8) {
+                    ForEach(upcomingThreeDays, id: \.iso) { item in
+                        let isPaused = store.subscriptionsData?.pausedDates.contains(item.iso) == true
+                        let isUpdating = store.inFlightDatePauses.contains(item.iso)
+                        Button {
+                            Haptics.light()
+                            Task { await store.toggleDatePause(dateString: item.iso) }
+                        } label: {
+                            VStack(spacing: 3) {
+                                HStack(spacing: 4) {
+                                    if isUpdating {
+                                        ProgressView()
+                                            .scaleEffect(0.65)
+                                    } else {
+                                        Image(systemName: isPaused ? "bell.slash.fill" : "bell.fill")
+                                            .font(.caption2)
+                                    }
+                                    Text(item.shortLabel)
+                                        .font(.caption.weight(.bold))
+                                }
+                                Text(
+                                    isPaused
+                                        ? "已静音 · \(item.weekdayLabel)"
+                                        : "\(item.datePart) \(item.weekdayLabel)"
+                                )
+                                    .font(.caption2.monospacedDigit())
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                    .opacity(0.8)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(
+                                isPaused ? palette.warningSoft : palette.surfaceSecondary,
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            )
+                            .foregroundStyle(isPaused ? palette.warning : palette.textPrimary)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(isPaused ? palette.warning.opacity(0.45) : Color.clear, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isUpdating)
+                    }
+                }
+            }
+            .padding(14)
+            .slamCard(palette: palette)
+
+            // Active Rules Header + Quota Progress
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("我的盯场规则")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(palette.textPrimary)
+                    Text("\(eligibleCount) / \(maxCount)")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(palette.accentSoft, in: Capsule())
+                        .foregroundStyle(palette.accent)
+                    if items.count > eligibleCount {
+                        Text("共 \(items.count) 条")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                    Spacer()
+                    if !store.isPro && eligibleCount >= maxCount {
+                        Button("升级解锁 20 条") {
                             store.showingPaywall = true
                         }
-                        .buttonStyle(.borderedProminent)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(palette.accent)
+                        .buttonStyle(.plain)
                     }
                 }
-            }
-            .padding(.vertical, 4)
-            .accessibilityElement(children: .combine)
-        }
-    }
 
-    // MARK: Muted dates
-
-    private func muteDatesSection(palette: ThemePalette) -> some View {
-        Section {
-            ForEach(upcomingThreeDays, id: \.iso) { item in
-                let isPaused = store.subscriptionsData?.pausedDates.contains(item.iso) == true
-                let isUpdating = store.inFlightDatePauses.contains(item.iso)
-                Toggle(isOn: Binding(
-                    get: { isPaused },
-                    set: { _ in
-                        Haptics.light()
-                        Task { await store.toggleDatePause(dateString: item.iso) }
-                    }
-                )) {
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(item.shortLabel) · \(item.datePart) \(item.weekdayLabel)")
-                                .font(.body.monospacedDigit())
-                                .foregroundStyle(palette.textPrimary)
-                            Text(isPaused ? "已静音空场提醒" : "正常提醒")
-                                .font(.footnote)
-                                .foregroundStyle(isPaused ? palette.warning : palette.textSecondary)
-                        }
-                        if isUpdating {
-                            ProgressView()
-                        }
-                    }
-                }
-                .disabled(isUpdating)
-            }
-        } header: {
-            Text("静音日期")
-        } footer: {
-            Text("已订好场？打开开关即可静音当天的空场提醒；锁屏通知长按也支持。")
-        }
-    }
-
-    // MARK: Recent pushes
-
-    private func recentPushSection(palette: ThemePalette) -> some View {
-        Section {
-            if store.alertHistory.isEmpty {
-                Text("暂无命中记录，场馆出现匹配空位后会自动记录在这里。")
-                    .font(.subheadline)
-                    .foregroundStyle(palette.textSecondary)
-            } else {
-                ForEach(store.alertHistory) { alert in
-                    Button {
-                        Haptics.light()
-                        store.openVenue(venueID: alert.venueId, bookingDate: alert.bookingDate)
-                    } label: {
-                        HStack(alignment: .top, spacing: 8) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(alert.title.isEmpty ? alert.venueName : alert.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(palette.textPrimary)
-                                    .multilineTextAlignment(.leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Text(
-                                    alert.body.isEmpty
-                                        ? "\(VenueSummary.formatBookingDate(alert.bookingDate)) 匹配到可订空场"
-                                        : alert.body
-                                )
-                                .font(.footnote)
+                if items.isEmpty {
+                    emptyRulesCard(palette: palette)
+                } else {
+                    if store.bootstrap?.inspectionWindow.isOffHours == true {
+                        HStack(spacing: 10) {
+                            Image(systemName: "moon.stars.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(palette.accent)
+                            Text("当前为深圳凌晨休巡时段（00:00–08:00），巡检暂停；08:00 起发现匹配空位会自动推送。可在「我的」发测试推送验证本机通道。")
+                                .font(.caption)
                                 .foregroundStyle(palette.textSecondary)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                                Text("订场日 \(VenueSummary.formatBookingDate(alert.bookingDate)) · \(TimestampFormatter.relativePushLabel(from: alert.submittedAt))")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(palette.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(12)
+                        .slamCard(palette: palette, cornerRadius: 16)
+                    }
+                    ForEach(items) { item in
+                        ruleCard(item: item, palette: palette)
+                    }
+                }
+            }
+
+            // Recent Alert History
+            VStack(alignment: .leading, spacing: 10) {
+                Text("最近 7 天放场推送记录")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(palette.textPrimary)
+
+                if store.alertHistory.isEmpty {
+                    HStack(spacing: 10) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.title3)
+                            .foregroundStyle(palette.textTertiary)
+                        Text("暂无命中记录，场馆放出匹配空位后会自动记录在这里。")
+                            .font(.caption)
+                            .foregroundStyle(palette.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .slamCard(palette: palette, cornerRadius: 18)
+                } else {
+                    VStack(spacing: 10) {
+                        ForEach(store.alertHistory) { alert in
+                            Button {
+                                Haptics.light()
+                                store.openVenue(venueID: alert.venueId, bookingDate: alert.bookingDate)
+                            } label: {
+                                HStack(alignment: .top, spacing: 12) {
+                                    Image(systemName: "bolt.fill")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(palette.accent)
+                                        .frame(width: 32, height: 32)
+                                        .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack {
+                                            Text(alert.title.isEmpty ? alert.venueName : alert.title)
+                                                .font(.subheadline.weight(.bold))
+                                                .foregroundStyle(palette.textPrimary)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text(TimestampFormatter.relativePushLabel(from: alert.submittedAt))
+                                                .font(.caption2)
+                                                .foregroundStyle(palette.textTertiary)
+                                        }
+                                        Text(
+                                            alert.body.isEmpty
+                                                ? "\(VenueSummary.formatBookingDate(alert.bookingDate)) 匹配到可订空场"
+                                                : alert.body
+                                        )
+                                            .font(.caption)
+                                            .foregroundStyle(palette.textSecondary)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                }
+                                .padding(13)
+                                .slamCard(palette: palette, cornerRadius: 18)
                             }
-                            Spacer(minLength: 8)
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(palette.textTertiary)
-                                .accessibilityHidden(true)
+                            .buttonStyle(.plain)
                         }
                     }
                 }
             }
-        } header: {
-            Text("最近推送")
-        } footer: {
-            Text("显示最近 7 天的空场提醒记录。")
         }
     }
 
-    // MARK: - Helpers
+    private func ruleCard(item: IosSubscriptionItem, palette: ThemePalette) -> some View {
+        let isRunning = item.active && item.eligible
+        let statusBadge: String = {
+            if item.pausedByDowngrade { return "降级暂停" }
+            if !item.eligible { return "已过期" }
+            return item.autoRenew ? "长期有效" : "\(item.durationDays)天"
+        }()
+        let daySet = Set(item.weekdays)
 
-    private static func minutes(of hhmm: String) -> Int? {
-        let parts = hhmm.split(separator: ":")
-        guard parts.count >= 2, let h = Int(parts[0]), let m = Int(parts[1]) else { return nil }
-        return h * 60 + m
-    }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text("\(item.startTime)–\(item.endTime)")
+                            .font(.title3.weight(.heavy).monospacedDigit())
+                            .foregroundStyle(palette.textPrimary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
 
-    private static func timeWindow(start: String, end: String) -> CourtTimeBlock? {
-        guard let s = minutes(of: start), let e = minutes(of: end), e > s else { return nil }
-        return CourtTimeBlock(startMinutes: s, endMinutes: e)
-    }
+                        Text(statusBadge)
+                            .font(.caption2.weight(.bold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                isRunning ? palette.openSlotSoft : palette.warningSoft,
+                                in: Capsule()
+                            )
+                            .foregroundStyle(isRunning ? palette.openSlot : palette.warning)
+                    }
 
-    /// "周末晚间 · 大沙河" style title derived from weekdays, start time and venues.
-    private static func ruleTitle(_ item: IosSubscriptionItem) -> String {
-        let days = Set(item.weekdays)
-        let dayPart: String
-        if days.count == 7 {
-            dayPart = "每天"
-        } else if days == [1, 2, 3, 4, 5] {
-            dayPart = "工作日"
-        } else if days == [6, 7] {
-            dayPart = "周末"
-        } else if days.count <= 3 {
-            dayPart = days.sorted().compactMap { weekdayNames[safe: $0 - 1] }.joined(separator: "、")
-        } else {
-            dayPart = "每周 \(days.count) 天"
+                    Text(item.venueNames.joined(separator: " · "))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(palette.textSecondary)
+                        .lineLimit(2)
+                }
+
+                Spacer()
+
+                Button {
+                    Haptics.light()
+                    ruleToDelete = item
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .frame(width: 32, height: 32)
+                        .background(palette.surfaceSecondary, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("删除规则")
+            }
+
+            Divider().overlay(palette.border)
+
+            HStack {
+                HStack(spacing: 5) {
+                    ForEach(1 ... 7, id: \.self) { day in
+                        let on = daySet.contains(day)
+                        Text(weekdayLabels[day - 1])
+                            .font(.system(size: 11, weight: .bold))
+                            .frame(width: 24, height: 24)
+                            .background(
+                                on ? palette.accentSoft : Color.clear,
+                                in: Circle()
+                            )
+                            .foregroundStyle(on ? palette.accent : palette.textTertiary)
+                            .overlay(
+                                Circle().stroke(on ? Color.clear : palette.border, lineWidth: 1)
+                            )
+                    }
+                }
+
+                Spacer()
+
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(isRunning ? palette.openSlot : palette.warning)
+                        .frame(width: 6, height: 6)
+                    Text(isRunning ? "盯梢中" : "已暂停")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isRunning ? palette.openSlot : palette.warning)
+                }
+            }
         }
-
-        let startHour = (minutes(of: item.startTime) ?? 18 * 60) / 60
-        let periodPart = startHour < 12 ? "上午" : (startHour < 18 ? "下午" : "晚间")
-
-        let venuePart: String
-        if let first = item.venueNames.first {
-            venuePart = item.venueNames.count > 1 ? "\(first) 等 \(item.venueNames.count) 家" : first
-        } else {
-            venuePart = "未选场馆"
-        }
-        return "\(dayPart)\(periodPart) · \(venuePart)"
+        .padding(14)
+        .opacity(isRunning ? 1.0 : 0.72)
+        .slamCard(palette: palette, cornerRadius: 20, highlighted: isRunning)
     }
 
-    private static func weekdaySummary(_ weekdays: [Int]) -> String {
-        let days = Set(weekdays)
-        if days.count == 7 { return "每天" }
-        if days == [1, 2, 3, 4, 5] { return "工作日（周一至周五）" }
-        if days == [6, 7] { return "周末（周六、周日）" }
-        let names = days.sorted().compactMap { weekdayNames[safe: $0 - 1] }
-        return names.isEmpty ? "未选日期" : names.joined(separator: "、")
+    private func emptyRulesCard(palette: ThemePalette) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "dot.radiowaves.left.and.right")
+                .font(.largeTitle)
+                .foregroundStyle(palette.accent)
+            Text("还没有盯场规则")
+                .font(.headline)
+                .foregroundStyle(palette.textPrimary)
+            Text("3 秒选好常去球场与晚间时段，有人退场立刻推送到你锁屏。")
+                .font(.caption)
+                .foregroundStyle(palette.textSecondary)
+                .multilineTextAlignment(.center)
+
+            Button {
+                Haptics.medium()
+                store.openCreateAlert()
+            } label: {
+                Text("新建第一条盯场规则")
+                    .font(.subheadline.weight(.bold))
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                    .background(palette.accent, in: Capsule())
+                    .foregroundStyle(palette.accentForeground)
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(24)
+        .slamCard(palette: palette)
     }
 
     private static func parseISODate(_ value: String, calendar: Calendar) -> Date? {
@@ -515,11 +651,5 @@ struct SubscriptionsTabView: View {
               let m = Int(parts[1]),
               let d = Int(parts[2]) else { return nil }
         return calendar.date(from: DateComponents(year: y, month: m, day: d))
-    }
-}
-
-private extension Array {
-    subscript(safe index: Int) -> Element? {
-        indices.contains(index) ? self[index] : nil
     }
 }
