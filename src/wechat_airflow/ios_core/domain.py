@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Final
 
 from wechat_airflow.host_core.domain import SHANGHAI
@@ -31,6 +31,24 @@ LULU_LABELS: Final[dict[str, str]] = {
 }
 
 _MINI_PROGRAM_PREFIX: Final = "#小程序://"
+_ZH_WEEKDAYS: Final[tuple[str, ...]] = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def format_booking_date_with_weekday(value: date | str) -> str:
+    """Format a booking date as 'MM-DD 周X' (e.g. '12-13 周日') for intuitive display."""
+    parsed: date | None = None
+    if isinstance(value, date) and not isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, datetime):
+        parsed = value.date()
+    else:
+        raw = str(value).strip()
+        try:
+            parsed = date.fromisoformat(raw[:10])
+        except ValueError:
+            return raw[5:] if len(raw) == 10 else raw
+    weekday = _ZH_WEEKDAYS[parsed.weekday()]
+    return f"{parsed.month:02d}-{parsed.day:02d} {weekday}"
 
 
 @dataclass(frozen=True)
@@ -238,7 +256,7 @@ def resolve_lulu_status(
         detail = "创建第一条场馆订阅规则，有空场第一时间推送到你的 iPhone。"
     elif available_slot_count > 0:
         state = "celebrating"
-        detail = f"发现 {available_slot_count} 个实时空位，点进场馆一键复制订场小程序口令。"
+        detail = f"发现 {available_slot_count} 个实时空位，点击场馆查看各时段空场。"
     elif pushes_today > 0:
         state = "happy"
         detail = f"今天已为你送达 {pushes_today} 次空场推送，继续盯场中。"

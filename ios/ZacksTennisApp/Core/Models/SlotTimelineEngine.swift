@@ -182,6 +182,22 @@ struct BookingDateOption: Equatable, Sendable, Identifiable {
     let primaryLabel: String
     let shortDate: String
     let weekdayLabel: String
+
+    /// Subtitle for equal-width date chips: "12/12 周六" under "今天", or "12/15" under "周二".
+    var compactSubLabel: String {
+        guard !weekdayLabel.isEmpty, primaryLabel != weekdayLabel else {
+            return shortDate
+        }
+        return "\(shortDate) \(weekdayLabel)"
+    }
+
+    /// Inline label with weekday always visible: "今天 12/12 周六" or "周二 12/15".
+    var fullDisplayLabel: String {
+        guard !weekdayLabel.isEmpty, primaryLabel != weekdayLabel else {
+            return "\(primaryLabel) \(shortDate)"
+        }
+        return "\(primaryLabel) \(shortDate) \(weekdayLabel)"
+    }
 }
 
 enum SlotTimelineEngine {

@@ -235,14 +235,15 @@ enum ScreenshotDemoSupport {
                 ),
             ]
         )
+        let todayLabel = VenueSummary.formatBookingDate(today)
         store.alertHistory = [
             AlertHistoryItem(
                 id: "al-1",
                 venueId: "dsh",
                 venueName: "大沙河国际网球中心",
                 bookingDate: today,
-                title: "大沙河国际网球中心 · 今晚有空场",
-                body: "19:00-21:00 1号风雨场、20:00-22:00 2号风雨场（点击复制威逊文体口令）",
+                title: "大沙河国际网球中心 · \(todayLabel) 有空场",
+                body: "19:00-21:00 1号风雨场、20:00-22:00 2号风雨场",
                 submittedAt: nowISO
             ),
             AlertHistoryItem(
@@ -250,8 +251,8 @@ enum ScreenshotDemoSupport {
                 venueId: "szw",
                 venueName: "深圳湾",
                 bookingDate: today,
-                title: "深圳湾 · 今晚释放 1 片风雨场",
-                body: "19:30-21:30 风雨网球1号（点击复制未来荟口令）",
+                title: "深圳湾 · \(todayLabel) 有空场",
+                body: "19:30-21:30 风雨网球1号",
                 submittedAt: nowISO
             ),
         ]

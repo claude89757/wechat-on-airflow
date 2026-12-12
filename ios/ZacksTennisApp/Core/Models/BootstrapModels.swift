@@ -209,6 +209,32 @@ struct VenueSummary: Codable, Equatable, Sendable, Identifiable {
         let weekdayLabel = (weekdayIndex >= 1 && weekdayIndex < weekdays.count) ? weekdays[weekdayIndex] : ""
         return String(format: "%02d-%02d %@", month, day, weekdayLabel)
     }
+
+    static func formatFullDateWithWeekday(_ isoDate: String) -> String {
+        let trimmed = String(isoDate.prefix(10))
+        let parts = trimmed.split(separator: "-")
+        guard parts.count == 3,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              let day = Int(parts[2]) else {
+            return trimmed
+        }
+        let shanghai = TimeZone(identifier: "Asia/Shanghai") ?? .gmt
+        var components = DateComponents()
+        components.year = year
+        components.month = month
+        components.day = day
+        components.timeZone = shanghai
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = shanghai
+        guard let date = calendar.date(from: components) else {
+            return trimmed
+        }
+        let weekdayIndex = calendar.component(.weekday, from: date)
+        let weekdays = ["", "周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        let weekdayLabel = (weekdayIndex >= 1 && weekdayIndex < weekdays.count) ? weekdays[weekdayIndex] : ""
+        return String(format: "%04d-%02d-%02d %@", year, month, day, weekdayLabel)
+    }
 }
 
 struct VenueSlotsResponse: Codable, Equatable, Sendable {

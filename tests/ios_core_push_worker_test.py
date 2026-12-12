@@ -111,8 +111,9 @@ def test_aggregate_court_alert_rows_merges_single_and_multi_venue_slots() -> Non
     title, body, collapse_id, venue_id, mini_name, mini_link = aggregate_court_alert_rows(
         single_rows
     )
-    assert title == "深圳湾 · 12-12 有空场"
-    assert "19:00-20:00 1号场" in body and "20:00-21:00 3号场" in body
+    assert title == "深圳湾 · 12-12 周六 有空场"
+    assert body == "19:00-20:00 1号场、20:00-21:00 3号场"
+    assert "复制" not in body
     assert collapse_id == "court:2026-12-12:szw"
     assert venue_id == "szw"
     assert mini_name == "未来荟"
@@ -145,8 +146,9 @@ def test_aggregate_court_alert_rows_merges_single_and_multi_venue_slots() -> Non
         },
     ]
     title2, body2, collapse_id2, _, _, _ = aggregate_court_alert_rows(multi_rows)
-    assert title2 == "深圳湾等 2 家球场 · 12-12 有空场"
+    assert title2 == "深圳湾等 2 家球场 · 12-12 周六 有空场"
     assert "等共 4 个空位" in body2
+    assert "复制" not in body2
     assert collapse_id2 == "court:2026-12-12:multi"
 
     # Overlapping subscriptions matching the same event_key must deduplicate in push body.
@@ -187,7 +189,7 @@ def test_aggregate_court_alert_rows_merges_single_and_multi_venue_slots() -> Non
             }
         ],
     )
-    assert hist_title == "大沙河国际网球中心 · 12-12 有空场"
+    assert hist_title == "大沙河国际网球中心 · 12-12 周六 有空场"
     assert "19:00-20:00 2号风雨场" in hist_body
 
     multi_title, multi_body = _format_alert_history_entry(
@@ -210,7 +212,7 @@ def test_aggregate_court_alert_rows_merges_single_and_multi_venue_slots() -> Non
             },
         ],
     )
-    assert multi_title == "大沙河等 2 家球场 · 12-12 有空场"
+    assert multi_title == "大沙河等 2 家球场 · 12-12 周六 有空场"
     assert "大沙河 19:00-20:00 2号风雨场" in multi_body
     assert "深圳湾 20:00-21:00 1号场" in multi_body
 

@@ -153,4 +153,29 @@ final class TimelineAndThemeTests: XCTestCase {
         manager.appearance = .dark
         XCTAssertEqual(ThemeStorageKeys.loadAppearance(appGroupID: suite), .dark)
     }
+
+    func testDateOptionsAndFullDateAlwaysIncludeWeekdayWithoutDuplication() {
+        let ref = TimestampFormatter.parseISO8601("2026-12-12T10:00:00+08:00")!
+        let options = SlotTimelineEngine.upcomingDateOptions(from: ref, count: 4)
+        XCTAssertEqual(options.count, 4)
+
+        XCTAssertEqual(options[0].primaryLabel, "今天")
+        XCTAssertEqual(options[0].compactSubLabel, "12/12 周六")
+        XCTAssertEqual(options[0].fullDisplayLabel, "今天 12/12 周六")
+
+        XCTAssertEqual(options[1].primaryLabel, "明天")
+        XCTAssertEqual(options[1].compactSubLabel, "12/13 周日")
+        XCTAssertEqual(options[1].fullDisplayLabel, "明天 12/13 周日")
+
+        XCTAssertEqual(options[2].primaryLabel, "后天")
+        XCTAssertEqual(options[2].compactSubLabel, "12/14 周一")
+        XCTAssertEqual(options[2].fullDisplayLabel, "后天 12/14 周一")
+
+        XCTAssertEqual(options[3].primaryLabel, "周二")
+        XCTAssertEqual(options[3].compactSubLabel, "12/15")
+        XCTAssertEqual(options[3].fullDisplayLabel, "周二 12/15")
+
+        XCTAssertEqual(VenueSummary.formatFullDateWithWeekday("2026-12-13"), "2026-12-13 周日")
+        XCTAssertEqual(VenueSummary.formatBookingDate("2026-12-14"), "12-14 周一")
+    }
 }

@@ -32,8 +32,8 @@ struct CourtWidgetProvider: TimelineProvider {
                     totalOpenSlots: 3,
                     lastInspectionAt: nil,
                     venues: [
-                        WidgetVenueItem(id: "dsh", name: "大沙河国际网球中心", healthy: true, openSlots: 2, nextSlotLabel: "19:00-21:00"),
-                        WidgetVenueItem(id: "szw", name: "深圳湾", healthy: true, openSlots: 1, nextSlotLabel: "20:00-22:00"),
+                        WidgetVenueItem(id: "dsh", name: "大沙河国际网球中心", healthy: true, openSlots: 2, nextSlotLabel: "12-13 周日 19:00"),
+                        WidgetVenueItem(id: "szw", name: "深圳湾", healthy: true, openSlots: 1, nextSlotLabel: "12-13 周日 20:00"),
                     ]
                 )
             ),

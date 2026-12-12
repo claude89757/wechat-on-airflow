@@ -133,7 +133,7 @@ struct CourtsTabView: View {
 
     private func heroSummaryCard(palette: ThemePalette) -> some View {
         let selectedOption = store.dateOptions.first { $0.isoDate == store.selectedDateISO }
-        let dayLabel = selectedOption.map { "\($0.primaryLabel) \($0.shortDate)" } ?? store.selectedDateISO
+        let dayLabel = selectedOption?.fullDisplayLabel ?? VenueSummary.formatBookingDate(store.selectedDateISO)
         let primeCount = store.selectedDayPrimeEveningCount
         let totalBlocks = store.selectedDayTotalBlocksCount
         let venuesOpen = store.selectedDayVenuesWithSlotsCount
@@ -281,9 +281,10 @@ struct CourtsTabView: View {
                         Text(option.primaryLabel)
                             .font(.subheadline.weight(.bold))
                             .lineLimit(1)
-                        Text(option.shortDate)
+                        Text(option.compactSubLabel)
                             .font(.caption2.monospacedDigit())
                             .lineLimit(1)
+                            .minimumScaleFactor(0.78)
                             .opacity(isSelected ? 0.9 : 0.65)
                     }
                     .frame(maxWidth: .infinity)
