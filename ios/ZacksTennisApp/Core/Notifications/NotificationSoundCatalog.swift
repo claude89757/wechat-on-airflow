@@ -157,9 +157,10 @@ final class SoundPreviewPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let finishedID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if self.audioPlayer === player {
+            if let active = self.audioPlayer, ObjectIdentifier(active) == finishedID {
                 self.playingSoundID = nil
                 self.audioPlayer = nil
             }
