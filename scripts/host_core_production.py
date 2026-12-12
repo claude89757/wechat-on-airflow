@@ -140,6 +140,32 @@ def running_services():
     )
 
 
+def _ios_push_worker_present():
+    try:
+        completed = run(
+            COMPOSE + ["--profile", "ios", "ps", "-a", "-q", "zacks-push-worker"],
+            check=False,
+            capture=True,
+        )
+    except OSError:
+        return False
+    return completed.returncode == 0 and bool((completed.stdout or "").strip())
+
+
+def _stop_ios_push_worker_if_present(env=None):
+    if _ios_push_worker_present():
+        run(COMPOSE + ["--profile", "ios", "stop", "zacks-push-worker"], check=False, env=env)
+
+
+def _start_ios_push_worker_if_present(target_commit):
+    if _ios_push_worker_present():
+        run(
+            COMPOSE
+            + ["--profile", "ios", "up", "-d", "--no-build", "--no-deps", "zacks-push-worker"],
+            env=application_environment(target_commit),
+        )
+
+
 def assert_target(target_commit):
     if len(target_commit) != 40 or any(
         character not in "0123456789abcdef" for character in target_commit.lower()
@@ -777,6 +803,7 @@ def prepare_runtime(target_commit, routine_only=False, recovery=None):
             target_commit,
         )
     compose("stop", "zacks-notification-worker", "zacks-wechat-worker", env=environment)
+    _stop_ios_push_worker_if_present(env=environment)
     if recovery is None:
         one_shot(
             "from sqlalchemy import text; from wechat_airflow.host_core.database import transaction; "
@@ -1007,6 +1034,7 @@ def cutover(target_commit):
         "zacks-wechat-worker",
         env=application_environment(target_commit),
     )
+    _start_ios_push_worker_if_present(target_commit)
     return {"targetCommit": target_commit, "deliveryOwner": "airflow_host", "legacyRuntime": False}
 
 
@@ -1018,6 +1046,7 @@ def pause_host_delivery(target_commit):
         target_commit,
     )
     compose("stop", "zacks-notification-worker", "zacks-wechat-worker")
+    _stop_ios_push_worker_if_present()
     return {
         "targetCommit": target_commit,
         "safePause": True,
@@ -1089,6 +1118,7 @@ def activate_workers(target_commit):
         "zacks-wechat-worker",
         env=application_environment(target_commit),
     )
+    _start_ios_push_worker_if_present(target_commit)
     return {"targetCommit": target_commit, "workersActivated": True, "legacyRuntime": False}
 
 

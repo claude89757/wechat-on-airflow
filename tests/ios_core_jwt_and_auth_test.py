@@ -154,6 +154,21 @@ def test_rs256_apple_jwk_verifies_valid_token_and_rejects_nonce_or_audience_mism
             expected_raw_nonce=raw_nonce,
         )
 
+    # Omitting rawNonce when the identity token carries a nonce claim must be rejected.
+    with pytest.raises(JwtError, match="rawNonce"):
+        verify_rs256_jwk(
+            token,
+            jwk,
+            now=now,
+            expected_issuer=APPLE_ISSUER,
+            expected_audience="com.zacks.tennisalerts",
+            expected_raw_nonce=None,
+        )
+
+    # Non-ASCII JWT segments must raise JwtError rather than UnicodeEncodeError.
+    with pytest.raises(JwtError):
+        verify_hs256("e30é.e30.YQ", "secret-key", now=now)
+
 
 def test_fernet_round_trip_for_stored_apple_refresh_token() -> None:
     from cryptography.fernet import Fernet

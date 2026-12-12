@@ -37,6 +37,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>KEYCHAIN_ACCESS_GROUP</key>
+	<string>$(KEYCHAIN_ACCESS_GROUP)</string>
 	<key>LEGAL_BASE_URL</key>
 	<string>$(LEGAL_BASE_URL)</string>
 	<key>LSRequiresIPhoneOS</key>

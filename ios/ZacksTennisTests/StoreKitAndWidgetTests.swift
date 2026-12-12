@@ -44,7 +44,37 @@ final class StoreKitAndWidgetTests: XCTestCase {
             ZacksDeepLink.parse(ZacksDeepLink.paywallURL),
             .paywall
         )
+        XCTAssertEqual(
+            ZacksDeepLink.parse(ZacksDeepLink.alertsURL),
+            .alerts
+        )
+        XCTAssertEqual(
+            ZacksDeepLink.parse(ZacksDeepLink.accountURL),
+            .account
+        )
+        XCTAssertEqual(
+            ZacksDeepLink.parse(ZacksDeepLink.courtsURL),
+            .courts
+        )
+        let encodedVenue = ZacksDeepLink.url(for: "venue with spaces")
+        XCTAssertEqual(ZacksDeepLink.parse(encodedVenue), .venue("venue with spaces"))
         XCTAssertNil(ZacksDeepLink.parse(URL(string: "https://courts.zacks.vision")!))
+    }
+
+    func testRelativePushLabelUsesPushVerbInsteadOfInspection() {
+        let now = TimestampFormatter.parseISO8601("2026-12-12T10:10:00Z")!
+        XCTAssertEqual(
+            TimestampFormatter.relativePushLabel(from: "2026-12-12T10:05:00Z", now: now),
+            "5 分钟前推送"
+        )
+        XCTAssertEqual(
+            TimestampFormatter.relativePushLabel(from: "2026-12-12T10:09:40Z", now: now),
+            "刚刚推送"
+        )
+        XCTAssertEqual(
+            TimestampFormatter.relativeInspectionLabel(from: "2026-12-12T10:05:00Z", now: now),
+            "5 分钟前巡检"
+        )
     }
 
     func testStoreKitProductIDsMatchBackendCatalogContract() {

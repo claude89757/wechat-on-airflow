@@ -21,6 +21,7 @@ struct ProPaywallSheet: View {
     @State private var selectedProductID = "com.zacks.tennisalerts.pro.yearly"
     @State private var showingOfferCodeSheet = false
     @State private var localMessage: String?
+    @State private var eligibleForIntroOffer = false
 
     private let benefitColumns = [
         GridItem(.flexible(), spacing: 10),
@@ -31,21 +32,29 @@ struct ProPaywallSheet: View {
         let productsByID = Dictionary(uniqueKeysWithValues: storeKit.products.map { ($0.id, $0) })
         let catalogByID = Dictionary(uniqueKeysWithValues: (store.bootstrap?.subscriptionCatalog.products ?? []).map { ($0.productId, $0) })
 
-        let specs: [(id: String, title: String, fallbackPrice: String, monthlyEq: String, badge: String?, suffix: String)] = [
-            ("com.zacks.tennisalerts.pro.monthly", "月度", "¥15", "¥15 / 月", nil, "月"),
-            ("com.zacks.tennisalerts.pro.quarterly", "季度", "¥38", "¥12.6 / 月", "省16%", "季"),
-            ("com.zacks.tennisalerts.pro.yearly", "年度", "¥108", "仅 ¥9 / 月", "省40% · 主推", "年"),
+        let specs: [(id: String, title: String, months: Decimal, fallbackPrice: String, monthlyEq: String, badge: String?, suffix: String)] = [
+            ("com.zacks.tennisalerts.pro.monthly", "月度", 1, "¥15", "¥15 / 月", nil, "月"),
+            ("com.zacks.tennisalerts.pro.quarterly", "季度", 3, "¥38", "¥12.6 / 月", "省16%", "季"),
+            ("com.zacks.tennisalerts.pro.yearly", "年度", 12, "¥108", "仅 ¥9 / 月", "省40% · 主推", "年"),
         ]
 
         return specs.map { spec in
             let storeProd = productsByID[spec.id]
             let catalogProd = catalogByID[spec.id]
             let displayPrice = storeProd?.displayPrice ?? catalogProd.map { "¥\($0.referencePriceCny)" } ?? spec.fallbackPrice
+            let monthlyLabel: String
+            if let storeProd {
+                let perMonth = storeProd.price / spec.months
+                let formatted = perMonth.formatted(storeProd.priceFormatStyle)
+                monthlyLabel = spec.months == 12 ? "仅 \(formatted) / 月" : "\(formatted) / 月"
+            } else {
+                monthlyLabel = spec.monthlyEq
+            }
             return PaywallPlanOption(
                 id: spec.id,
                 title: spec.title,
                 priceLabel: displayPrice,
-                monthlyEquivalent: spec.monthlyEq,
+                monthlyEquivalent: monthlyLabel,
                 badge: spec.badge,
                 suffix: spec.suffix,
                 storeProduct: storeProd
@@ -67,16 +76,20 @@ struct ProPaywallSheet: View {
                     benefitsGrid(palette: palette)
                     plansRow(palette: palette)
 
-                    if let msg = localMessage ?? storeKit.lastErrorMessage {
+                    if let msg = localMessage ?? storeKit.lastErrorMessage ?? store.errorMessage {
                         FloatingToastView(message: msg, isError: true, palette: palette) {
                             localMessage = nil
+                            storeKit.lastErrorMessage = nil
+                            store.errorMessage = nil
                         }
                     }
 
                     if !store.isAuthenticated {
                         AppleSignInCard(
                             store: store,
-                            title: "先登录 Apple 账号即可开启 7 天免费试用",
+                            title: eligibleForIntroOffer
+                                ? "先登录 Apple 账号即可开启 7 天免费试用"
+                                : "先登录 Apple 账号即可开通 Zacks Pro",
                             subtitle: "用于同步你的 Pro 权益与 20 条长期盯场规则。",
                             palette: palette
                         )
@@ -111,17 +124,28 @@ struct ProPaywallSheet: View {
                     stickyPurchaseBar(palette: palette)
                 }
             }
-            .task {
+            .task(id: selectedProductID) {
                 #if DEBUG
                 if ScreenshotDemoSupport.requestedScene != nil {
                     return
                 }
                 #endif
-                await storeKit.loadProducts()
+                if storeKit.products.isEmpty {
+                    await storeKit.loadProducts()
+                }
+                await refreshIntroOfferEligibility()
+            }
+            .onChange(of: store.isPro) { _, nowPro in
+                if nowPro {
+                    dismiss()
+                }
             }
             .offerCodeRedemption(isPresented: $showingOfferCodeSheet) { result in
-                if case .success = result {
+                switch result {
+                case .success:
                     Task { await handleRestore() }
+                case .failure(let error):
+                    localMessage = "优惠码兑换未完成：\(error.localizedDescription)"
                 }
             }
         }
@@ -132,7 +156,7 @@ struct ProPaywallSheet: View {
             HStack(spacing: 6) {
                 Image(systemName: "sparkles")
                     .font(.caption2.weight(.bold))
-                Text("ZACKS PRO · 新用户 7 天免费试用")
+                Text(eligibleForIntroOffer ? "ZACKS PRO · 新用户 7 天免费试用" : "ZACKS PRO · 黄金时段秒级抢场")
                     .font(.caption2.weight(.bold))
                     .tracking(0.4)
             }
@@ -279,7 +303,7 @@ struct ProPaywallSheet: View {
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
                                     .background(isSelected ? palette.accent : palette.openSlot, in: Capsule())
-                                    .foregroundStyle(isSelected ? palette.accentForeground : .white)
+                                    .foregroundStyle(palette.accentForeground)
                                     .offset(y: -9)
                             }
                         }
@@ -302,7 +326,11 @@ struct ProPaywallSheet: View {
                     if storeKit.isPurchasing {
                         ProgressView().tint(palette.accentForeground)
                     } else {
-                        Text("开始 7 天免费试用（之后 \(plan.priceLabel)/\(plan.suffix)）")
+                        Text(
+                            eligibleForIntroOffer
+                                ? "开始 7 天免费试用（之后 \(plan.priceLabel)/\(plan.suffix)）"
+                                : "立即开通 Zacks Pro（\(plan.priceLabel)/\(plan.suffix)）"
+                        )
                             .font(.subheadline.weight(.heavy))
                     }
                 }
@@ -338,12 +366,26 @@ struct ProPaywallSheet: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func handlePurchase() async {
-        guard let product = storeKit.products.first(where: { $0.id == selectedProductID }) else {
-            localMessage = "请稍候 App Store 价格同步完成后重试。"
+    private func refreshIntroOfferEligibility() async {
+        guard let product = storeKit.products.first(where: { $0.id == selectedProductID }),
+              let subscription = product.subscription,
+              subscription.introductoryOffer != nil else {
+            eligibleForIntroOffer = false
             return
         }
+        eligibleForIntroOffer = await subscription.isEligibleForIntroOffer
+    }
+
+    private func handlePurchase() async {
         localMessage = nil
+        storeKit.lastErrorMessage = nil
+        if storeKit.products.first(where: { $0.id == selectedProductID }) == nil {
+            await storeKit.loadProducts()
+        }
+        guard let product = storeKit.products.first(where: { $0.id == selectedProductID }) else {
+            localMessage = "暂未能从 App Store 获取订阅价格，请检查网络后重试。"
+            return
+        }
         do {
             let outcome = try await store.purchasePro(product: product)
             switch outcome {
@@ -361,7 +403,12 @@ struct ProPaywallSheet: View {
     }
 
     private func handleRestore() async {
+        guard store.isAuthenticated else {
+            localMessage = "请先登录 Apple 账号，再恢复你的 Zacks Pro 订阅。"
+            return
+        }
         localMessage = nil
+        storeKit.lastErrorMessage = nil
         do {
             let restored = try await store.restoreProPurchases()
             if restored {

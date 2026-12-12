@@ -3,9 +3,26 @@ import Foundation
 struct AppConfig: Sendable, Equatable {
     let apiBaseURL: URL
     let appGroupID: String
+    let keychainAccessGroup: String?
     let legalBaseURL: URL
     let appVersion: String
     let buildNumber: String
+
+    init(
+        apiBaseURL: URL,
+        appGroupID: String,
+        keychainAccessGroup: String? = nil,
+        legalBaseURL: URL,
+        appVersion: String,
+        buildNumber: String
+    ) {
+        self.apiBaseURL = apiBaseURL
+        self.appGroupID = appGroupID
+        self.keychainAccessGroup = keychainAccessGroup
+        self.legalBaseURL = legalBaseURL
+        self.appVersion = appVersion
+        self.buildNumber = buildNumber
+    }
 
     var privacyPolicyURL: URL {
         legalBaseURL.appending(path: "legal/privacy")
@@ -26,16 +43,29 @@ struct AppConfig: Sendable, Equatable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let groupID = (bundle.object(forInfoDictionaryKey: "APP_GROUP_ID") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawKeychainGroup = (bundle.object(forInfoDictionaryKey: "KEYCHAIN_ACCESS_GROUP") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let version = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0.0"
         let build = (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
 
         let fallbackURL = URL(string: "https://courts.zacks.vision")!
         let apiURL = Self.normalizedURL(from: rawAPI) ?? fallbackURL
         let legalURL = Self.normalizedURL(from: rawLegal) ?? fallbackURL
+        let resolvedGroup = (groupID?.isEmpty == false ? groupID! : "group.com.zacks.tennisalerts")
+        let resolvedKeychainGroup: String? = {
+            guard let rawKeychainGroup,
+                  !rawKeychainGroup.isEmpty,
+                  !rawKeychainGroup.hasPrefix("."),
+                  !rawKeychainGroup.contains("$(") else {
+                return nil
+            }
+            return rawKeychainGroup
+        }()
 
         return AppConfig(
             apiBaseURL: apiURL,
-            appGroupID: (groupID?.isEmpty == false ? groupID! : "group.com.zacks.tennisalerts"),
+            appGroupID: resolvedGroup,
+            keychainAccessGroup: resolvedKeychainGroup,
             legalBaseURL: legalURL,
             appVersion: version,
             buildNumber: build

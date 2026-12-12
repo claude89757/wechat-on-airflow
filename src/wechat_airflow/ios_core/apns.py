@@ -105,6 +105,17 @@ def build_apns_payload(
     return payload
 
 
+def _truncate_utf8(value: str, max_bytes: int) -> str:
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _sanitize_header_part(value: str) -> str:
+    return value.replace("\r", " ").replace("\n", " ").replace("\t", " ").strip()
+
+
 def build_apns_headers(
     *,
     bundle_id: str,
@@ -112,12 +123,13 @@ def build_apns_headers(
     collapse_id: str,
     expiration_epoch: int,
 ) -> dict[str, str]:
+    safe_collapse = _truncate_utf8(_sanitize_header_part(collapse_id), 64)
     return {
-        "authorization": f"bearer {bearer_jwt}",
-        "apns-topic": bundle_id,
+        "authorization": f"bearer {_sanitize_header_part(bearer_jwt)}",
+        "apns-topic": _sanitize_header_part(bundle_id),
         "apns-push-type": "alert",
         "apns-priority": "10",
-        "apns-collapse-id": collapse_id[:64],
+        "apns-collapse-id": safe_collapse,
         "apns-expiration": str(max(0, expiration_epoch)),
         "content-type": "application/json",
     }
@@ -182,10 +194,13 @@ class CurlHttp2ApnsTransport:
             "include",
             f"max-time = {int(self._timeout)}",
             'request = "POST"',
+            'header = "Expect:"',
         ]
         for key, value in headers.items():
-            escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-            config_lines.append(f'header = "{key}: {escaped}"')
+            clean_key = _sanitize_header_part(key)
+            clean_value = _sanitize_header_part(value)
+            escaped = clean_value.replace("\\", "\\\\").replace('"', '\\"')
+            config_lines.append(f'header = "{clean_key}: {escaped}"')
         escaped_body = body.replace("\\", "\\\\").replace('"', '\\"')
         config_lines.append(f'data-raw = "{escaped_body}"')
         config_blob = "\n".join(config_lines) + "\n"
@@ -195,6 +210,7 @@ class CurlHttp2ApnsTransport:
                 ["curl", "--config", "-"],
                 input=config_blob,
                 text=True,
+                encoding="utf-8",
                 capture_output=True,
                 timeout=self._timeout + 2.0,
                 check=False,
@@ -234,9 +250,28 @@ class CurlHttp2ApnsTransport:
 
 
 def _parse_curl_http_output(raw: str) -> ApnsDeliveryResult:
-    header_block, _, body = raw.partition("\r\n\r\n")
-    if not body and "\n\n" in raw:
-        header_block, _, body = raw.partition("\n\n")
+    normalized = raw.replace("\r\n", "\n")
+    remainder = normalized
+    header_block = ""
+    body = ""
+    while True:
+        block, sep, rest = remainder.partition("\n\n")
+        if not sep:
+            header_block = block
+            body = ""
+            break
+        first_line = next((line.strip() for line in block.splitlines() if line.strip()), "")
+        parts = first_line.split()
+        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        is_proxy_connect = code == 200 and "connection established" in first_line.lower()
+        is_interim = 100 <= code < 200
+        if (is_proxy_connect or is_interim) and rest.lstrip().startswith("HTTP/"):
+            remainder = rest
+            continue
+        header_block = block
+        body = rest
+        break
+
     lines = [line.strip() for line in header_block.splitlines() if line.strip()]
     status_code = 0
     apns_id: str | None = None
@@ -248,7 +283,7 @@ def _parse_curl_http_output(raw: str) -> ApnsDeliveryResult:
         name, sep, value = line.partition(":")
         if sep and name.strip().lower() == "apns-id":
             apns_id = value.strip() or None
-    if status_code == 0:
+    if status_code == 0 or (100 <= status_code < 200):
         return ApnsDeliveryResult(
             status_code=0,
             apns_id=apns_id,

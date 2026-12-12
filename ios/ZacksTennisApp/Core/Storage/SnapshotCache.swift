@@ -3,6 +3,7 @@ import Foundation
 protocol SnapshotStoring: Sendable {
     func loadBootstrap() -> IosBootstrapResponse?
     func saveBootstrap(_ payload: IosBootstrapResponse)
+    func clear()
 }
 
 final class SnapshotCache: SnapshotStoring, Sendable {
@@ -33,5 +34,9 @@ final class SnapshotCache: SnapshotStoring, Sendable {
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try? data.write(to: fileURL, options: .atomic)
+    }
+
+    func clear() {
+        try? FileManager.default.removeItem(at: fileURL)
     }
 }

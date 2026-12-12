@@ -7,12 +7,14 @@ struct AppleSignInCard: View {
     var subtitle: String = "仅使用 Apple 匿名标识同步规则与推送，不索要邮箱或手机号。"
     var palette: ThemePalette?
     var compact: Bool = false
+    var forceLightButton: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var currentRawNonce = ""
 
     var body: some View {
         let isDark = palette?.isDark ?? (colorScheme == .dark)
+        let useWhiteButton = isDark || forceLightButton
 
         VStack(alignment: .leading, spacing: compact ? 8 : 12) {
             if !compact {
@@ -53,14 +55,14 @@ struct AppleSignInCard: View {
                     }
                 }
             }
-            .signInWithAppleButtonStyle(isDark ? .white : .black)
+            .signInWithAppleButtonStyle(useWhiteButton ? .white : .black)
             .frame(height: 50)
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .disabled(store.isSigningIn)
             .overlay {
                 if store.isSigningIn {
                     ProgressView()
-                        .tint(isDark ? .black : .white)
+                        .tint(useWhiteButton ? .black : .white)
                 }
             }
         }

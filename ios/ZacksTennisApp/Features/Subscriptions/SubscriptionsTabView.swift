@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct SubscriptionsTabView: View {
     @ObservedObject var store: AppStore
@@ -41,12 +42,6 @@ struct SubscriptionsTabView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     headerBar(palette: palette)
 
-                    if let error = store.errorMessage {
-                        FloatingToastView(message: error, isError: true, palette: palette) {
-                            withAnimation { store.errorMessage = nil }
-                        }
-                    }
-
                     if !store.isAuthenticated {
                         guestOnboardingView(palette: palette)
                     } else {
@@ -55,7 +50,7 @@ struct SubscriptionsTabView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
-                .padding(.bottom, 64)
+                .padding(.bottom, 84)
             }
             .background(palette.canvas.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
@@ -243,26 +238,37 @@ struct SubscriptionsTabView: View {
     private func authenticatedRadarView(palette: ThemePalette) -> some View {
         let items = store.subscriptionsData?.subscriptions ?? []
         let maxCount = store.subscriptionsData?.maxSubscriptions ?? (store.isPro ? 20 : 2)
+        let eligibleCount = store.eligibleSubscriptionCount
+        let pushesToday = store.pushesToday
+        let dailyLimit = store.dailyPushLimit
+        let isQuotaExhausted = store.isDailyPushQuotaExhausted
 
         return VStack(alignment: .leading, spacing: 16) {
             // Quick notification permission nudge if not authorized
             if store.notificationAuthStatus != .authorized && store.notificationAuthStatus != .provisional {
+                let isDenied = store.notificationAuthStatus == .denied
                 HStack(spacing: 12) {
                     Image(systemName: "bell.slash.circle.fill")
                         .font(.title2)
                         .foregroundStyle(palette.warning)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("系统推送尚未开启")
+                        Text(isDenied ? "系统通知权限已关闭" : "系统推送尚未开启")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(palette.textPrimary)
-                        Text("开启通知权限后，放号才能第一时间弹到锁屏。")
+                        Text(isDenied ? "请在 iOS 设置中重新允许通知，否则无法收到空场秒推。" : "开启通知权限后，放号才能第一时间弹到锁屏。")
                             .font(.caption2)
                             .foregroundStyle(palette.textSecondary)
                     }
                     Spacer()
-                    Button("开启") {
+                    Button(isDenied ? "去设置" : "开启") {
                         Haptics.medium()
-                        Task { await store.requestPushPermission() }
+                        if isDenied {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        } else {
+                            Task { await store.requestPushPermission() }
+                        }
                     }
                     .font(.caption.weight(.bold))
                     .padding(.horizontal, 12)
@@ -274,6 +280,68 @@ struct SubscriptionsTabView: View {
                 .padding(14)
                 .slamCard(palette: palette, cornerRadius: 18, highlighted: true)
             }
+
+            // Daily Push Quota Progress / Exhausted Alert Card
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 8) {
+                    Image(systemName: isQuotaExhausted ? "exclamationmark.triangle.fill" : "bolt.horizontal.circle.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(isQuotaExhausted ? palette.warning : palette.accent)
+                    Text(isQuotaExhausted ? "今日推送额度已用完" : "今日空场推送额度")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(palette.textPrimary)
+                    Spacer()
+                    Text("\(pushesToday) / \(dailyLimit) 次")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(isQuotaExhausted ? palette.warningSoft : palette.accentSoft, in: Capsule())
+                        .foregroundStyle(isQuotaExhausted ? palette.warning : palette.accent)
+                }
+
+                GeometryReader { geo in
+                    let ratio = dailyLimit > 0 ? min(1.0, Double(pushesToday) / Double(dailyLimit)) : 0
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(palette.surfaceSecondary)
+                            .frame(height: 6)
+                        Capsule()
+                            .fill(isQuotaExhausted ? palette.warning : palette.accent)
+                            .frame(width: max(ratio > 0 ? 8 : 0, geo.size.width * ratio), height: 6)
+                    }
+                }
+                .frame(height: 6)
+
+                if isQuotaExhausted {
+                    HStack(alignment: .center, spacing: 10) {
+                        Text(
+                            store.isPro
+                                ? "已达今日 200 次推送上限，明日 00:00 自动重置。可缩小规则时段以减少非目标通知。"
+                                : "免费版每日限推 \(dailyLimit) 次，今日额度已满，新空位将暂缓推送，明日 00:00 自动重置。"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(palette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        if !store.isPro {
+                            Button("升级 200 次/天") {
+                                Haptics.medium()
+                                store.showingPaywall = true
+                            }
+                            .font(.caption2.weight(.bold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(palette.accent, in: Capsule())
+                            .foregroundStyle(palette.accentForeground)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .slamCard(palette: palette, cornerRadius: 18, highlighted: isQuotaExhausted)
 
             // Quick Play-Day Mute Card
             VStack(alignment: .leading, spacing: 10) {
@@ -290,14 +358,20 @@ struct SubscriptionsTabView: View {
                 HStack(spacing: 8) {
                     ForEach(upcomingThreeDays, id: \.iso) { item in
                         let isPaused = store.subscriptionsData?.pausedDates.contains(item.iso) == true
+                        let isUpdating = store.inFlightDatePauses.contains(item.iso)
                         Button {
                             Haptics.light()
                             Task { await store.toggleDatePause(dateString: item.iso) }
                         } label: {
                             VStack(spacing: 3) {
                                 HStack(spacing: 4) {
-                                    Image(systemName: isPaused ? "bell.slash.fill" : "bell.fill")
-                                        .font(.caption2)
+                                    if isUpdating {
+                                        ProgressView()
+                                            .scaleEffect(0.65)
+                                    } else {
+                                        Image(systemName: isPaused ? "bell.slash.fill" : "bell.fill")
+                                            .font(.caption2)
+                                    }
                                     Text(item.shortLabel)
                                         .font(.caption.weight(.bold))
                                 }
@@ -318,6 +392,7 @@ struct SubscriptionsTabView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .disabled(isUpdating)
                     }
                 }
             }
@@ -330,14 +405,19 @@ struct SubscriptionsTabView: View {
                     Text("我的盯场规则")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(palette.textPrimary)
-                    Text("\(items.count) / \(maxCount)")
+                    Text("\(eligibleCount) / \(maxCount)")
                         .font(.caption.weight(.bold).monospacedDigit())
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(palette.accentSoft, in: Capsule())
                         .foregroundStyle(palette.accent)
+                    if items.count > eligibleCount {
+                        Text("共 \(items.count) 条")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(palette.textTertiary)
+                    }
                     Spacer()
-                    if !store.isPro && items.count >= maxCount {
+                    if !store.isPro && eligibleCount >= maxCount {
                         Button("升级解锁 20 条") {
                             store.showingPaywall = true
                         }
@@ -390,10 +470,8 @@ struct SubscriptionsTabView: View {
                     VStack(spacing: 10) {
                         ForEach(store.alertHistory) { alert in
                             Button {
-                                if let venue = store.bootstrap?.venues.first(where: { $0.id == alert.venueId }) {
-                                    store.selectedVenue = venue
-                                    store.selectedTab = .courts
-                                }
+                                Haptics.light()
+                                store.openVenue(venueID: alert.venueId, bookingDate: alert.bookingDate)
                             } label: {
                                 HStack(alignment: .top, spacing: 12) {
                                     Image(systemName: "bolt.fill")
@@ -409,16 +487,14 @@ struct SubscriptionsTabView: View {
                                                 .foregroundStyle(palette.textPrimary)
                                                 .lineLimit(1)
                                             Spacer()
-                                            Text(TimestampFormatter.relativeInspectionLabel(from: alert.submittedAt))
+                                            Text(TimestampFormatter.relativePushLabel(from: alert.submittedAt))
                                                 .font(.caption2)
                                                 .foregroundStyle(palette.textTertiary)
                                         }
-                                        if !alert.body.isEmpty {
-                                            Text(alert.body)
-                                                .font(.caption)
-                                                .foregroundStyle(palette.textSecondary)
-                                                .multilineTextAlignment(.leading)
-                                        }
+                                        Text(alert.body.isEmpty ? "打球日 \(alert.bookingDate) · 轻点查看最新空场" : alert.body)
+                                            .font(.caption)
+                                            .foregroundStyle(palette.textSecondary)
+                                            .multilineTextAlignment(.leading)
                                     }
                                 }
                                 .padding(13)
@@ -433,7 +509,12 @@ struct SubscriptionsTabView: View {
     }
 
     private func ruleCard(item: IosSubscriptionItem, palette: ThemePalette) -> some View {
-        let isRunning = item.active && !item.pausedByDowngrade
+        let isRunning = item.active && item.eligible
+        let statusBadge: String = {
+            if item.pausedByDowngrade { return "降级暂停" }
+            if !item.eligible { return "已过期" }
+            return item.autoRenew ? "长期有效" : "\(item.durationDays)天"
+        }()
         let daySet = Set(item.weekdays)
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -446,17 +527,17 @@ struct SubscriptionsTabView: View {
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
 
-                        Text(item.pausedByDowngrade ? "降级暂停" : (item.autoRenew ? "长期有效" : "\(item.durationDays)天"))
+                        Text(statusBadge)
                             .font(.caption2.weight(.bold))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(
-                                item.pausedByDowngrade ? palette.warningSoft : palette.openSlotSoft,
+                                isRunning ? palette.openSlotSoft : palette.warningSoft,
                                 in: Capsule()
                             )
-                            .foregroundStyle(item.pausedByDowngrade ? palette.warning : palette.openSlot)
+                            .foregroundStyle(isRunning ? palette.openSlot : palette.warning)
                     }
 
                     Text(item.venueNames.joined(separator: " · "))

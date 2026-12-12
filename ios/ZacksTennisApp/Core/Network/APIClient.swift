@@ -69,14 +69,48 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
     }
 
     func fetchBootstrap() async throws -> IosBootstrapResponse {
-        try await send(method: "GET", path: "api/ios/bootstrap", authMode: .optional)
+        let existingSession = await authCoordinator?.currentSession()
+        let response: IosBootstrapResponse = try await send(
+            method: "GET",
+            pathComponents: ["api", "ios", "bootstrap"],
+            authMode: .optional
+        )
+        // Defense in depth: if a server returned 200 guest while we still hold a local session,
+        // coordinate one refresh (if token unchanged) and retry before accepting guest state.
+        if !response.identity.authenticated,
+           let coordinator = authCoordinator,
+           let currentSession = await coordinator.currentSession() {
+            if let staleSession = existingSession,
+               currentSession.accessToken == staleSession.accessToken {
+                do {
+                    _ = try await coordinator.refreshIfNeeded(
+                        failingAccessToken: staleSession.accessToken,
+                        shouldClearSessionOnError: Self.isUnauthorizedError
+                    ) { current in
+                        try await self.performRawRefresh(current: current)
+                    }
+                } catch {
+                    if Self.isUnauthorizedError(error) || (error as? AuthCoordinatorError) == .unauthenticated {
+                        return response
+                    }
+                    throw error
+                }
+            }
+            return try await send(
+                method: "GET",
+                pathComponents: ["api", "ios", "bootstrap"],
+                authMode: .optional
+            )
+        }
+        return response
     }
 
     func fetchVenueSlots(venueID: String) async throws -> VenueSlotsResponse {
-        guard let encoded = venueID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
-            throw APIError.invalidURL
-        }
-        return try await send(method: "GET", path: "api/ios/venues/\(encoded)/slots", authMode: .none)
+        try await send(
+            method: "GET",
+            pathComponents: ["api", "ios", "venues", venueID, "slots"],
+            authMode: .none
+        )
     }
 
     func signInWithApple(
@@ -182,12 +216,9 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
     }
 
     func deleteSubscription(id: String) async throws {
-        guard let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
-            throw APIError.invalidURL
-        }
         let _: EmptyResponse = try await send(
             method: "DELETE",
-            path: "api/ios/subscriptions/\(encoded)",
+            pathComponents: ["api", "ios", "subscriptions", id],
             authMode: .required
         )
     }
@@ -232,7 +263,16 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
         path: String,
         authMode: AuthMode
     ) async throws -> T {
-        try await execute(method: method, path: path, encodedBody: nil, authMode: authMode)
+        let components = path.split(separator: "/").map(String.init)
+        return try await execute(method: method, pathComponents: components, encodedBody: nil, authMode: authMode)
+    }
+
+    private func send<T: Decodable>(
+        method: String,
+        pathComponents: [String],
+        authMode: AuthMode
+    ) async throws -> T {
+        try await execute(method: method, pathComponents: pathComponents, encodedBody: nil, authMode: authMode)
     }
 
     private func send<T: Decodable, B: Encodable>(
@@ -242,12 +282,22 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
         authMode: AuthMode
     ) async throws -> T {
         let encoded = try JSONEncoder().encode(body)
-        return try await execute(method: method, path: path, encodedBody: encoded, authMode: authMode)
+        let components = path.split(separator: "/").map(String.init)
+        return try await execute(method: method, pathComponents: components, encodedBody: encoded, authMode: authMode)
+    }
+
+    private static func isUnauthorizedError(_ error: Error) -> Bool {
+        if let apiError = error as? APIError,
+           case .serverError(let code, _) = apiError,
+           code == 401 {
+            return true
+        }
+        return false
     }
 
     private func execute<T: Decodable>(
         method: String,
-        path: String,
+        pathComponents: [String],
         encodedBody: Data?,
         authMode: AuthMode,
         allowRefreshRetry: Bool = true
@@ -262,7 +312,9 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
             throw APIError.serverError(statusCode: 401, message: "请先通过 Apple 账号登录")
         }
 
-        let endpoint = baseURL.appending(path: path)
+        let endpoint = pathComponents.reduce(baseURL) { url, component in
+            url.appending(component: component)
+        }
         var request = URLRequest(url: endpoint)
         request.httpMethod = method
         request.timeoutInterval = 15
@@ -279,6 +331,10 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
         } catch {
             throw APIError.networkUnavailable("无法连接场馆服务，请稍后下拉重试。")
         }
@@ -292,21 +348,24 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
            let coordinator = authCoordinator,
            let failingToken = sessionSnapshot?.accessToken {
             do {
-                _ = try await coordinator.refreshIfNeeded(failingAccessToken: failingToken) { current in
+                _ = try await coordinator.refreshIfNeeded(
+                    failingAccessToken: failingToken,
+                    shouldClearSessionOnError: Self.isUnauthorizedError
+                ) { current in
                     try await self.performRawRefresh(current: current)
                 }
                 return try await execute(
                     method: method,
-                    path: path,
+                    pathComponents: pathComponents,
                     encodedBody: encodedBody,
                     authMode: authMode,
                     allowRefreshRetry: false
                 )
             } catch {
-                if authMode == .optional {
+                if authMode == .optional && (Self.isUnauthorizedError(error) || (error as? AuthCoordinatorError) == .unauthenticated) {
                     return try await execute(
                         method: method,
-                        path: path,
+                        pathComponents: pathComponents,
                         encodedBody: encodedBody,
                         authMode: .none,
                         allowRefreshRetry: false

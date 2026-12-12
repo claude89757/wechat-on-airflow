@@ -7,6 +7,7 @@ DEVELOPMENT_TEAM = A2YR8HBQKY
 APP_BUNDLE_ID = com.zacks.tennisalerts
 WIDGET_BUNDLE_ID = $(APP_BUNDLE_ID).widgets
 APP_GROUP_ID = group.$(APP_BUNDLE_ID)
+KEYCHAIN_ACCESS_GROUP = $(DEVELOPMENT_TEAM).$(APP_BUNDLE_ID).shared
 
 // Legal pages hosted on the main site (Privacy Policy / Terms / Support).
 LEGAL_BASE_URL = https:/$()/courts.zacks.vision

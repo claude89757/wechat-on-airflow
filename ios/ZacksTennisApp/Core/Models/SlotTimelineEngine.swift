@@ -140,7 +140,8 @@ struct CourtTimeBlock: Equatable, Sendable, Identifiable {
     var timelineWidthFraction: Double {
         let clampedStart = min(max(startMinutes, 7 * 60), 23 * 60)
         let clampedEnd = min(max(endMinutes, 7 * 60), 23 * 60)
-        return max(0.03, Double(max(0, clampedEnd - clampedStart)) / Double(16 * 60))
+        guard clampedEnd > clampedStart else { return 0 }
+        return max(0.03, Double(clampedEnd - clampedStart) / Double(16 * 60))
     }
 
     static func formatMinutes(_ minutes: Int) -> String {
@@ -192,7 +193,8 @@ enum SlotTimelineEngine {
               let hour = Int(parts[0]),
               let minute = Int(parts[1]),
               (0 ... 24).contains(hour),
-              (0 ..< 60).contains(minute) else {
+              (0 ..< 60).contains(minute),
+              !(hour == 24 && minute > 0) else {
             return nil
         }
         return hour * 60 + minute

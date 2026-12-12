@@ -53,6 +53,8 @@ def _ios_schema_current(connection: Connection) -> bool:
 
 
 def _apply_ios_schema(connection: Connection) -> None:
+    connection.execute(text("SET LOCAL lock_timeout = '5s'"))
+    connection.execute(text("SET LOCAL statement_timeout = '60s'"))
     for statement in IOS_SCHEMA_STATEMENTS:
         connection.execute(text(statement))
     now = utc_now()

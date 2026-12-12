@@ -158,6 +158,9 @@ final class BootstrapContractTests: XCTestCase {
         let decoded = try JSONDecoder().decode(IosBootstrapResponse.self, from: Data(Self.sampleBootstrapJSON.utf8))
         cache.saveBootstrap(decoded)
         XCTAssertEqual(cache.loadBootstrap(), decoded)
+
+        cache.clear()
+        XCTAssertNil(cache.loadBootstrap())
     }
 
     func testAppConfigNormalizesURLAndRejectsInvalidSchemes() {
@@ -202,6 +205,116 @@ final class BootstrapContractTests: XCTestCase {
         XCTAssertTrue(store.isShowingCachedSnapshot)
         XCTAssertEqual(store.bootstrap?.venues.count, 2)
     }
+
+    @MainActor
+    func testAppStoreLogoutClearsProStateCacheAndStripsIdentity() async throws {
+        let base = try JSONDecoder().decode(IosBootstrapResponse.self, from: Data(Self.sampleBootstrapJSON.utf8))
+        let proBootstrap = IosBootstrapResponse(
+            generatedAt: base.generatedAt,
+            service: base.service,
+            inspectionWindow: base.inspectionWindow,
+            lulu: base.lulu,
+            metrics: base.metrics,
+            tierPolicy: base.tierPolicy,
+            subscriptionCatalog: base.subscriptionCatalog,
+            identity: IdentitySummary(
+                authenticated: true,
+                userId: "user-pro-1",
+                shortId: "PRO01",
+                tier: "pro",
+                activeSubscriptions: 3,
+                pushesToday: 12,
+                preferences: .defaultValue,
+                entitlement: EntitlementSummary(
+                    tier: "pro",
+                    active: true,
+                    source: "apple_iap",
+                    productId: "com.zacks.tennisalerts.pro.yearly",
+                    expiresAt: "2027-12-11T00:00:00Z",
+                    autoRenewStatus: true
+                )
+            ),
+            venues: base.venues
+        )
+        let cache = InMemorySnapshotStore(initial: proBootstrap)
+        let sessionStore = TestSessionStore(
+            session: StoredAuthSession(
+                accessToken: "acc-1",
+                refreshToken: "ref-1",
+                userId: "user-pro-1",
+                deviceId: "11111111-1111-4111-8111-111111111111"
+            )
+        )
+        // Simulate offline logout so refresh fails — Pro state & cache must still be cleared!
+        let offlineAPI = StubTennisAPIClient(bootstrapResult: .failure(APIError.networkUnavailable("offline")))
+        let store = AppStore(
+            config: AppConfig(
+                apiBaseURL: URL(string: "https://courts.zacks.vision")!,
+                appGroupID: "group.com.zacks.tennisalerts.test",
+                legalBaseURL: URL(string: "https://courts.zacks.vision")!,
+                appVersion: "1.0.0",
+                buildNumber: "3"
+            ),
+            apiClient: offlineAPI,
+            snapshotCache: cache,
+            sessionStore: sessionStore
+        )
+
+        XCTAssertTrue(store.isAuthenticated)
+        XCTAssertTrue(store.isPro)
+        XCTAssertEqual(store.latestVenueInspectionAt, "2026-12-11T05:59:00+00:00")
+
+        await store.signOutCurrentDevice()
+
+        XCTAssertFalse(store.isAuthenticated)
+        XCTAssertFalse(store.isPro)
+        XCTAssertNil(cache.loadBootstrap())
+        XCTAssertNil(sessionStore.loadSession())
+        XCTAssertEqual(store.bootstrap?.identity.authenticated, false)
+        XCTAssertEqual(store.bootstrap?.identity.tier, "free")
+    }
+
+    @MainActor
+    func testAppStoreMidnightRolloverAndEqualQuietHoursGuard() async throws {
+        let decoded = try JSONDecoder().decode(IosBootstrapResponse.self, from: Data(Self.sampleBootstrapJSON.utf8))
+        let store = AppStore(
+            config: AppConfig(
+                apiBaseURL: URL(string: "https://courts.zacks.vision")!,
+                appGroupID: "group.com.zacks.tennisalerts.test",
+                legalBaseURL: URL(string: "https://courts.zacks.vision")!,
+                appVersion: "1.0.0",
+                buildNumber: "3"
+            ),
+            apiClient: StubTennisAPIClient(bootstrapResult: .success(decoded)),
+            snapshotCache: InMemorySnapshotStore(initial: decoded),
+            sessionStore: TestSessionStore(session: nil)
+        )
+
+        store.selectedDateISO = "2026-12-10"
+        let dec12Shanghai = TimestampFormatter.parseISO8601("2026-12-12T01:00:00+08:00")!
+        store.rollSelectedDateForwardIfNeeded(now: dec12Shanghai)
+        XCTAssertEqual(store.selectedDateISO, "2026-12-12")
+
+        var invalidPrefs = UserPreferences.defaultValue
+        invalidPrefs.quietHoursStart = 23
+        invalidPrefs.quietHoursEnd = 23
+        await store.savePreferences(invalidPrefs)
+        XCTAssertNotNil(store.errorMessage)
+        XCTAssertNil(store.preferences.quietHoursStart)
+    }
+}
+
+private final class TestSessionStore: SessionStoring, @unchecked Sendable {
+    private var session: StoredAuthSession?
+
+    init(session: StoredAuthSession?) {
+        self.session = session
+    }
+
+    func loadSession() -> StoredAuthSession? { session }
+    func saveSession(_ session: StoredAuthSession) { self.session = session }
+    func clearSession() { self.session = nil }
+    func loadOrCreateDeviceID() -> String { "11111111-1111-4111-8111-111111111111" }
 }
 
 private final class InMemorySnapshotStore: SnapshotStoring, @unchecked Sendable {
@@ -217,6 +330,10 @@ private final class InMemorySnapshotStore: SnapshotStoring, @unchecked Sendable 
 
     func saveBootstrap(_ payload: IosBootstrapResponse) {
         stored = payload
+    }
+
+    func clear() {
+        stored = nil
     }
 }
 

@@ -36,12 +36,14 @@ from wechat_airflow.ios_core.auth_service import (
 from wechat_airflow.ios_core.matching import enqueue_ios_pushes
 from wechat_airflow.ios_core.push_worker import (
     aggregate_court_alert_rows,
+    is_indoor_court_row,
     is_within_quiet_hours,
     next_quiet_hours_end,
     run_push_cycle,
 )
 from wechat_airflow.ios_core.settings import IosSettings
 from wechat_airflow.ios_core.subscriptions_service import (
+    _format_alert_history_entry,
     create_subscription,
     enqueue_self_test_push,
     register_push_device,
@@ -147,6 +149,71 @@ def test_aggregate_court_alert_rows_merges_single_and_multi_venue_slots() -> Non
     assert "等共 4 个空位" in body2
     assert collapse_id2 == "court:2026-12-12:multi"
 
+    # Overlapping subscriptions matching the same event_key must deduplicate in push body.
+    dup_rows = [
+        {**single_rows[0], "event_key": "szw:2026-12-12:1号场:19:00-20:00"},
+        {**single_rows[0], "event_key": "szw:2026-12-12:1号场:19:00-20:00"},
+    ]
+    _, dup_body, _, _, _, _ = aggregate_court_alert_rows(dup_rows)
+    assert dup_body.count("19:00-20:00 1号场") == 1
+
+    # Indoor / covered courts bypass rain suppression; outdoor courts (even at multi-surface clubs) do not.
+    assert (
+        is_indoor_court_row({"venue_id": "dsh", "payload_json": {"courtName": "2号风雨场"}}) is True
+    )
+    assert (
+        is_indoor_court_row({"venue_id": "fsb", "payload_json": {"courtName": "1号气膜室内场"}})
+        is True
+    )
+    assert (
+        is_indoor_court_row({"venue_id": "fsb", "payload_json": {"courtName": "1号室外场"}})
+        is False
+    )
+    assert (
+        is_indoor_court_row({"venue_id": "dsh", "payload_json": {"courtName": "网球场4"}}) is False
+    )
+
+    # Alert history synthesizes readable title/body for both single-venue and multi-venue batches.
+    hist_title, hist_body = _format_alert_history_entry(
+        "dsh",
+        "2026-12-12",
+        [
+            {
+                "venueId": "dsh",
+                "venueName": "大沙河国际网球中心",
+                "courtName": "2号风雨场",
+                "startTime": "19:00",
+                "endTime": "20:00",
+            }
+        ],
+    )
+    assert hist_title == "大沙河国际网球中心 · 12-12 有空场"
+    assert "19:00-20:00 2号风雨场" in hist_body
+
+    multi_title, multi_body = _format_alert_history_entry(
+        "dsh",
+        "2026-12-12",
+        [
+            {
+                "venueId": "dsh",
+                "venueName": "大沙河",
+                "courtName": "2号风雨场",
+                "startTime": "19:00",
+                "endTime": "20:00",
+            },
+            {
+                "venueId": "szw",
+                "venueName": "深圳湾",
+                "courtName": "1号场",
+                "startTime": "20:00",
+                "endTime": "21:00",
+            },
+        ],
+    )
+    assert multi_title == "大沙河等 2 家球场 · 12-12 有空场"
+    assert "大沙河 19:00-20:00 2号风雨场" in multi_body
+    assert "深圳湾 20:00-21:00 1号场" in multi_body
+
 
 def test_apns_payload_headers_response_classification_and_token_cache() -> None:
     pro_payload = build_apns_payload(
@@ -187,6 +254,30 @@ def test_apns_payload_headers_response_classification_and_token_cache() -> None:
 
     ok = _parse_curl_http_output("HTTP/2 200 \r\napns-id: 1111-2222\r\n\r\n")
     assert ok.status_code == 200 and ok.apns_id == "1111-2222" and not ok.uncertain
+
+    # Proxy CONNECT and HTTP 100 interim headers must not shadow the real APNs status.
+    proxy_gone = _parse_curl_http_output(
+        'HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 410 \r\n\r\n{"reason":"Unregistered"}'
+    )
+    assert proxy_gone.status_code == 410 and proxy_gone.invalid_token is True
+
+    continue_ok = _parse_curl_http_output(
+        "HTTP/2 100 \r\n\r\nHTTP/2 200 \r\napns-id: 3333-4444\r\n\r\n"
+    )
+    assert continue_ok.status_code == 200 and continue_ok.apns_id == "3333-4444"
+
+    # Collapse IDs must respect Apple's 64-byte UTF-8 ceiling and strip CRLF control chars.
+    sanitized_headers = build_apns_headers(
+        bundle_id="com.zacks.tennisalerts\r\nInjected: bad",
+        bearer_jwt="jwt.token\nline2",
+        collapse_id="深圳网球" * 20,
+        expiration_epoch=1797000000,
+    )
+    assert (
+        "\r" not in sanitized_headers["apns-topic"] and "\n" not in sanitized_headers["apns-topic"]
+    )
+    assert "\n" not in sanitized_headers["authorization"]
+    assert len(sanitized_headers["apns-collapse-id"].encode("utf-8")) <= 64
 
     gone = classify_apns_http_response(410, None, '{"reason":"Unregistered"}')
     assert gone.invalid_token is True and gone.retryable is False
@@ -356,6 +447,22 @@ def test_m2_end_to_end_lifecycle_on_real_postgres(monkeypatch: pytest.MonkeyPatc
             )
             assert grace_ok["accessToken"]
 
+            # Cross-device hijacking attempt must fail with 403.
+            other_device = str(uuid.uuid4())
+            with pytest.raises(Exception) as hijack_err:
+                register_push_device(
+                    conn,
+                    user_id=user_id,
+                    device_id=device_id,
+                    payload={
+                        "deviceId": other_device,
+                        "apnsToken": "b" * 64,
+                        "apnsEnvironment": "sandbox",
+                    },
+                    now=now,
+                )
+            assert "不匹配" in str(hijack_err.value)
+
             # 2. Register APNs device + create 2 Free subscriptions + reject 3rd.
             register_push_device(
                 conn,
@@ -452,11 +559,21 @@ def test_m2_end_to_end_lifecycle_on_real_postgres(monkeypatch: pytest.MonkeyPatc
                     "UPDATE zacks_ios.runtime_control SET push_enabled = true WHERE singleton = true"
                 )
             )
-            # Pause tomorrow, verify pending court_alert cancelled; then resume.
+            # Pause tomorrow, verify pending court_alert cancelled; then resume and re-enqueue!
             pause_res = update_date_pauses(
                 conn, user_id=user_id, action="pause", raw_dates=[tomorrow.isoformat()], now=now
             )
             assert tomorrow.isoformat() in pause_res["changedDates"]
+            resume_res = update_date_pauses(
+                conn, user_id=user_id, action="resume", raw_dates=[tomorrow.isoformat()], now=now
+            )
+            assert tomorrow.isoformat() in resume_res["changedDates"]
+            re_enqueued = enqueue_ios_pushes(conn, obs, now + timedelta(seconds=2))
+            assert re_enqueued == 1
+            # Re-pause so step 5 still tests self-test push cleanly.
+            update_date_pauses(
+                conn, user_id=user_id, action="pause", raw_dates=[tomorrow.isoformat()], now=now
+            )
             _ = rotated
 
         # 5. Push worker delivers self-test push cleanly via mock transport.

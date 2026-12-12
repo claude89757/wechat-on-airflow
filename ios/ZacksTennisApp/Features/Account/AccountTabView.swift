@@ -26,12 +26,6 @@ struct AccountTabView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     headerBar(palette: palette)
 
-                    if let error = store.errorMessage {
-                        FloatingToastView(message: error, isError: true, palette: palette) {
-                            withAnimation { store.errorMessage = nil }
-                        }
-                    }
-
                     identityAndProCard(palette: palette)
 
                     GrandSlamThemePickerSection(themeManager: themeManager, palette: palette)
@@ -54,7 +48,7 @@ struct AccountTabView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
-                .padding(.bottom, 76)
+                .padding(.bottom, 96)
             }
             .background(palette.canvas.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
@@ -66,8 +60,11 @@ struct AccountTabView: View {
             }
             .manageSubscriptionsSheet(isPresented: $showingManageSubscriptions)
             .offerCodeRedemption(isPresented: $showingOfferCodeSheet) { result in
-                if case .success = result {
-                    Task { _ = try? await store.restoreProPurchases() }
+                switch result {
+                case .success:
+                    Task { await runRestoreFromAccount() }
+                case .failure(let error):
+                    store.errorMessage = "优惠码兑换未完成：\(error.localizedDescription)"
                 }
             }
             .alert("删除账号前请先检查自动续费", isPresented: $showingActiveSubWarning) {
@@ -77,7 +74,10 @@ struct AccountTabView: View {
                     }
                 }
                 Button("仍要继续删除账号", role: .destructive) {
-                    showingDeleteConfirm = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(350))
+                        showingDeleteConfirm = true
+                    }
                 }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -169,7 +169,7 @@ struct AccountTabView: View {
                         proActionPill("管理订阅") { showingManageSubscriptions = true }
                         proActionPill("兑换优惠码") { showingOfferCodeSheet = true }
                         proActionPill("恢复购买") {
-                            Task { _ = try? await store.restoreProPurchases() }
+                            Task { await runRestoreFromAccount() }
                         }
                     }
                 } else {
@@ -201,7 +201,7 @@ struct AccountTabView: View {
 
                     HStack(spacing: 14) {
                         Button("恢复购买") {
-                            Task { _ = try? await store.restoreProPurchases() }
+                            Task { await runRestoreFromAccount() }
                         }
                         Button("兑换苹果优惠码") {
                             showingOfferCodeSheet = true
@@ -224,7 +224,12 @@ struct AccountTabView: View {
                     }
                 }
 
-                AppleSignInCard(store: store, palette: palette, compact: true)
+                AppleSignInCard(
+                    store: store,
+                    palette: palette,
+                    compact: true,
+                    forceLightButton: true
+                )
 
                 Button {
                     Haptics.light()
@@ -405,17 +410,29 @@ struct AccountTabView: View {
                         .foregroundStyle(palette.textTertiary)
                 }
                 Spacer()
-                Toggle("", isOn: Binding(
-                    get: { store.preferences.timeSensitiveEnabled },
-                    set: { newValue in
-                        var updated = store.preferences
-                        updated.timeSensitiveEnabled = newValue
-                        Task { await store.savePreferences(updated) }
+                if store.isPro {
+                    Toggle("", isOn: Binding(
+                        get: { store.preferences.timeSensitiveEnabled },
+                        set: { newValue in
+                            var updated = store.preferences
+                            updated.timeSensitiveEnabled = newValue
+                            Task { await store.savePreferences(updated) }
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(palette.accent)
+                } else {
+                    Button("升级解锁") {
+                        Haptics.light()
+                        store.showingPaywall = true
                     }
-                ))
-                .labelsHidden()
-                .tint(palette.accent)
-                .disabled(!store.isPro)
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(palette.accentSoft, in: Capsule())
+                    .foregroundStyle(palette.accent)
+                    .buttonStyle(.plain)
+                }
             }
 
             Divider().overlay(palette.border)
@@ -452,11 +469,13 @@ struct AccountTabView: View {
                         quietHourMenu(
                             label: "开始",
                             selectedHour: $quietStartHour,
+                            disallowedHour: quietEndHour,
                             palette: palette
                         )
                         quietHourMenu(
                             label: "结束",
                             selectedHour: $quietEndHour,
+                            disallowedHour: quietStartHour,
                             palette: palette
                         )
                     }
@@ -588,6 +607,7 @@ struct AccountTabView: View {
     private func quietHourMenu(
         label: String,
         selectedHour: Binding<Int>,
+        disallowedHour: Int,
         palette: ThemePalette
     ) -> some View {
         Menu {
@@ -604,6 +624,7 @@ struct AccountTabView: View {
                         Text(formatted)
                     }
                 }
+                .disabled(hour == disallowedHour)
             }
         } label: {
             HStack(spacing: 6) {
@@ -629,6 +650,17 @@ struct AccountTabView: View {
         }
     }
 
+    private func runRestoreFromAccount() async {
+        do {
+            let restored = try await store.restoreProPurchases()
+            if !restored {
+                store.statusBanner = "未检测到当前 Apple ID 下有效的 Zacks Pro 订阅"
+            }
+        } catch {
+            store.errorMessage = error.localizedDescription
+        }
+    }
+
     private func updateSoundPreference(_ sound: String) {
         Haptics.light()
         var updated = store.preferences
@@ -646,6 +678,10 @@ struct AccountTabView: View {
 
     private func persistQuietHours() {
         guard quietHoursEnabled else { return }
+        if quietStartHour == quietEndHour {
+            store.errorMessage = "勿扰开始时间与结束时间不能相同。"
+            return
+        }
         var updated = store.preferences
         updated.quietHoursStart = quietStartHour
         updated.quietHoursEnd = quietEndHour

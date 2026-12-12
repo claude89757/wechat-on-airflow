@@ -244,6 +244,8 @@ services:
     <<: *airflow-common
     profiles: [ios]
     command: python -m wechat_airflow.ios_core.push_worker
+    mem_limit: 384m
+    memswap_limit: 512m
     depends_on:
       postgresql:
         condition: service_healthy

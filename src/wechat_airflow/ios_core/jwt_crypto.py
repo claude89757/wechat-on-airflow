@@ -46,7 +46,10 @@ def decode_unverified_jwt(token: str) -> tuple[dict[str, Any], dict[str, Any], b
         raise JwtError("invalid JWT JSON encoding") from exc
     if not isinstance(header, dict) or not isinstance(payload, dict):
         raise JwtError("JWT header and payload must be JSON objects")
-    signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+    try:
+        signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise JwtError("malformed JWT structure") from exc
     return header, payload, signature, signing_input
 
 
@@ -170,11 +173,14 @@ def verify_rs256_jwk(
         raise JwtError("invalid Apple identity token audience")
     if not payload.get("sub") or not isinstance(payload["sub"], str):
         raise JwtError("missing Apple subject claim")
+    token_nonce = payload.get("nonce")
     if expected_raw_nonce is not None:
         expected_hash = hashlib.sha256(expected_raw_nonce.encode("utf-8")).hexdigest()
-        actual_nonce = str(payload.get("nonce") or "")
+        actual_nonce = str(token_nonce or "")
         if not hmac.compare_digest(actual_nonce, expected_hash):
             raise JwtError("Apple identity token nonce mismatch")
+    elif isinstance(token_nonce, str) and token_nonce.strip():
+        raise JwtError("Apple identity token requires rawNonce")
     return payload
 
 

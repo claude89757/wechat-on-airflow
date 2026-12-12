@@ -204,8 +204,127 @@ def test_ios_venue_slots_endpoint_returns_single_venue_and_rejects_retired_or_un
 def test_ios_healthz_reports_schema_and_push_switch(ios_client: TestClient) -> None:
     response = ios_client.get("/zacks-api/api/ios/healthz", headers=EDGE_HEADERS)
     assert response.status_code == 200
+    assert response.headers.get("cache-control") == "no-store"
+    assert response.headers.get("vary") == "Authorization"
     payload = response.json()
     assert payload["ok"] is True
     assert payload["service"] == "zacks-ios-api"
     assert payload["schemaReady"] is True
     assert payload["pushEnabled"] is False
+    assert payload["deploymentCommit"] == "a" * 40
+
+
+def test_ios_bootstrap_returns_401_for_expired_bearer_so_client_refreshes(
+    ios_client: TestClient,
+) -> None:
+    from wechat_airflow.ios_core.jwt_crypto import sign_hs256
+    from wechat_airflow.ios_core.settings import load_ios_settings
+
+    settings = load_ios_settings()
+    expired_token = sign_hs256(
+        {
+            "sub": "user-1",
+            "did": "11111111-1111-4111-8111-111111111111",
+            "typ": "ios_access",
+            "exp": 1000,
+        },
+        settings.access_jwt_secret,
+    )
+    response = ios_client.get(
+        "/zacks-api/api/ios/bootstrap",
+        headers={**EDGE_HEADERS, "Authorization": f"Bearer {expired_token}"},
+    )
+    assert response.status_code == 401
+    assert response.headers.get("cache-control") == "no-store"
+    assert "error" in response.json()
+
+    malformed = ios_client.get(
+        "/zacks-api/api/ios/bootstrap",
+        headers={**EDGE_HEADERS, "Authorization": "bearer not-a-jwt"},
+    )
+    assert malformed.status_code == 401
+
+    # Validation errors return {"error": ...} instead of raw FastAPI {"detail": [...]}.
+    bad_body = ios_client.post(
+        "/zacks-api/api/ios/auth/apple",
+        headers=EDGE_HEADERS,
+        json={},
+    )
+    assert bad_body.status_code == 422
+    assert "error" in bad_body.json()
+
+
+def test_patch_preferences_preserves_partial_patch_and_clears_full_struct_without_quiet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Backward-compat: Build 3 sends full struct omitting nil quiet hours; single-field patch preserves."""
+    from datetime import UTC, datetime
+
+    from wechat_airflow.ios_core.subscriptions_service import update_preferences
+
+    class _FakeResult:
+        def __init__(self, row: dict[str, object] | None = None) -> None:
+            self._row = row
+
+        def mappings(self) -> _FakeResult:
+            return self
+
+        def first(self) -> dict[str, object] | None:
+            return self._row
+
+    class _FakeConn:
+        def __init__(self) -> None:
+            self.existing: dict[str, object] = {
+                "quiet_hours_start": 23,
+                "quiet_hours_end": 7,
+                "weather_gate_enabled": True,
+                "sound_preference": "tennis_pop",
+                "time_sensitive_enabled": True,
+            }
+            self.last_params: dict[str, object] = {}
+
+        def execute(self, statement: object, params: dict[str, object]) -> _FakeResult:
+            sql = str(statement)
+            if "SELECT quiet_hours_start" in sql:
+                return _FakeResult(self.existing)
+            self.last_params = dict(params)
+            self.existing.update(
+                {
+                    "quiet_hours_start": params["quiet_start"],
+                    "quiet_hours_end": params["quiet_end"],
+                    "weather_gate_enabled": params["weather_gate"],
+                    "sound_preference": params["sound"],
+                    "time_sensitive_enabled": params["time_sensitive"],
+                }
+            )
+            return _FakeResult()
+
+    now = datetime(2026, 12, 12, 6, 0, tzinfo=UTC)
+    conn = _FakeConn()
+
+    # 1. Partial single-field PATCH preserves quietHoursStart/End (23..7).
+    partial = update_preferences(
+        conn,  # type: ignore[arg-type]
+        user_id="user-1",
+        payload={"weatherGateEnabled": False},
+        now=now,
+        provided_fields={"weatherGateEnabled"},
+    )
+    assert partial["quietHoursStart"] == 23
+    assert partial["quietHoursEnd"] == 7
+    assert partial["weatherGateEnabled"] is False
+
+    # 2. Legacy full-struct PATCH omitting nil quiet hours clears quietHoursStart/End to None.
+    cleared = update_preferences(
+        conn,  # type: ignore[arg-type]
+        user_id="user-1",
+        payload={
+            "weatherGateEnabled": True,
+            "soundPreference": "tennis_pop",
+            "timeSensitiveEnabled": True,
+        },
+        now=now,
+        provided_fields={"weatherGateEnabled", "soundPreference", "timeSensitiveEnabled"},
+    )
+    assert cleared["quietHoursStart"] is None
+    assert cleared["quietHoursEnd"] is None

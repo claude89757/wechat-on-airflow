@@ -226,6 +226,15 @@ IOS_SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
         WHERE status IN ('pending', 'retry', 'processing')
     """,
     """
+    CREATE INDEX IF NOT EXISTS ios_push_outbox_dispatching_idx
+        ON zacks_ios.push_outbox(lease_until)
+        WHERE status = 'dispatching'
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ios_push_outbox_user_history_idx
+        ON zacks_ios.push_outbox(user_id, kind, status, created_at DESC)
+    """,
+    """
     CREATE TABLE IF NOT EXISTS zacks_ios.push_daily_claims (
         user_id text NOT NULL,
         shanghai_day date NOT NULL,

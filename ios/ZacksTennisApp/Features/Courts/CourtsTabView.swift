@@ -18,12 +18,6 @@ struct CourtsTabView: View {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     headerBar(palette: palette)
 
-                    if let error = store.errorMessage {
-                        FloatingToastView(message: error, isError: true, palette: palette) {
-                            withAnimation { store.errorMessage = nil }
-                        }
-                    }
-
                     heroSummaryCard(palette: palette)
                     dateSelectorStrip(palette: palette)
                     searchBar(palette: palette)
@@ -61,7 +55,7 @@ struct CourtsTabView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
-                .padding(.bottom, 64)
+                .padding(.bottom, 84)
             }
             .background(palette.canvas.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
@@ -69,12 +63,15 @@ struct CourtsTabView: View {
             .refreshable {
                 await store.refresh()
             }
-            .sheet(item: $store.selectedVenue) { venue in
+            .sheet(
+                item: $store.selectedVenue,
+                onDismiss: { store.handleVenueSheetDismissed() }
+            ) { venue in
                 VenueDetailSheet(
                     venue: venue,
                     store: store,
                     themeManager: themeManager,
-                    initialDateISO: store.selectedDateISO
+                    initialDateISO: store.selectedVenueInitialDateISO ?? store.selectedDateISO
                 )
                 .preferredColorScheme(themeManager.appearance.preferredColorScheme)
             }
@@ -141,7 +138,7 @@ struct CourtsTabView: View {
         let totalBlocks = store.selectedDayTotalBlocksCount
         let venuesOpen = store.selectedDayVenuesWithSlotsCount
         let totalVenues = store.bootstrap?.venues.count ?? 0
-        let latestSync = TimestampFormatter.relativeInspectionLabel(from: store.bootstrap?.generatedAt)
+        let latestSync = TimestampFormatter.relativeInspectionLabel(from: store.latestVenueInspectionAt)
 
         let isOffHours = store.bootstrap?.inspectionWindow.isOffHours == true
         let isOvernightPaused = isOffHours && totalBlocks == 0
@@ -465,137 +462,144 @@ struct CourtsTabView: View {
         let snap = store.daySnapshot(for: venue)
         let isFavorite = store.favoriteVenueIDs.contains(venue.id)
 
-        return Button {
-            Haptics.light()
-            store.selectedVenue = venue
-            Task { await store.refreshVenueDetail(venueID: venue.id) }
-        } label: {
-            VStack(alignment: .leading, spacing: 12) {
-                // Top row: Pin + Name + Badges + Quick Bell
-                HStack(alignment: .top, spacing: 8) {
-                    Button {
-                        Haptics.light()
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                            store.toggleFavorite(venueID: venue.id)
-                        }
-                    } label: {
-                        Image(systemName: isFavorite ? "star.fill" : "star")
-                            .font(.subheadline)
-                            .foregroundStyle(isFavorite ? palette.warning : palette.textTertiary)
-                            .frame(width: 26, height: 26)
-                            .background(
-                                isFavorite ? palette.warningSoft : palette.surfaceSecondary,
-                                in: Circle()
-                            )
+        return VStack(alignment: .leading, spacing: 12) {
+            // Top row: Pin + Name + Badges + Quick Bell
+            HStack(alignment: .top, spacing: 8) {
+                Button {
+                    Haptics.light()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                        store.toggleFavorite(venueID: venue.id)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(isFavorite ? "取消置顶" : "置顶常去场馆")
+                } label: {
+                    Image(systemName: isFavorite ? "star.fill" : "star")
+                        .font(.subheadline)
+                        .foregroundStyle(isFavorite ? palette.warning : palette.textTertiary)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            isFavorite ? palette.warningSoft : palette.surfaceSecondary,
+                            in: Circle()
+                        )
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(-6)
+                .accessibilityLabel(isFavorite ? "取消置顶" : "置顶常去场馆")
 
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(venue.name)
-                            .font(.body.weight(.bold))
-                            .foregroundStyle(palette.textPrimary)
-                            .lineLimit(1)
-
-                        HStack(spacing: 6) {
-                            Text(meta.district.rawValue)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(palette.surfaceSecondary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .foregroundStyle(palette.textSecondary)
-
-                            Text(meta.surfaceBadge)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(
-                                    meta.hasIndoorCourts ? palette.openSlotSoft : palette.surfaceSecondary,
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                )
-                                .foregroundStyle(meta.hasIndoorCourts ? palette.openSlot : palette.textSecondary)
-
-                            if let mini = venue.bookingChannel.miniProgramName, !mini.isEmpty, mini != venue.id {
-                                Text(mini)
-                                    .font(.caption2)
-                                    .foregroundStyle(palette.textTertiary)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-
-                    Spacer(minLength: 4)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(venue.name)
+                        .font(.body.weight(.bold))
+                        .foregroundStyle(palette.textPrimary)
+                        .lineLimit(1)
 
                     HStack(spacing: 6) {
-                        slotSummaryPill(
-                            snap: snap,
-                            isOffHours: store.bootstrap?.inspectionWindow.isOffHours == true,
-                            palette: palette
-                        )
+                        Text(meta.district.rawValue)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(palette.surfaceSecondary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .foregroundStyle(palette.textSecondary)
 
-                        Button {
-                            Haptics.medium()
-                            store.openCreateAlert(prefillVenueID: venue.id)
-                        } label: {
-                            Image(systemName: "bell.badge.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(palette.accent)
-                                .frame(width: 30, height: 30)
-                                .background(palette.accentSoft, in: Circle())
+                        Text(meta.surfaceBadge)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                meta.hasIndoorCourts ? palette.openSlotSoft : palette.surfaceSecondary,
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .foregroundStyle(meta.hasIndoorCourts ? palette.openSlot : palette.textSecondary)
+
+                        if let mini = venue.bookingChannel.miniProgramName, !mini.isEmpty, mini != venue.id {
+                            Text(mini)
+                                .font(.caption2)
+                                .foregroundStyle(palette.textTertiary)
+                                .lineLimit(1)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("为\(venue.name)新建盯场提醒")
                     }
                 }
 
-                // Bottom row: Coalesced time chips + 4-bar Evening Radar (18-21)
-                HStack(alignment: .bottom, spacing: 10) {
-                    if snap.previewBlocks.isEmpty {
-                        let isOffHours = store.bootstrap?.inspectionWindow.isOffHours == true
-                        let resumeTime = (venue.id == "xmty" || venue.id == "hmg" || venue.id == "lhty") ? "09:00" : "08:00"
-                        Text(
-                            isOffHours
-                                ? "\(resumeTime) 恢复巡检 · 点右侧铃铛提前盯场"
-                                : "当日暂无空位 · 点右侧铃铛放场秒推"
-                        )
-                            .font(.caption)
-                            .foregroundStyle(palette.textTertiary)
-                            .lineLimit(1)
-                    } else {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(snap.previewBlocks) { block in
-                                    HStack(spacing: 3) {
-                                        if block.isPrimeEvening {
-                                            Image(systemName: "sparkles")
-                                                .font(.system(size: 9, weight: .bold))
-                                        }
-                                        Text(block.rangeLabel)
-                                            .font(.caption.weight(.semibold).monospacedDigit())
-                                            .lineLimit(1)
-                                            .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 4)
+
+                HStack(spacing: 6) {
+                    slotSummaryPill(
+                        snap: snap,
+                        isOffHours: store.bootstrap?.inspectionWindow.isOffHours == true,
+                        palette: palette
+                    )
+
+                    Button {
+                        Haptics.medium()
+                        store.openCreateAlert(prefillVenueID: venue.id)
+                    } label: {
+                        Image(systemName: "bell.badge.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(palette.accent)
+                            .frame(width: 30, height: 30)
+                            .background(palette.accentSoft, in: Circle())
+                            .frame(width: 40, height: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(-5)
+                    .accessibilityLabel("为\(venue.name)新建盯场提醒")
+                }
+            }
+
+            // Bottom row: Coalesced time chips + 4-bar Evening Radar (18-21)
+            HStack(alignment: .bottom, spacing: 10) {
+                if snap.previewBlocks.isEmpty {
+                    let isOffHours = store.bootstrap?.inspectionWindow.isOffHours == true
+                    let resumeTime = (venue.id == "xmty" || venue.id == "hmg" || venue.id == "lhty") ? "09:00" : "08:00"
+                    Text(
+                        isOffHours
+                            ? "\(resumeTime) 恢复巡检 · 点右侧铃铛提前盯场"
+                            : "当日暂无空位 · 点右侧铃铛放场秒推"
+                    )
+                        .font(.caption)
+                        .foregroundStyle(palette.textTertiary)
+                        .lineLimit(1)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(snap.previewBlocks) { block in
+                                HStack(spacing: 3) {
+                                    if block.isPrimeEvening {
+                                        Image(systemName: "sparkles")
+                                            .font(.system(size: 9, weight: .bold))
                                     }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        block.isPrimeEvening ? palette.accentSoft : palette.openSlotSoft,
-                                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    )
-                                    .foregroundStyle(block.isPrimeEvening ? palette.accent : palette.openSlot)
+                                    Text(block.rangeLabel)
+                                        .font(.caption.weight(.semibold).monospacedDigit())
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(
+                                    block.isPrimeEvening ? palette.accentSoft : palette.openSlotSoft,
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                                .foregroundStyle(block.isPrimeEvening ? palette.accent : palette.openSlot)
                             }
                         }
                     }
-
-                    Spacer(minLength: 4)
-
-                    eveningRadarBars(counts: snap.eveningHourCounts, palette: palette)
                 }
+
+                Spacer(minLength: 4)
+
+                eveningRadarBars(counts: snap.eveningHourCounts, palette: palette)
             }
-            .padding(14)
-            .slamCard(palette: palette, cornerRadius: 20, highlighted: isFavorite && snap.hasPrimeEvening)
         }
-        .buttonStyle(.plain)
+        .padding(14)
+        .slamCard(palette: palette, cornerRadius: 20, highlighted: isFavorite && snap.hasPrimeEvening)
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .onTapGesture {
+            Haptics.light()
+            store.selectedVenueInitialDateISO = nil
+            store.selectedVenue = venue
+            Task { await store.refreshVenueDetail(venueID: venue.id) }
+        }
+        .accessibilityAddTraits(.isButton)
     }
 
     private func slotSummaryPill(snap: VenueDaySnapshot, isOffHours: Bool, palette: ThemePalette) -> some View {

@@ -30,22 +30,32 @@ struct RootTabView: View {
             }
             .tint(palette.accent)
 
-            if let banner = store.statusBanner {
-                FloatingToastView(message: banner, isError: false, palette: palette) {
-                    withAnimation { store.statusBanner = nil }
+            VStack(spacing: 8) {
+                if let error = store.errorMessage {
+                    FloatingToastView(message: error, isError: true, palette: palette) {
+                        withAnimation { store.errorMessage = nil }
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(50)
-                .task(id: banner) {
-                    try? await Task.sleep(for: .seconds(3.2))
-                    if store.statusBanner == banner {
+
+                if let banner = store.statusBanner {
+                    FloatingToastView(message: banner, isError: false, palette: palette) {
                         withAnimation { store.statusBanner = nil }
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .task(id: banner) {
+                        try? await Task.sleep(for: .seconds(3.2))
+                        if store.statusBanner == banner {
+                            withAnimation { store.statusBanner = nil }
+                        }
                     }
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .zIndex(50)
         }
         .animation(.spring(response: 0.32, dampingFraction: 0.85), value: store.statusBanner)
+        .animation(.spring(response: 0.32, dampingFraction: 0.85), value: store.errorMessage)
     }
 }
