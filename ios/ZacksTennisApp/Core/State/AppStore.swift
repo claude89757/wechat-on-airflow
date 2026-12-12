@@ -847,7 +847,8 @@ final class AppStore: ObservableObject {
                     subscriptions: existing.subscriptions
                 )
             }
-            statusBanner = action == "pause" ? "已暂停 \(dateString) 的空场提醒" : "已恢复 \(dateString) 的空场提醒"
+            let dayText = VenueSummary.formatBookingDate(dateString)
+            statusBanner = action == "pause" ? "已暂停 \(dayText) 的空场提醒" : "已恢复 \(dayText) 的空场提醒"
             errorMessage = nil
         } catch is CancellationError {
             return

@@ -29,6 +29,7 @@ from .domain import (
     FREE_SUBSCRIPTION_TERMS,
     PRO_MAX_SUBSCRIPTIONS,
     PRO_SUBSCRIPTION_TERMS,
+    format_booking_date_with_weekday,
 )
 
 _APNS_TOKEN_RE: Final = re.compile(r"^[0-9a-fA-F]{32,256}$")
@@ -765,9 +766,10 @@ def enqueue_self_test_push(
     today = now.astimezone(SHANGHAI).date()
     outbox_id = str(uuid.uuid4())
     event_key = f"self_test:{outbox_id}"
+    today_label = format_booking_date_with_weekday(today)
     payload_body = {
-        "title": "Zacks 网球 · 推送通道自检成功",
-        "body": "这是一条仅发往你本机设备的测试推送，长按可体验快捷暂停提醒交互。",
+        "title": f"Zacks 网球 · {today_label} 推送正常",
+        "body": "测试推送已送达本机，场馆放号时将第一时间提醒你。",
         "bookingDate": today.isoformat(),
         "venueId": "self_test",
         "venueName": "推送通道自检",
@@ -828,7 +830,7 @@ def _format_alert_history_entry(
             seen_venues.add(vname)
             venue_names.append(vname)
     primary_venue_name = venue_names[0] if venue_names else VENUES.get(venue_id, venue_id)
-    date_label = booking_date_str[5:] if len(booking_date_str) == 10 else booking_date_str
+    date_label = format_booking_date_with_weekday(booking_date_str)
     if explicit_title:
         title = explicit_title
     elif len(venue_names) > 1:
@@ -854,7 +856,7 @@ def _format_alert_history_entry(
         suffix = f" 等共 {len(snippets)} 个空位" if len(snippets) > 3 else ""
         body = explicit_body or f"{preview}{suffix}"
     else:
-        body = explicit_body or f"{booking_date_str} 匹配到可订空场"
+        body = explicit_body or f"{date_label} 匹配到可订空场"
     return title, body
 
 

@@ -28,7 +28,11 @@ from .apns import (
     build_apns_payload,
 )
 from .database import ensure_ios_schema
-from .domain import FREE_DAILY_PUSH_LIMIT, PRO_DAILY_PUSH_LIMIT
+from .domain import (
+    FREE_DAILY_PUSH_LIMIT,
+    PRO_DAILY_PUSH_LIMIT,
+    format_booking_date_with_weekday,
+)
 from .iap_service import renew_pro_ongoing_subscriptions
 from .settings import IosSettings, load_ios_settings
 
@@ -97,7 +101,7 @@ def aggregate_court_alert_rows(
 
     first = payloads[0]
     booking_date_str = str(first.get("bookingDate") or rows[0]["booking_date"])
-    date_label = booking_date_str[5:] if len(booking_date_str) == 10 else booking_date_str
+    date_label = format_booking_date_with_weekday(booking_date_str)
     venues: list[tuple[str, str]] = []
     seen_venues: set[str] = set()
     for p in payloads:
@@ -124,7 +128,7 @@ def aggregate_court_alert_rows(
         venue_prefix = f"{p.get('venueName')} " if len(venues) > 1 and p.get("venueName") else ""
         slot_snippets.append(f"{venue_prefix}{start}-{end} {court}".strip())
     suffix = f" 等共 {len(payloads)} 个空位" if len(payloads) > 3 else ""
-    body = "、".join(slot_snippets) + suffix + "（点击查看并复制订场口令）"
+    body = "、".join(slot_snippets) + suffix
     mini_name = first.get("miniProgramName")
     mini_link = first.get("miniProgramLink")
     return (

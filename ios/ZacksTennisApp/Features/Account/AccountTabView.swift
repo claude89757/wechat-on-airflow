@@ -155,14 +155,21 @@ struct AccountTabView: View {
                 }
 
                 if store.isPro {
-                    if let expires = store.bootstrap?.identity.entitlement?.expiresAt {
-                        Text(
-                            store.hasActiveAutoRenewingSubscription
-                                ? "自动续期中 · 当前周期至 \(expires.prefix(10))"
-                                : "已关闭自动续费 · 有效期至 \(expires.prefix(10))"
-                        )
-                        .font(.caption2)
-                        .foregroundStyle(Color.white.opacity(0.75))
+                    if let entitlement = store.bootstrap?.identity.entitlement {
+                        if entitlement.source == "owner_comp" {
+                            Text("内部体验会员 · 长期有效")
+                                .font(.caption2)
+                                .foregroundStyle(Color.white.opacity(0.75))
+                        } else if let expires = entitlement.expiresAt {
+                            let formattedDate = VenueSummary.formatFullDateWithWeekday(String(expires.prefix(10)))
+                            Text(
+                                store.hasActiveAutoRenewingSubscription
+                                    ? "自动续期中 · 当前周期至 \(formattedDate)"
+                                    : "已关闭自动续费 · 有效期至 \(formattedDate)"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(Color.white.opacity(0.75))
+                        }
                     }
 
                     HStack(spacing: 8) {

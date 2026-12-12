@@ -9,7 +9,7 @@ struct SubscriptionsTabView: View {
 
     private let weekdayLabels = ["一", "二", "三", "四", "五", "六", "日"]
 
-    private var upcomingThreeDays: [(iso: String, shortLabel: String, datePart: String)] {
+    private var upcomingThreeDays: [(iso: String, shortLabel: String, datePart: String, weekdayLabel: String)] {
         let baseISO = store.subscriptionsData?.serverDate
         var shanghaiCal = Calendar(identifier: .gregorian)
         shanghaiCal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
@@ -22,15 +22,18 @@ struct SubscriptionsTabView: View {
         }
 
         let titles = ["今天", "明天", "后天"]
+        let weekdays = ["", "周日", "周一", "周二", "周三", "周四", "周五", "周六"]
         return (0 ..< 3).compactMap { offset in
             guard let target = shanghaiCal.date(byAdding: .day, value: offset, to: baseDate) else {
                 return nil
             }
-            let comps = shanghaiCal.dateComponents([.year, .month, .day], from: target)
+            let comps = shanghaiCal.dateComponents([.year, .month, .day, .weekday], from: target)
             guard let y = comps.year, let m = comps.month, let d = comps.day else { return nil }
             let iso = String(format: "%04d-%02d-%02d", y, m, d)
             let datePart = String(format: "%02d/%02d", m, d)
-            return (iso, titles[offset], datePart)
+            let wdIdx = comps.weekday ?? 0
+            let wd = (wdIdx >= 1 && wdIdx < weekdays.count) ? weekdays[wdIdx] : ""
+            return (iso, titles[offset], datePart, wd)
         }
     }
 
@@ -142,7 +145,7 @@ struct SubscriptionsTabView: View {
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
-                            Text("深圳湾 · 今晚放出 1 片风雨场")
+                            Text("深圳湾 · 12-13 周日 有空场")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(Color(hex: 0x0F172A))
                             Spacer()
@@ -150,7 +153,7 @@ struct SubscriptionsTabView: View {
                                 .font(.caption2)
                                 .foregroundStyle(Color(hex: 0x64748B))
                         }
-                        Text("19:30–21:30 风雨网球1号 · 轻点复制口令去微信订场")
+                        Text("19:30–21:30 1号风雨场、20:00–22:00 2号场")
                             .font(.caption2)
                             .foregroundStyle(Color(hex: 0x475569))
                             .fixedSize(horizontal: false, vertical: true)
@@ -375,8 +378,14 @@ struct SubscriptionsTabView: View {
                                     Text(item.shortLabel)
                                         .font(.caption.weight(.bold))
                                 }
-                                Text(isPaused ? "已静音" : item.datePart)
+                                Text(
+                                    isPaused
+                                        ? "已静音 · \(item.weekdayLabel)"
+                                        : "\(item.datePart) \(item.weekdayLabel)"
+                                )
                                     .font(.caption2.monospacedDigit())
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
                                     .opacity(0.8)
                             }
                             .frame(maxWidth: .infinity)
@@ -491,7 +500,11 @@ struct SubscriptionsTabView: View {
                                                 .font(.caption2)
                                                 .foregroundStyle(palette.textTertiary)
                                         }
-                                        Text(alert.body.isEmpty ? "打球日 \(alert.bookingDate) · 轻点查看最新空场" : alert.body)
+                                        Text(
+                                            alert.body.isEmpty
+                                                ? "\(VenueSummary.formatBookingDate(alert.bookingDate)) 匹配到可订空场"
+                                                : alert.body
+                                        )
                                             .font(.caption)
                                             .foregroundStyle(palette.textSecondary)
                                             .multilineTextAlignment(.leading)

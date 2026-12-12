@@ -47,7 +47,7 @@ struct VenueDetailSheet: View {
         for iso in extraDates {
             let formatted = VenueSummary.formatBookingDate(iso)
             let parts = formatted.split(separator: " ")
-            let short = parts.first.map(String.init) ?? iso
+            let short = (parts.first.map(String.init) ?? iso).replacingOccurrences(of: "-", with: "/")
             let wd = parts.count > 1 ? String(parts[1]) : ""
             options.append(BookingDateOption(isoDate: iso, primaryLabel: wd.isEmpty ? short : wd, shortDate: short, weekdayLabel: wd))
         }
@@ -248,7 +248,7 @@ struct VenueDetailSheet: View {
                         }
                     } label: {
                         HStack(spacing: 5) {
-                            Text("\(option.primaryLabel) \(option.shortDate)")
+                            Text(option.fullDisplayLabel)
                                 .font(.caption.weight(.bold).monospacedDigit())
                             if daySnap.totalBlockCount > 0 {
                                 Text("\(daySnap.totalBlockCount)")

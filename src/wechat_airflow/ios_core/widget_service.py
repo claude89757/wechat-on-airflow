@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import text
@@ -12,7 +12,11 @@ from sqlalchemy.engine import Connection
 from wechat_airflow.host_core.domain import SHANGHAI, VENUES, jsonable_datetime
 
 from .auth_service import require_active_user
-from .domain import resolve_inspection_window, resolve_lulu_status
+from .domain import (
+    format_booking_date_with_weekday,
+    resolve_inspection_window,
+    resolve_lulu_status,
+)
 from .subscriptions_service import effective_tier
 
 
@@ -114,8 +118,7 @@ def build_widget_summary(
         if vslots:
             first = vslots[0]
             bdate = first["booking_date"]
-            bdate_str = bdate.isoformat() if isinstance(bdate, date) else str(bdate)
-            next_label = f"{bdate_str[5:]} {first['start_time']}"
+            next_label = f"{format_booking_date_with_weekday(bdate)} {first['start_time']}"
         venue_items.append(
             {
                 "id": vid,
