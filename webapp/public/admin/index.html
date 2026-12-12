@@ -1,0 +1,843 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex,nofollow" />
+  <title>Zacks 网球助手 · 运营工作台</title>
+  <style>
+    :root {
+      --bg: #f4f7f6;
+      --surface: #ffffff;
+      --surface-soft: #eef4f2;
+      --border: rgba(23, 88, 78, 0.13);
+      --text: #142c28;
+      --muted: #5f7470;
+      --accent: #176f65;
+      --accent-soft: rgba(23, 111, 101, 0.11);
+      --accent-fg: #ffffff;
+      --warn: #b45309;
+      --warn-soft: rgba(180, 83, 9, 0.12);
+      --danger: #b91c1c;
+      --danger-soft: rgba(185, 28, 28, 0.11);
+      --ok: #15803d;
+      --ok-soft: rgba(21, 128, 61, 0.12);
+      --shadow: 0 10px 30px -16px rgba(15, 55, 48, 0.2);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c1412;
+        --surface: #13201d;
+        --surface-soft: #1a2c28;
+        --border: rgba(167, 224, 210, 0.14);
+        --text: #ebf5f2;
+        --muted: #93aca6;
+        --accent: #2dd4bf;
+        --accent-soft: rgba(45, 212, 191, 0.15);
+        --accent-fg: #07221d;
+        --warn: #fbbf24;
+        --warn-soft: rgba(251, 191, 36, 0.14);
+        --danger: #f87171;
+        --danger-soft: rgba(248, 113, 113, 0.14);
+        --ok: #4ade80;
+        --ok-soft: rgba(74, 222, 128, 0.14);
+        --shadow: 0 14px 36px -18px rgba(0, 0, 0, 0.65);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 16px 64px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; padding: 16px 20px; border-radius: 20px;
+      background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow);
+      margin-bottom: 18px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-icon {
+      width: 42px; height: 42px; border-radius: 13px; background: var(--accent);
+      color: var(--accent-fg); display: grid; place-items: center; font-size: 20px; font-weight: 800;
+    }
+    .brand h1 { margin: 0; font-size: 18px; letter-spacing: -0.01em; }
+    .brand p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+    .top-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 8px 14px; border-radius: 11px; border: 1px solid var(--border);
+      background: var(--surface-soft); color: var(--text); font-size: 13px; font-weight: 600;
+      cursor: pointer; transition: opacity 0.15s, transform 0.1s;
+    }
+    .btn:hover { opacity: 0.9; }
+    .btn:active { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
+    .btn-danger { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+    .btn-warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+    .btn-sm { padding: 6px 11px; font-size: 12px; border-radius: 9px; }
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px; margin-bottom: 18px;
+    }
+    .kpi {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+      padding: 14px 16px;
+    }
+    .kpi .label { font-size: 12px; color: var(--muted); }
+    .kpi .val { font-size: 26px; font-weight: 800; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .tabs {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px;
+      background: var(--surface); padding: 6px; border-radius: 15px; border: 1px solid var(--border);
+    }
+    .tab-btn {
+      flex: 1 1 160px; padding: 10px 14px; border: 0; border-radius: 11px;
+      background: transparent; color: var(--muted); font-weight: 700; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    }
+    .tab-btn.active { background: var(--accent); color: var(--accent-fg); }
+    .pill {
+      display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+      font-size: 11px; font-weight: 700; background: var(--surface-soft); color: var(--muted);
+    }
+    .pill.accent { background: var(--accent-soft); color: var(--accent); }
+    .pill.warn { background: var(--warn-soft); color: var(--warn); }
+    .pill.danger { background: var(--danger-soft); color: var(--danger); }
+    .pill.ok { background: var(--ok-soft); color: var(--ok); }
+    .tab-btn.active .pill { background: rgba(255,255,255,0.22); color: inherit; }
+    .toolbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; margin-bottom: 14px;
+    }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .chip.active { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
+    .card-list { display: grid; gap: 12px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
+      padding: 16px 18px; display: grid; gap: 10px;
+    }
+    .card-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; }
+    .card-title { font-size: 16px; font-weight: 700; margin: 4px 0 0; }
+    .meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+    .note-box {
+      padding: 10px 12px; border-radius: 12px; background: var(--surface-soft);
+      font-size: 12px; color: var(--text); display: grid; gap: 4px;
+    }
+    .note-box.private { border-left: 3px solid var(--warn); }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px; }
+    .input {
+      padding: 9px 12px; border-radius: 11px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--text); width: 100%;
+    }
+    .auth-box {
+      max-width: 440px; margin: 56px auto; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 22px; padding: 26px; box-shadow: var(--shadow); display: grid; gap: 14px;
+    }
+    .auth-box h2 { margin: 0; font-size: 20px; }
+    .auth-box p { margin: 0; font-size: 13px; color: var(--muted); }
+    .field { display: grid; gap: 6px; font-size: 12px; font-weight: 600; }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; z-index: 60;
+      padding: 11px 16px; border-radius: 13px; background: var(--text); color: var(--bg);
+      font-size: 13px; font-weight: 600; box-shadow: var(--shadow); display: none;
+    }
+    .toast.show { display: block; }
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, 0.5);
+      display: none; align-items: center; justify-content: center; padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%; max-width: 520px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 20px; padding: 20px; box-shadow: var(--shadow); display: grid; gap: 14px;
+    }
+    .modal h3 { margin: 0; font-size: 17px; }
+    .empty {
+      padding: 36px 16px; text-align: center; color: var(--muted);
+      background: var(--surface); border: 1px dashed var(--border); border-radius: 18px;
+    }
+    .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 18px; }
+    table { width: 100%; border-collapse: collapse; min-width: 720px; }
+    th, td { padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--border); font-size: 13px; }
+    th { font-size: 12px; color: var(--muted); background: var(--surface-soft); }
+    tr:last-child td { border-bottom: 0; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <!-- Auth Gate -->
+    <section id="auth-view" class="auth-box hidden">
+      <div class="brand">
+        <div class="brand-icon">🎾</div>
+        <div>
+          <h2>Zacks 运营工作台</h2>
+          <p>请使用管理员邮箱验证码登录（与主站共用安全凭据）</p>
+        </div>
+      </div>
+      <div id="auth-error" class="note-box hidden" style="color:var(--danger);background:var(--danger-soft);"></div>
+      <label class="field">
+        <span>管理员邮箱</span>
+        <input id="login-email" class="input" type="email" placeholder="输入已授权管理员邮箱" autocomplete="email" />
+      </label>
+      <div id="code-step" class="field hidden">
+        <span>6 位邮箱验证码</span>
+        <input id="login-code" class="input" type="text" inputmode="numeric" maxlength="6" placeholder="输入收到的 6 位验证码" />
+      </div>
+      <div class="actions">
+        <button id="btn-send-code" class="btn btn-primary" type="button" style="flex:1;">发送登录验证码</button>
+        <button id="btn-verify-code" class="btn btn-primary hidden" type="button" style="flex:1;">确认登录后台</button>
+      </div>
+      <a href="/" class="btn" style="text-decoration:none;">← 返回主站找场页</a>
+    </section>
+
+    <!-- Main Admin Console -->
+    <main id="console-view" class="hidden">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-icon">🎾</div>
+          <div>
+            <h1>Zacks 网球助手 · 运营工作台</h1>
+            <p id="admin-identity-label">已认证管理员</p>
+          </div>
+        </div>
+        <div class="top-actions">
+          <span id="badge-push" class="pill">推送通道检查中</span>
+          <span id="badge-comments" class="pill">评论开关: disabled</span>
+          <button id="btn-refresh" class="btn btn-sm" type="button">刷新数据</button>
+          <a href="/" class="btn btn-sm" style="text-decoration:none;">返回主站</a>
+          <button id="btn-logout" class="btn btn-sm btn-danger" type="button">切换账号</button>
+        </div>
+      </header>
+
+      <section class="kpi-grid" id="kpi-grid"></section>
+
+      <nav class="tabs">
+        <button class="tab-btn active" data-tab="requests" type="button">
+          <span>📋 需求单审批</span>
+          <span class="pill warn" id="tab-pending-pill">0 待审</span>
+        </button>
+        <button class="tab-btn" data-tab="reports" type="button">
+          <span>🚩 Apple 1.2 举报</span>
+          <span class="pill danger" id="tab-reports-pill">0 待处</span>
+        </button>
+        <button class="tab-btn" data-tab="users" type="button">
+          <span>👥 iOS 球友与会员</span>
+          <span class="pill accent" id="tab-users-pill">0 人</span>
+        </button>
+      </nav>
+
+      <!-- Tab 1: Venue Requests -->
+      <section id="panel-requests">
+        <div class="toolbar">
+          <div class="chips" id="req-filters">
+            <button class="chip active" data-mod="all" type="button">全部</button>
+            <button class="chip" data-mod="pending_review" type="button">待审核</button>
+            <button class="chip" data-mod="approved" type="button">已公示</button>
+            <button class="chip" data-mod="merged" type="button">已合并</button>
+            <button class="chip" data-mod="rejected" type="button">已驳回/下架</button>
+          </div>
+        </div>
+        <div id="requests-list" class="card-list"></div>
+      </section>
+
+      <!-- Tab 2: Reports -->
+      <section id="panel-reports" class="hidden">
+        <div class="toolbar">
+          <div class="chips" id="report-filters">
+            <button class="chip active" data-rep="open" type="button">待处理</button>
+            <button class="chip" data-rep="all" type="button">全部记录</button>
+          </div>
+        </div>
+        <div id="reports-list" class="card-list"></div>
+      </section>
+
+      <!-- Tab 3: iOS Users & Pro -->
+      <section id="panel-users" class="hidden">
+        <div class="toolbar">
+          <div style="display:flex;gap:8px;flex:1;max-width:420px;">
+            <input id="user-search" class="input" type="search" placeholder="输入球友短号（如 7EC0DC）搜索…" />
+            <button id="btn-user-search" class="btn btn-primary" type="button">搜索</button>
+          </div>
+          <span style="font-size:12px;color:var(--muted);">内部体验 Pro 不会覆盖真实 Apple IAP 付费订阅</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>球友 ID</th>
+                <th>会员状态 / 来源</th>
+                <th>规则 / 推送 / 设备</th>
+                <th>提示音</th>
+                <th>最近活跃</th>
+                <th>快捷操作</th>
+              </tr>
+            </thead>
+            <tbody id="users-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Action Modal -->
+  <div id="modal-backdrop" class="modal-backdrop">
+    <div class="modal">
+      <h3 id="modal-title">操作</h3>
+      <div id="modal-body" style="display:grid;gap:10px;"></div>
+      <div class="actions" style="justify-content:flex-end;">
+        <button id="modal-cancel" class="btn" type="button">取消</button>
+        <button id="modal-confirm" class="btn btn-primary" type="button">确认提交</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+<script type="module">
+const RECEIPTS_KEY = "zacks-tennis-verified-emails-v1";
+const STATUS_LABELS = {
+  collected: "已收录",
+  evaluating: "评估中",
+  developing: "开发中",
+  launched: "已上线",
+  declined: "暂不接入",
+};
+const MOD_LABELS = {
+  pending_review: "待审核",
+  approved: "已公示",
+  merged: "已合并",
+  rejected: "已驳回",
+};
+const REASON_LABELS = {
+  spam_ad: "垃圾广告/推广",
+  duplicate: "重复需求单",
+  inappropriate: "不当/违规内容",
+  incorrect_info: "场馆信息不实",
+  other: "其他原因",
+};
+
+const state = {
+  receipt: null,
+  challengeId: "",
+  activeTab: "requests",
+  reqModFilter: "all",
+  reportFilter: "open",
+  userQuery: "",
+  overview: null,
+  requests: [],
+  reports: [],
+  users: [],
+  modalSubmit: null,
+};
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function fmtTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+    hour12: false, timeZone: "Asia/Shanghai",
+  }).format(d);
+}
+
+let toastTimer = null;
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+function loadStoredReceipt() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(RECEIPTS_KEY) || "[]");
+    if (Array.isArray(raw) && raw.length > 0 && raw[0]?.token) return raw[0];
+  } catch (_) {}
+  return null;
+}
+
+function saveStoredReceipt(receipt) {
+  try {
+    const existing = JSON.parse(localStorage.getItem(RECEIPTS_KEY) || "[]");
+    const list = Array.isArray(existing) ? existing.filter(r => r && r.email !== receipt.email) : [];
+    localStorage.setItem(RECEIPTS_KEY, JSON.stringify([receipt, ...list].slice(0, 3)));
+  } catch (_) {}
+}
+
+async function api(path, opts = {}) {
+  const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+  if (state.receipt?.token) headers.Authorization = `Bearer ${state.receipt.token}`;
+  const res = await fetch(path, { ...opts, headers });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || data.detail || `请求失败 (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+function showAuth(message = "") {
+  document.getElementById("auth-view").classList.remove("hidden");
+  document.getElementById("console-view").classList.add("hidden");
+  const errEl = document.getElementById("auth-error");
+  if (message) {
+    errEl.textContent = message;
+    errEl.classList.remove("hidden");
+  } else {
+    errEl.classList.add("hidden");
+  }
+}
+
+function showConsole() {
+  document.getElementById("auth-view").classList.add("hidden");
+  document.getElementById("console-view").classList.remove("hidden");
+  document.getElementById("admin-identity-label").textContent =
+    `当前管理员：${state.receipt?.maskedEmail || state.receipt?.email || "已认证"}`;
+}
+
+function openModal(title, bodyHtml, onConfirm) {
+  document.getElementById("modal-title").textContent = title;
+  document.getElementById("modal-body").innerHTML = bodyHtml;
+  state.modalSubmit = onConfirm;
+  document.getElementById("modal-backdrop").classList.add("open");
+}
+
+function closeModal() {
+  document.getElementById("modal-backdrop").classList.remove("open");
+  state.modalSubmit = null;
+}
+
+async function refreshAll() {
+  try {
+    const [ov, reqs, reps, usrs] = await Promise.all([
+      api("/api/admin/ios/overview"),
+      api(`/api/admin/ios/requests?moderation=${encodeURIComponent(state.reqModFilter)}`),
+      api(`/api/admin/ios/reports?status=${encodeURIComponent(state.reportFilter)}`),
+      api(`/api/admin/ios/users${state.userQuery ? `?q=${encodeURIComponent(state.userQuery)}` : ""}`),
+    ]);
+    state.overview = ov;
+    state.requests = reqs.items || [];
+    state.reports = reps.items || [];
+    state.users = usrs.users || [];
+    showConsole();
+    renderOverview();
+    renderRequests();
+    renderReports();
+    renderUsers();
+  } catch (err) {
+    if (err.status === 401 || err.status === 403) {
+      showAuth(err.message || "当前账号暂无管理员权限，请使用管理员邮箱重新验证登录。");
+      return;
+    }
+    toast(err.message || "加载运营数据失败");
+  }
+}
+
+function renderOverview() {
+  const o = state.overview;
+  if (!o) return;
+  const pushBadge = document.getElementById("badge-push");
+  pushBadge.textContent = o.pushEnabled ? "APNs 推送已开启" : "APNs 推送已暂停";
+  pushBadge.className = `pill ${o.pushEnabled ? "ok" : "warn"}`;
+  document.getElementById("badge-comments").textContent = `评论合规模式: ${o.commentsMode}`;
+  document.getElementById("tab-pending-pill").textContent = `${o.pendingRequests} 待审`;
+  document.getElementById("tab-reports-pill").textContent = `${o.openReports} 待处`;
+  document.getElementById("tab-users-pill").textContent = `${o.totalActiveUsers} 人`;
+
+  document.getElementById("kpi-grid").innerHTML = [
+    { label: "iOS 活跃用户", val: o.totalActiveUsers, sub: `其中 Pro 会员 ${o.proUsers} 人` },
+    { label: "活跃盯场规则", val: o.activeSubscriptions, sub: "当前有效订阅规则数" },
+    { label: "今日推送送达", val: o.pushesSubmittedToday, sub: `失败 ${o.pushesFailedToday} 次` },
+    { label: "待审核需求单", val: o.pendingRequests, sub: `已公示 ${o.approvedRequests} / 开发中 ${o.developingRequests}` },
+    { label: "待处理举报", val: o.openReports, sub: "Apple 1.2 24h 合规队列" },
+  ].map(k => `
+    <div class="kpi">
+      <div class="label">${esc(k.label)}</div>
+      <div class="val">${esc(k.val)}</div>
+      <div class="sub">${esc(k.sub)}</div>
+    </div>
+  `).join("");
+}
+
+function renderRequests() {
+  const list = document.getElementById("requests-list");
+  if (!state.requests.length) {
+    list.innerHTML = `<div class="empty">当前筛选条件下暂无场馆需求单</div>`;
+    return;
+  }
+  const approvedTargets = state.requests.filter(r => r.moderationStatus === "approved");
+  list.innerHTML = state.requests.map(r => {
+    const modCls = r.moderationStatus === "pending_review" ? "warn" : (r.moderationStatus === "approved" ? "ok" : "danger");
+    const privateBlock = (r.privateBookingNotes || (r.privateNotes && r.privateNotes.length))
+      ? `<div class="note-box private">
+          <strong>🔒 仅开发者可见私密订场线索</strong>
+          ${r.privateBookingNotes ? `<div>提交者备注：${esc(r.privateBookingNotes)}</div>` : ""}
+          ${(r.privateNotes || []).map(n => `<div>球友 #${esc(n.submitterShortId || "匿名")}（${fmtTime(n.createdAt)}）：${esc(n.noteText)}</div>`).join("")}
+        </div>`
+      : "";
+    return `
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <div class="meta-row">
+              <span class="pill">${esc(r.cityName)}</span>
+              <span class="pill">${esc(r.sportEmoji)} ${esc(r.sportName)}</span>
+              <span class="pill ${modCls}">${esc(MOD_LABELS[r.moderationStatus] || r.moderationStatus)}</span>
+              <span class="pill accent">${esc(STATUS_LABELS[r.status] || r.status)}</span>
+              <span>▲ ${esc(r.voteCount)} 票</span>
+              ${r.submitterShortId ? `<span>提交者 #${esc(r.submitterShortId)}</span>` : "<span>官方种子单</span>"}
+              <span>更新于 ${fmtTime(r.updatedAt)}</span>
+            </div>
+            <div class="card-title">${esc(r.venueName)}</div>
+          </div>
+          <div class="meta-row">
+            <span class="pill">晚场 ${esc(r.tagCounts?.evening || 0)}</span>
+            <span class="pill">周末 ${esc(r.tagCounts?.weekend || 0)}</span>
+            <span class="pill">室内 ${esc(r.tagCounts?.indoor || 0)}</span>
+            <span class="pill">难抢 ${esc(r.tagCounts?.hard_to_book || 0)}</span>
+          </div>
+        </div>
+        ${r.latestUpdate ? `<div class="note-box">📢 ${esc(r.latestUpdate)}</div>` : ""}
+        ${privateBlock}
+        <div class="actions">
+          ${r.moderationStatus === "pending_review" ? `<button class="btn btn-primary btn-sm" data-act="approve" data-id="${esc(r.id)}" type="button">✅ 审核通过并公示</button>` : ""}
+          ${r.moderationStatus === "approved" ? `<button class="btn btn-primary btn-sm" data-act="status" data-id="${esc(r.id)}" type="button">📢 更新进度 / 发官方播报</button>` : ""}
+          ${r.moderationStatus !== "merged" && approvedTargets.length ? `<button class="btn btn-sm" data-act="merge" data-id="${esc(r.id)}" type="button">🔗 合并至主需求单</button>` : ""}
+          ${r.moderationStatus !== "rejected" ? `<button class="btn btn-danger btn-sm" data-act="reject" data-id="${esc(r.id)}" type="button">驳回 / 下架</button>` : ""}
+        </div>
+      </article>
+    `;
+  }).join("");
+}
+
+function renderReports() {
+  const list = document.getElementById("reports-list");
+  if (!state.reports.length) {
+    list.innerHTML = `<div class="empty">当前没有待处理的举报记录 👍</div>`;
+    return;
+  }
+  list.innerHTML = state.reports.map(r => `
+    <article class="card">
+      <div class="card-head">
+        <div>
+          <div class="meta-row">
+            <span class="pill ${r.status === "open" ? "danger" : "ok"}">${r.status === "open" ? "待处理" : "已结案"}</span>
+            <span class="pill warn">${esc(REASON_LABELS[r.reason] || r.reason)}</span>
+            <span>举报人 #${esc(r.reporterShortId || "已匿名")}</span>
+            <span>${fmtTime(r.createdAt)}</span>
+          </div>
+          <div class="card-title">目标：${esc(r.targetTitle)}</div>
+        </div>
+      </div>
+      ${r.detail ? `<div class="note-box">补充说明：${esc(r.detail)}</div>` : ""}
+      ${r.status === "open" ? `
+        <div class="actions">
+          <button class="btn btn-sm" data-rep-act="dismiss" data-id="${esc(r.id)}" type="button">保留内容并结案</button>
+          <button class="btn btn-danger btn-sm" data-rep-act="remove_content" data-id="${esc(r.id)}" type="button">下架该需求单并结案</button>
+        </div>
+      ` : ""}
+    </article>
+  `).join("");
+}
+
+function renderUsers() {
+  const tbody = document.getElementById("users-tbody");
+  if (!state.users.length) {
+    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:28px;">暂无匹配的 iOS 球友</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = state.users.map(u => {
+    const isComp = u.tier === "pro" && u.entitlementSource === "owner_comp";
+    const isIap = u.tier === "pro" && u.entitlementSource === "apple_iap";
+    const tierBadge = u.tier === "pro"
+      ? `<span class="pill ok">Zacks Pro</span> <span class="pill">${isComp ? "内部体验" : isIap ? "Apple 付费" : esc(u.entitlementSource)}</span>`
+      : `<span class="pill">免费版</span>`;
+    const expStr = u.expiresAt ? (u.expiresAt.startsWith("2099") ? "长期有效" : `至 ${u.expiresAt.slice(0, 10)}`) : "—";
+    return `
+      <tr>
+        <td>
+          <strong>#${esc(u.shortId)}</strong>
+          ${u.isAdmin ? `<span class="pill accent" style="margin-left:4px;">管理员</span>` : ""}
+          <div style="font-size:11px;color:var(--muted);">注册 ${fmtTime(u.createdAt)}</div>
+        </td>
+        <td>
+          <div>${tierBadge}</div>
+          <div style="font-size:11px;color:var(--muted);margin-top:3px;">${esc(expStr)}</div>
+        </td>
+        <td style="font-variant-numeric:tabular-nums;">
+          规则 <strong>${u.activeSubscriptions}</strong> · 今日推送 <strong>${u.pushesToday}</strong> · 设备 <strong>${u.activeDevices}</strong>
+        </td>
+        <td><span class="pill">${esc(u.soundPreference)}</span></td>
+        <td>${fmtTime(u.lastActiveAt)}</td>
+        <td>
+          ${isIap ? `<span style="font-size:12px;color:var(--muted);">Apple IAP 自动管理</span>` : `
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${u.tier !== "pro" ? `
+                <button class="btn btn-primary btn-sm" data-pro-act="grant" data-days="0" data-uid="${esc(u.userId)}" data-sid="${esc(u.shortId)}" type="button">赠永久 Pro</button>
+                <button class="btn btn-sm" data-pro-act="grant" data-days="30" data-uid="${esc(u.userId)}" data-sid="${esc(u.shortId)}" type="button">赠 30 天</button>
+              ` : `
+                <button class="btn btn-danger btn-sm" data-pro-act="revoke" data-days="0" data-uid="${esc(u.userId)}" data-sid="${esc(u.shortId)}" type="button">取消体验 Pro</button>
+              `}
+            </div>
+          `}
+        </td>
+      </tr>
+    `;
+  }).join("");
+}
+
+// Event handlers
+document.getElementById("btn-send-code").addEventListener("click", async () => {
+  const email = document.getElementById("login-email").value.trim();
+  if (!email) { showAuth("请输入管理员邮箱"); return; }
+  const btn = document.getElementById("btn-send-code");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/email/send-code", { method: "POST", body: JSON.stringify({ email }) });
+    state.challengeId = res.challengeId;
+    document.getElementById("code-step").classList.remove("hidden");
+    document.getElementById("btn-verify-code").classList.remove("hidden");
+    document.getElementById("auth-error").classList.add("hidden");
+    toast("验证码已发送至你的邮箱");
+  } catch (err) {
+    showAuth(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById("btn-verify-code").addEventListener("click", async () => {
+  const code = document.getElementById("login-code").value.trim();
+  if (!state.challengeId || !code) { showAuth("请先获取并填写 6 位验证码"); return; }
+  const btn = document.getElementById("btn-verify-code");
+  btn.disabled = true;
+  try {
+    const receipt = await api("/api/email/verify", {
+      method: "POST",
+      body: JSON.stringify({ challengeId: state.challengeId, code }),
+    });
+    state.receipt = receipt;
+    saveStoredReceipt(receipt);
+    await refreshAll();
+  } catch (err) {
+    showAuth(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById("btn-logout").addEventListener("click", () => {
+  state.receipt = null;
+  showAuth("已退出当前会话，可重新验证其他管理员邮箱。");
+});
+document.getElementById("btn-refresh").addEventListener("click", () => void refreshAll());
+
+document.querySelectorAll(".tab-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    state.activeTab = btn.dataset.tab;
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b === btn));
+    ["requests", "reports", "users"].forEach(k => {
+      document.getElementById(`panel-${k}`).classList.toggle("hidden", k !== state.activeTab);
+    });
+  });
+});
+
+document.getElementById("req-filters").addEventListener("click", (e) => {
+  const chip = e.target.closest("[data-mod]");
+  if (!chip) return;
+  state.reqModFilter = chip.dataset.mod;
+  document.querySelectorAll("#req-filters .chip").forEach(c => c.classList.toggle("active", c === chip));
+  void refreshAll();
+});
+
+document.getElementById("report-filters").addEventListener("click", (e) => {
+  const chip = e.target.closest("[data-rep]");
+  if (!chip) return;
+  state.reportFilter = chip.dataset.rep;
+  document.querySelectorAll("#report-filters .chip").forEach(c => c.classList.toggle("active", c === chip));
+  void refreshAll();
+});
+
+document.getElementById("btn-user-search").addEventListener("click", () => {
+  state.userQuery = document.getElementById("user-search").value.trim();
+  void refreshAll();
+});
+
+document.getElementById("requests-list").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-act]");
+  if (!btn) return;
+  const req = state.requests.find(x => x.id === btn.dataset.id);
+  if (!req) return;
+  const act = btn.dataset.act;
+
+  if (act === "approve") {
+    openModal("审核通过并公开公示", `
+      <label class="field"><span>规范化公开场馆名</span><input id="m-title" class="input" value="${esc(req.venueName)}" /></label>
+      <label class="field"><span>初始排期阶段</span>
+        <select id="m-status" class="input">
+          <option value="collected" selected>已收录</option>
+          <option value="evaluating">评估中</option>
+          <option value="developing">开发中</option>
+          <option value="launched">已上线</option>
+        </select>
+      </label>
+      <label class="field"><span>官方播报（公示可见）</span><textarea id="m-update" class="input" rows="3">已审核通过并进入全站公示榜，欢迎球友 +1 投票加速排期。</textarea></label>
+    `, async () => {
+      await api(`/api/admin/ios/requests/${encodeURIComponent(req.id)}/approve`, {
+        method: "POST",
+        body: JSON.stringify({
+          title: document.getElementById("m-title").value.trim(),
+          status: document.getElementById("m-status").value,
+          updateText: document.getElementById("m-update").value.trim(),
+        }),
+      });
+      toast("已审核通过并公开公示");
+      await refreshAll();
+    });
+  } else if (act === "status") {
+    openModal(`更新进度 · ${req.venueName}`, `
+      <label class="field"><span>排期阶段</span>
+        <select id="m-status" class="input">
+          ${["collected", "evaluating", "developing", "launched", "declined"].map(s =>
+            `<option value="${s}" ${req.status === s ? "selected" : ""}>${STATUS_LABELS[s]}</option>`
+          ).join("")}
+        </select>
+      </label>
+      <label class="field"><span>本次官方播报（将追加到时间线顶部）</span>
+        <textarea id="m-update" class="input" rows="3" placeholder="例：已完成订场接口调研，预计下周进入内测。"></textarea>
+      </label>
+    `, async () => {
+      const updateText = document.getElementById("m-update").value.trim();
+      if (!updateText) throw new Error("请填写本次官方进度播报说明");
+      await api(`/api/admin/ios/requests/${encodeURIComponent(req.id)}/status`, {
+        method: "POST",
+        body: JSON.stringify({ status: document.getElementById("m-status").value, updateText }),
+      });
+      toast("官方进度已更新并同步至 iOS 公示榜");
+      await refreshAll();
+    });
+  } else if (act === "merge") {
+    const targets = state.requests.filter(x => x.moderationStatus === "approved" && x.id !== req.id);
+    if (!targets.length) { toast("没有可合并的已公示主需求单"); return; }
+    openModal(`合并重复单 · ${req.venueName}`, `
+      <p style="margin:0;font-size:12px;color:var(--muted);">合并后该单票数与标签将自动累加至目标主单（自动去重）。</p>
+      <label class="field"><span>选择目标主需求单</span>
+        <select id="m-target" class="input">
+          ${targets.map(t => `<option value="${esc(t.id)}">${esc(t.cityName)} · ${esc(t.venueName)} (${t.voteCount} 票)</option>`).join("")}
+        </select>
+      </label>
+    `, async () => {
+      await api(`/api/admin/ios/requests/${encodeURIComponent(req.id)}/merge`, {
+        method: "POST",
+        body: JSON.stringify({ targetRequestId: document.getElementById("m-target").value }),
+      });
+      toast("已合并至目标主需求单");
+      await refreshAll();
+    });
+  } else if (act === "reject") {
+    openModal(`驳回 / 下架 · ${req.venueName}`, `
+      <label class="field"><span>说明原因（仅提交者可见）</span>
+        <textarea id="m-reason" class="input" rows="3">经审核未满足公示条件或存在重复/广告信息，暂未纳入公开榜。</textarea>
+      </label>
+    `, async () => {
+      await api(`/api/admin/ios/requests/${encodeURIComponent(req.id)}/reject`, {
+        method: "POST",
+        body: JSON.stringify({ reason: document.getElementById("m-reason").value.trim() }),
+      });
+      toast("已驳回/下架该需求单");
+      await refreshAll();
+    });
+  }
+});
+
+document.getElementById("reports-list").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-rep-act]");
+  if (!btn) return;
+  const action = btn.dataset.repAct;
+  const id = btn.dataset.id;
+  if (action === "remove_content" && !window.confirm("确认下架对应需求单并将此举报标记结案？")) return;
+  btn.disabled = true;
+  try {
+    await api(`/api/admin/ios/reports/${encodeURIComponent(id)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+    toast(action === "remove_content" ? "已下架对应需求单并结案" : "举报已标记结案");
+    await refreshAll();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById("users-tbody").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-pro-act]");
+  if (!btn) return;
+  const action = btn.dataset.proAct;
+  const days = Number(btn.dataset.days || 0);
+  const uid = btn.dataset.uid;
+  const sid = btn.dataset.sid;
+  const label = action === "grant" ? (days === 0 ? "永久内部体验 Pro" : `${days} 天内部体验 Pro`) : "取消内部体验 Pro";
+  if (!window.confirm(`确认为球友 #${sid} 执行「${label}」？`)) return;
+  btn.disabled = true;
+  try {
+    const res = await api(`/api/admin/ios/users/${encodeURIComponent(uid)}/pro`, {
+      method: "POST",
+      body: JSON.stringify({ action, durationDays: days }),
+    });
+    toast(res.message || "已更新会员权益");
+    await refreshAll();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById("modal-cancel").addEventListener("click", closeModal);
+document.getElementById("modal-confirm").addEventListener("click", async () => {
+  if (!state.modalSubmit) return;
+  const btn = document.getElementById("modal-confirm");
+  btn.disabled = true;
+  try {
+    await state.modalSubmit();
+    closeModal();
+  } catch (err) {
+    toast(err.message || "操作失败");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// Boot
+state.receipt = loadStoredReceipt();
+if (state.receipt) {
+  void refreshAll();
+} else {
+  showAuth();
+}
+</script>
+</body>
+</html>

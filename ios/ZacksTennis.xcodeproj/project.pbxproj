@@ -36,6 +36,7 @@
 		6462D30D063435EFC4852627 /* SoundPickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3EE4ED316B34F3625375A63C /* SoundPickerSheet.swift */; };
 		72F073388500851F3B1D81FB /* AppConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A82FAB7DF8A30F67D83C5E9 /* AppConfig.swift */; };
 		7D4BE92A9CA4DBBDB15543F3 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D853B3A894927B1FB88AF97D /* KeychainStore.swift */; };
+		8076C429F94F37AC68D603EA /* AdminWorkspaceModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DEE2A29638DE3CFE59FA1F1 /* AdminWorkspaceModels.swift */; };
 		8507253E31A0C3335A917B41 /* NotificationSoundCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B0F280FEA73E18A299BE060 /* NotificationSoundCatalog.swift */; };
 		8BFE174CC0DD5385C71F5DA6 /* StoreKitAndWidgetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F74A6BC681A6BE2387863451 /* StoreKitAndWidgetTests.swift */; };
 		8F8E061B6746361A10EC3F38 /* usopen_pulse.caf in Resources */ = {isa = PBXBuildFile; fileRef = 22A54312205F1CF95EE71F80 /* usopen_pulse.caf */; };
@@ -59,6 +60,7 @@
 		E75303732480B1BC69A6843D /* AuthSessionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC4C95C2CEBEAC7118AC2220 /* AuthSessionCoordinator.swift */; };
 		EE97142B085D1A567A58922F /* clay_marimba.caf in Resources */ = {isa = PBXBuildFile; fileRef = 49371879DB7383CA29BD7EBD /* clay_marimba.caf */; };
 		F202830215B3DCCC78BBCB56 /* BootstrapModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51636D847B263A6543BC510 /* BootstrapModels.swift */; };
+		F4CCAA73336870D730014DED /* AdminWorkspaceSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69145055E0DB4595F401E611 /* AdminWorkspaceSheet.swift */; };
 		F8F3DBB8894A1C6B2E04405C /* M2Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37771F9F35B46561CD4240B1 /* M2Models.swift */; };
 /* End PBXBuildFile section */
 
@@ -107,6 +109,7 @@
 		22A54312205F1CF95EE71F80 /* usopen_pulse.caf */ = {isa = PBXFileReference; path = usopen_pulse.caf; sourceTree = "<group>"; };
 		2757A5FD65E779239FB63DD3 /* AppleSignInManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleSignInManager.swift; sourceTree = "<group>"; };
 		2B5ABF461025B70D3B59E1FF /* SlotTimelineEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SlotTimelineEngine.swift; sourceTree = "<group>"; };
+		2DEE2A29638DE3CFE59FA1F1 /* AdminWorkspaceModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdminWorkspaceModels.swift; sourceTree = "<group>"; };
 		3302E5E14AC5F322E7AB0E6D /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIClient.swift; sourceTree = "<group>"; };
 		36C0EEE3F1D66ADE01625DD1 /* ZacksTennisApp.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ZacksTennisApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		37771F9F35B46561CD4240B1 /* M2Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = M2Models.swift; sourceTree = "<group>"; };
@@ -122,6 +125,7 @@
 		61A6CE57DE1F2BB49E0AB702 /* ZacksTennisWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ZacksTennisWidgets.entitlements; sourceTree = "<group>"; };
 		661914C853386E24F930B964 /* tennis_pop.caf */ = {isa = PBXFileReference; path = tennis_pop.caf; sourceTree = "<group>"; };
 		66FE73F340E9223A116BA55D /* PushNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushNotificationManager.swift; sourceTree = "<group>"; };
+		69145055E0DB4595F401E611 /* AdminWorkspaceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdminWorkspaceSheet.swift; sourceTree = "<group>"; };
 		6A82FAB7DF8A30F67D83C5E9 /* AppConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppConfig.swift; sourceTree = "<group>"; };
 		6CF8881722B1374AFD44BE88 /* court_bounce.caf */ = {isa = PBXFileReference; path = court_bounce.caf; sourceTree = "<group>"; };
 		790891FFAB787F7A3151B7A0 /* AppleSignInCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleSignInCard.swift; sourceTree = "<group>"; };
@@ -233,6 +237,7 @@
 			isa = PBXGroup;
 			children = (
 				065BDB3AD1FD448D8915833F /* AccountTabView.swift */,
+				69145055E0DB4595F401E611 /* AdminWorkspaceSheet.swift */,
 				3EE4ED316B34F3625375A63C /* SoundPickerSheet.swift */,
 			);
 			path = Account;
@@ -241,6 +246,7 @@
 		88875308D8B302D1B74E72E5 /* Models */ = {
 			isa = PBXGroup;
 			children = (
+				2DEE2A29638DE3CFE59FA1F1 /* AdminWorkspaceModels.swift */,
 				F51636D847B263A6543BC510 /* BootstrapModels.swift */,
 				0F6BB6856A2B4A1A1AD4B0BF /* CityDemandModels.swift */,
 				37771F9F35B46561CD4240B1 /* M2Models.swift */,
@@ -539,6 +545,8 @@
 			files = (
 				94D537086721AD2102FE5540 /* APIClient.swift in Sources */,
 				2EC51A643E4F07496980D627 /* AccountTabView.swift in Sources */,
+				8076C429F94F37AC68D603EA /* AdminWorkspaceModels.swift in Sources */,
+				F4CCAA73336870D730014DED /* AdminWorkspaceSheet.swift in Sources */,
 				72F073388500851F3B1D81FB /* AppConfig.swift in Sources */,
 				91B42761C10D7D030047E74A /* AppStore.swift in Sources */,
 				2A1C945BABBFD3A4A79C58FC /* AppleSignInCard.swift in Sources */,

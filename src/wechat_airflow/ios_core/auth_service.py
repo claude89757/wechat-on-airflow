@@ -115,6 +115,27 @@ def require_active_user(connection: Connection, *, user_id: str) -> None:
         raise HTTPException(status_code=401, detail="账号不可用或已注销，请重新登录")
 
 
+def is_ios_admin(connection: Connection, *, user_id: str) -> bool:
+    row = connection.execute(
+        text(
+            """
+            SELECT 1
+            FROM zacks_ios.admin_users a
+            JOIN zacks_ios.users u ON u.id = a.user_id
+            WHERE a.user_id = :user_id AND u.status = 'active'
+            """
+        ),
+        {"user_id": user_id},
+    ).scalar_one_or_none()
+    return row is not None
+
+
+def require_ios_admin(connection: Connection, *, user_id: str) -> None:
+    require_active_user(connection, user_id=user_id)
+    if not is_ios_admin(connection, user_id=user_id):
+        raise HTTPException(status_code=403, detail="仅管理员可访问运营工作台")
+
+
 def load_user_profile(
     connection: Connection,
     *,
@@ -155,10 +176,12 @@ def load_user_profile(
         .first()
     )
     entitlement = _serialize_entitlement(dict(entitlement_row) if entitlement_row else None, now)
+    admin_flag = is_ios_admin(connection, user_id=user_id)
     return {
         "userId": str(user["id"]),
         "shortId": str(user["id"])[-6:].upper(),
         "tier": entitlement["tier"],
+        "isAdmin": admin_flag,
         "entitlement": entitlement,
         "preferences": {
             "quietHoursStart": user["quiet_hours_start"],
@@ -768,6 +791,10 @@ def delete_account(
             WHERE reporter_user_id = :user_id
             """
         ),
+        {"user_id": user_id},
+    )
+    connection.execute(
+        text("DELETE FROM zacks_ios.admin_users WHERE user_id = :user_id"),
         {"user_id": user_id},
     )
     connection.execute(

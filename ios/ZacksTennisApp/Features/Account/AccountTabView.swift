@@ -13,6 +13,7 @@ struct AccountTabView: View {
     @State private var showingOfferCodeSheet = false
     @State private var showingSoundPicker = false
     @State private var showingCityDemandSheet = false
+    @State private var showingAdminWorkspace = false
     @State private var quietStartHour = 23
     @State private var quietEndHour = 7
 
@@ -29,6 +30,10 @@ struct AccountTabView: View {
                     headerBar(palette: palette)
 
                     identityAndProCard(palette: palette)
+
+                    if store.isAdmin {
+                        adminWorkspaceEntryCard(palette: palette)
+                    }
 
                     GrandSlamThemePickerSection(themeManager: themeManager, palette: palette)
 
@@ -72,6 +77,10 @@ struct AccountTabView: View {
                     initialSegment: .board
                 )
                 .preferredColorScheme(themeManager.appearance.preferredColorScheme)
+            }
+            .sheet(isPresented: $showingAdminWorkspace) {
+                AdminWorkspaceSheet(store: store, themeManager: themeManager)
+                    .preferredColorScheme(themeManager.appearance.preferredColorScheme)
             }
             .offerCodeRedemption(isPresented: $showingOfferCodeSheet) { result in
                 switch result {
@@ -283,6 +292,60 @@ struct AccountTabView: View {
                 .stroke(Color.white.opacity(0.14), lineWidth: 1)
         )
         .shadow(color: palette.cardShadow.opacity(1.5), radius: 18, x: 0, y: 8)
+    }
+
+    private func adminWorkspaceEntryCard(palette: ThemePalette) -> some View {
+        let pendingReq = store.adminPendingSummary?.pendingRequests ?? 0
+        let openRep = store.adminPendingSummary?.openReports ?? 0
+
+        return Button {
+            Haptics.medium()
+            showingAdminWorkspace = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "shield.checkered")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 40, height: 40)
+                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("运营工作台")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(palette.textPrimary)
+                        Text("Admin")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(palette.accentSoft, in: Capsule())
+                            .foregroundStyle(palette.accent)
+                    }
+                    Text("审批场馆需求、处理举报与管理内部体验 Pro")
+                        .font(.caption2)
+                        .foregroundStyle(palette.textSecondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                if pendingReq + openRep > 0 {
+                    Text("待办 \(pendingReq + openRep)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(palette.warning.opacity(0.18), in: Capsule())
+                        .foregroundStyle(palette.warning)
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(palette.textTertiary)
+            }
+            .padding(14)
+            .slamCard(palette: palette, cornerRadius: 20)
+        }
+        .buttonStyle(.plain)
     }
 
     private func proActionPill(_ title: String, action: @escaping () -> Void) -> some View {

@@ -343,4 +343,12 @@ IOS_SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
         PRIMARY KEY (blocker_user_id, blocked_user_id)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS zacks_ios.admin_users (
+        user_id text PRIMARY KEY REFERENCES zacks_ios.users(id) ON DELETE CASCADE,
+        role text NOT NULL DEFAULT 'owner',
+        granted_by text NOT NULL DEFAULT 'system',
+        created_at timestamptz NOT NULL
+    )
+    """,
 )

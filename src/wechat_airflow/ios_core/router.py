@@ -19,6 +19,18 @@ from wechat_airflow.host_core.domain import (
     utc_now,
 )
 
+from .admin_service import (
+    approve_admin_request,
+    get_ios_admin_overview,
+    list_admin_ios_users,
+    list_admin_reports,
+    list_admin_requests,
+    merge_admin_request,
+    reject_admin_request,
+    resolve_admin_report,
+    set_admin_comp_pro,
+    update_admin_request_status,
+)
 from .apns import DEFAULT_SOUND_PREFERENCE
 from .apple_auth import AppleAuthClient, AppleAuthError, HttpAppleAuthClient
 from .auth_service import (
@@ -29,6 +41,7 @@ from .auth_service import (
     logout_device,
     normalize_device_id,
     require_active_user,
+    require_ios_admin,
     rotate_refresh_token,
     sign_in_with_apple,
     verify_access_token,
@@ -178,6 +191,35 @@ class BlockUserPayload(BaseModel):
     blockedUserId: str
 
 
+class AdminApproveRequestPayload(BaseModel):
+    title: str | None = None
+    status: str | None = None
+    updateText: str | None = None
+
+
+class AdminUpdateStatusPayload(BaseModel):
+    status: str
+    updateText: str
+
+
+class AdminRejectRequestPayload(BaseModel):
+    reason: str | None = None
+
+
+class AdminMergeRequestPayload(BaseModel):
+    targetRequestId: str
+
+
+class AdminResolveReportPayload(BaseModel):
+    action: str
+    note: str | None = None
+
+
+class AdminCompProPayload(BaseModel):
+    action: str
+    durationDays: int = 0
+
+
 class CreateSubscriptionRequest(BaseModel):
     venueIds: list[str]
     startTime: str
@@ -282,6 +324,8 @@ def ios_bootstrap(
             "userId": None,
             "shortId": None,
             "tier": "free",
+            "isAdmin": False,
+            "adminSummary": None,
             "activeSubscriptions": 0,
             "pushesToday": 0,
             "preferences": None,
@@ -320,11 +364,22 @@ def ios_bootstrap(
                 ).scalar_one_or_none()
                 or 0
             )
+            admin_summary: dict[str, int] | None = None
+            if profile.get("isAdmin"):
+                ov = get_ios_admin_overview(
+                    connection, now=now, comments_mode=settings.demand_comments_mode
+                )
+                admin_summary = {
+                    "pendingRequests": int(ov["pendingRequests"]),
+                    "openReports": int(ov["openReports"]),
+                }
             identity_payload = {
                 "authenticated": True,
                 "userId": profile["userId"],
                 "shortId": profile["shortId"],
                 "tier": profile["tier"],
+                "isAdmin": bool(profile.get("isAdmin")),
+                "adminSummary": admin_summary,
                 "activeSubscriptions": active_subs,
                 "pushesToday": pushes_today,
                 "preferences": profile["preferences"],
@@ -586,6 +641,191 @@ def ios_block_user(
             connection,
             blocker_user_id=principal.user_id,
             blocked_user_id=body.blockedUserId,
+            now=now,
+        )
+
+
+@router.get("/admin/overview")
+def ios_admin_overview(request: Request) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        require_ios_admin(connection, user_id=principal.user_id)
+        return get_ios_admin_overview(
+            connection, now=now, comments_mode=settings.demand_comments_mode
+        )
+
+
+@router.get("/admin/requests")
+def ios_admin_list_requests(
+    request: Request,
+    moderation: str = "all",
+    status: str | None = None,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        require_ios_admin(connection, user_id=principal.user_id)
+        return list_admin_requests(connection, moderation_filter=moderation, status_filter=status)
+
+
+@router.post("/admin/requests/{request_id}/approve")
+def ios_admin_approve_request(
+    request_id: str,
+    request: Request,
+    body: AdminApproveRequestPayload,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        require_ios_admin(connection, user_id=principal.user_id)
+        return approve_admin_request(
+            connection,
+            request_id=request_id,
+            normalized_title=body.title,
+            status=body.status,
+            update_text=body.updateText,
+            now=now,
+        )
+
+
+@router.post("/admin/requests/{request_id}/status")
+def ios_admin_update_request_status(
+    request_id: str,
+    request: Request,
+    body: AdminUpdateStatusPayload,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        require_ios_admin(connection, user_id=principal.user_id)
+        return update_admin_request_status(
+            connection,
+            request_id=request_id,
+            status=body.status,
+            update_text=body.updateText,
+            now=now,
+        )
+
+
+@router.post("/admin/requests/{request_id}/reject")
+def ios_admin_reject_request(
+    request_id: str,
+    request: Request,
+    body: AdminRejectRequestPayload,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        require_ios_admin(connection, user_id=principal.user_id)
+        return reject_admin_request(
+            connection,
+            request_id=request_id,
+            reason=body.reason,
+            now=now,
+        )
+
+
+@router.post("/admin/requests/{request_id}/merge")
+def ios_admin_merge_request(
+    request_id: str,
+    request: Request,
+    body: AdminMergeRequestPayload,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        require_ios_admin(connection, user_id=principal.user_id)
+        return merge_admin_request(
+            connection,
+            source_request_id=request_id,
+            target_request_id=body.targetRequestId,
+            now=now,
+        )
+
+
+@router.get("/admin/reports")
+def ios_admin_list_reports(request: Request, status: str = "open") -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        require_ios_admin(connection, user_id=principal.user_id)
+        return list_admin_reports(connection, status_filter=status)
+
+
+@router.post("/admin/reports/{report_id}/resolve")
+def ios_admin_resolve_report(
+    report_id: str,
+    request: Request,
+    body: AdminResolveReportPayload,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        require_ios_admin(connection, user_id=principal.user_id)
+        return resolve_admin_report(
+            connection,
+            report_id=report_id,
+            action=body.action,
+            note=body.note,
+            now=now,
+        )
+
+
+@router.get("/admin/users")
+def ios_admin_list_users(request: Request, q: str | None = None) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        require_ios_admin(connection, user_id=principal.user_id)
+        return list_admin_ios_users(connection, query=q, now=now)
+
+
+@router.post("/admin/users/{target_user_id}/pro")
+def ios_admin_set_user_pro(
+    target_user_id: str,
+    request: Request,
+    body: AdminCompProPayload,
+) -> dict[str, Any]:
+    ensure_ios_schema()
+    settings = _ios_settings()
+    now = utc_now()
+    principal = _principal(request, settings=settings, now=now, required=True)
+    assert principal is not None
+    with transaction() as connection:
+        require_ios_admin(connection, user_id=principal.user_id)
+        return set_admin_comp_pro(
+            connection,
+            target_user_id=target_user_id,
+            action=body.action,
+            duration_days=body.durationDays,
             now=now,
         )
 
