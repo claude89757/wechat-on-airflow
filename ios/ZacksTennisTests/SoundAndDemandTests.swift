@@ -101,5 +101,29 @@ final class SoundAndDemandTests: XCTestCase {
         let decodedLegacy = try JSONDecoder().decode(IosBootstrapResponse.self, from: Data(legacyJSON.utf8))
         XCTAssertNil(decodedLegacy.activeSelection)
         XCTAssertNil(decodedLegacy.catalog)
+        XCTAssertNil(decodedLegacy.identity.isAdmin)
+        XCTAssertNil(decodedLegacy.identity.adminSummary)
+    }
+
+    func testAdminIdentityFieldsDecodeWhenAuthorizedAndStayHiddenByDefault() throws {
+        let adminJSON = """
+        {
+          "authenticated": true,
+          "userId": "00000000-0000-0000-0000-0000007ec0dc",
+          "shortId": "7EC0DC",
+          "tier": "pro",
+          "isAdmin": true,
+          "adminSummary": { "pendingRequests": 2, "openReports": 1 },
+          "activeSubscriptions": 3,
+          "pushesToday": 4,
+          "preferences": null,
+          "entitlement": null
+        }
+        """
+        let identity = try JSONDecoder().decode(IdentitySummary.self, from: Data(adminJSON.utf8))
+        XCTAssertEqual(identity.isAdmin, true)
+        XCTAssertEqual(identity.adminSummary?.pendingRequests, 2)
+        XCTAssertEqual(identity.adminSummary?.openReports, 1)
+        XCTAssertEqual(identity.adminSummary?.totalActionable, 3)
     }
 }

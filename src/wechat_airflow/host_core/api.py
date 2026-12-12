@@ -1515,6 +1515,188 @@ def delete_invite(invite_id: str, request: Request) -> dict[str, Any]:
     return {"success": True}
 
 
+@app.get(f"{API_PREFIX}/admin/ios/overview")
+def web_admin_ios_overview(request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    from wechat_airflow.ios_core.admin_service import get_ios_admin_overview
+    from wechat_airflow.ios_core.database import ensure_ios_schema
+    from wechat_airflow.ios_core.settings import load_ios_settings
+
+    ensure_ios_schema()
+    settings = load_ios_settings()
+    with transaction() as connection:
+        return get_ios_admin_overview(
+            connection, now=utc_now(), comments_mode=settings.demand_comments_mode
+        )
+
+
+@app.get(f"{API_PREFIX}/admin/ios/requests")
+def web_admin_ios_requests(
+    request: Request,
+    moderation: str = "all",
+    status: str | None = None,
+) -> dict[str, Any]:
+    _require_admin(request)
+    from wechat_airflow.ios_core.admin_service import list_admin_requests
+    from wechat_airflow.ios_core.database import ensure_ios_schema
+
+    ensure_ios_schema()
+    with transaction() as connection:
+        return list_admin_requests(connection, moderation_filter=moderation, status_filter=status)
+
+
+@app.post(f"{API_PREFIX}/admin/ios/requests/{{request_id}}/approve")
+def web_admin_ios_approve_request(
+    request_id: str,
+    request: Request,
+    payload: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    _require_admin(request)
+    from wechat_airflow.ios_core.admin_service import approve_admin_request
+    from wechat_airflow.ios_core.database import ensure_ios_schema
+
+    ensure_ios_schema()
+    with transaction() as connection:
+        return approve_admin_request(
+            connection,
+            request_id=request_id,
+            normalized_title=payload.get("title"),
+            status=payload.get("status"),
+            update_text=payload.get("updateText"),
+            now=utc_now(),
+        )
+
+
+@app.post(f"{API_PREFIX}/admin/ios/requests/{{request_id}}/status")
+def web_admin_ios_update_request_status(
+    request_id: str,
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    _require_admin(request)
+    from wechat_airflow.ios_core.admin_service import update_admin_request_status
+    from wechat_airflow.ios_core.database import ensure_ios_schema
+
+    ensure_ios_schema()
+    with transaction() as connection:
+        return update_admin_request_status(
+            connection,
+            request_id=request_id,
+            status=str(payload.get("status") or ""),
+            update_text=str(payload.get("updateText") or ""),
+            now=utc_now(),
+        )
+
+
+@app.post(f"{API_PREFIX}/admin/ios/requests/{{request_id}}/reject")
+def web_admin_ios_reject_request(
+    request_id: str,
+    request: Request,
+    payload: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    _require_admin(request)
+    from wechat_airflow.ios_core.admin_service import reject_admin_request
+    from wechat_airflow.ios_core.database import ensure_ios_schema
+
+    ensure_ios_schema()
+    with transaction() as connection:
+        return reject_admin_request(
+            connection,
+            request_id=request_id,
+            reason=payload.get("reason"),
+            now=utc_now(),
+        )
+
+
+@app.post(f"{API_PREFIX}/admin/ios/requests/{{request_id}}/merge")
+def web_admin_ios_merge_request(
+    request_id: str,
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    _require_admin(request)
+    from wechat_airflow.ios_core.admin_service import merge_admin_request
+    from wechat_airflow.ios_core.database import ensure_ios_schema
+
+    ensure_ios_schema()
+    with transaction() as connection:
+        return merge_admin_request(
+            connection,
+            source_request_id=request_id,
+            target_request_id=str(payload.get("targetRequestId") or ""),
+            now=utc_now(),
+        )
+
+
+@app.get(f"{API_PREFIX}/admin/ios/reports")
+def web_admin_ios_reports(request: Request, status: str = "open") -> dict[str, Any]:
+    _require_admin(request)
+    from wechat_airflow.ios_core.admin_service import list_admin_reports
+    from wechat_airflow.ios_core.database import ensure_ios_schema
+
+    ensure_ios_schema()
+    with transaction() as connection:
+        return list_admin_reports(connection, status_filter=status)
+
+
+@app.post(f"{API_PREFIX}/admin/ios/reports/{{report_id}}/resolve")
+def web_admin_ios_resolve_report(
+    report_id: str,
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    _require_admin(request)
+    from wechat_airflow.ios_core.admin_service import resolve_admin_report
+    from wechat_airflow.ios_core.database import ensure_ios_schema
+
+    ensure_ios_schema()
+    with transaction() as connection:
+        return resolve_admin_report(
+            connection,
+            report_id=report_id,
+            action=str(payload.get("action") or ""),
+            note=payload.get("note"),
+            now=utc_now(),
+        )
+
+
+@app.get(f"{API_PREFIX}/admin/ios/users")
+def web_admin_ios_users(request: Request, q: str | None = None) -> dict[str, Any]:
+    _require_admin(request)
+    from wechat_airflow.ios_core.admin_service import list_admin_ios_users
+    from wechat_airflow.ios_core.database import ensure_ios_schema
+
+    ensure_ios_schema()
+    with transaction() as connection:
+        return list_admin_ios_users(connection, query=q, now=utc_now())
+
+
+@app.post(f"{API_PREFIX}/admin/ios/users/{{target_user_id}}/pro")
+def web_admin_ios_set_user_pro(
+    target_user_id: str,
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    _require_admin(request)
+    from wechat_airflow.ios_core.admin_service import set_admin_comp_pro
+    from wechat_airflow.ios_core.database import ensure_ios_schema
+
+    ensure_ios_schema()
+    raw_days = payload.get("durationDays", 0)
+    try:
+        days = int(raw_days)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="durationDays 必须是整数") from None
+    with transaction() as connection:
+        return set_admin_comp_pro(
+            connection,
+            target_user_id=target_user_id,
+            action=str(payload.get("action") or ""),
+            duration_days=days,
+            now=utc_now(),
+        )
+
+
 @app.post(f"{API_PREFIX}/internal/observations")
 def internal_observation(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     result = ingest_observation(payload)

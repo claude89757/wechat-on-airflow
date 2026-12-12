@@ -46,6 +46,11 @@ final class AppStore: ObservableObject {
     @Published var isLoadingDemandRequests = false
     @Published var inFlightDemandVotes: Set<String> = []
     @Published var inFlightDemandTags: Set<String> = []
+    @Published var adminOverview: AdminOverviewResponse?
+    @Published var adminRequests: [AdminVenueRequestItem] = []
+    @Published var adminReports: [AdminReportItem] = []
+    @Published var adminUsers: [AdminIosUserItem] = []
+    @Published var isLoadingAdminWorkspace = false
     @Published var bootstrap: IosBootstrapResponse? {
         didSet {
             daySnapshotsByKey.removeAll(keepingCapacity: true)
@@ -364,6 +369,14 @@ final class AppStore: ObservableObject {
 
     var isPro: Bool {
         isAuthenticated && bootstrap?.identity.tier == "pro"
+    }
+
+    var isAdmin: Bool {
+        isAuthenticated && bootstrap?.identity.isAdmin == true
+    }
+
+    var adminPendingSummary: AdminPendingSummary? {
+        isAdmin ? bootstrap?.identity.adminSummary : nil
     }
 
     var hasActiveAutoRenewingSubscription: Bool {
@@ -1108,6 +1121,126 @@ final class AppStore: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
             await handleUnauthorizedIfSessionCleared(error)
+            return false
+        }
+    }
+
+    func loadAdminWorkspace(
+        moderation: String = "all",
+        reportStatus: String = "open",
+        userQuery: String? = nil
+    ) async {
+        guard isAdmin else { return }
+        isLoadingAdminWorkspace = true
+        defer { isLoadingAdminWorkspace = false }
+        do {
+            async let ov = apiClient.fetchAdminOverview()
+            async let reqs = apiClient.fetchAdminRequests(moderation: moderation)
+            async let reps = apiClient.fetchAdminReports(status: reportStatus)
+            async let usrs = apiClient.fetchAdminUsers(query: userQuery)
+            let (overviewRes, requestsRes, reportsRes, usersRes) = try await (ov, reqs, reps, usrs)
+            adminOverview = overviewRes
+            adminRequests = requestsRes.items
+            adminReports = reportsRes.items
+            adminUsers = usersRes.users
+            errorMessage = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+            await handleUnauthorizedIfSessionCleared(error)
+        }
+    }
+
+    func adminApproveRequest(
+        id: String,
+        title: String?,
+        status: String?,
+        updateText: String?
+    ) async -> Bool {
+        do {
+            try await apiClient.approveAdminRequest(id: id, title: title, status: status, updateText: updateText)
+            statusBanner = "已审核通过并公开公示"
+            errorMessage = nil
+            await refresh()
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func adminUpdateRequestStatus(id: String, status: String, updateText: String) async -> Bool {
+        do {
+            try await apiClient.updateAdminRequestStatus(id: id, status: status, updateText: updateText)
+            statusBanner = "官方进度已更新并同步公示"
+            errorMessage = nil
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func adminRejectRequest(id: String, reason: String?) async -> Bool {
+        do {
+            try await apiClient.rejectAdminRequest(id: id, reason: reason)
+            statusBanner = "已驳回/下架该需求单"
+            errorMessage = nil
+            await refresh()
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func adminMergeRequest(sourceID: String, targetID: String) async -> Bool {
+        do {
+            try await apiClient.mergeAdminRequest(sourceID: sourceID, targetID: targetID)
+            statusBanner = "已合并至目标主需求单"
+            errorMessage = nil
+            await refresh()
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func adminResolveReport(id: String, action: String, note: String? = nil) async -> Bool {
+        do {
+            try await apiClient.resolveAdminReport(id: id, action: action, note: note)
+            statusBanner = action == "remove_content" ? "已下架对应需求单并结案" : "举报已标记结案"
+            errorMessage = nil
+            await refresh()
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func adminSetCompPro(userID: String, action: String, durationDays: Int = 0) async -> Bool {
+        do {
+            let res = try await apiClient.setAdminCompPro(userID: userID, action: action, durationDays: durationDays)
+            statusBanner = res.message
+            errorMessage = nil
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            errorMessage = error.localizedDescription
             return false
         }
     }

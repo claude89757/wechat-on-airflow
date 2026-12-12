@@ -150,7 +150,29 @@ export function AdminPanel({ receipt }: { receipt: VerificationReceipt }) {
     <div className="ops-panel admin-panel">
       <div className="ops-intro admin-intro">
         <ShieldCheckIcon size={30} weight="duotone" />
-        <div><strong>管理后台</strong><p>管理邀请码、用户活跃、订阅和邮件生命周期。</p></div>
+        <div>
+          <strong>管理后台</strong>
+          <p>管理邀请码、用户活跃、订阅和邮件生命周期。</p>
+          <p style={{ marginTop: 8 }}>
+            <a
+              href="/admin/"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                padding: "6px 12px",
+                borderRadius: 999,
+                background: "#176f65",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                textDecoration: "none",
+              }}
+            >
+              打开独立大屏运营工作台（iOS 需求审核 · 举报 · 会员）↗
+            </a>
+          </p>
+        </div>
       </div>
       <div className="ops-tabs">
         <button type="button" className={tab === "invites" ? "selected" : ""} onClick={() => setTab("invites")}>邀请码管理</button>

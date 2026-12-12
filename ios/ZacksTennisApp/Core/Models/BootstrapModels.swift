@@ -120,6 +120,8 @@ struct IdentitySummary: Codable, Equatable, Sendable {
     let userId: String?
     let shortId: String?
     let tier: String
+    let isAdmin: Bool?
+    let adminSummary: AdminPendingSummary?
     let activeSubscriptions: Int
     let pushesToday: Int
     let preferences: UserPreferences?
@@ -130,6 +132,8 @@ struct IdentitySummary: Codable, Equatable, Sendable {
         userId: String?,
         shortId: String? = nil,
         tier: String,
+        isAdmin: Bool? = nil,
+        adminSummary: AdminPendingSummary? = nil,
         activeSubscriptions: Int,
         pushesToday: Int,
         preferences: UserPreferences? = nil,
@@ -139,6 +143,8 @@ struct IdentitySummary: Codable, Equatable, Sendable {
         self.userId = userId
         self.shortId = shortId
         self.tier = tier
+        self.isAdmin = isAdmin
+        self.adminSummary = adminSummary
         self.activeSubscriptions = activeSubscriptions
         self.pushesToday = pushesToday
         self.preferences = preferences

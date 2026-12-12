@@ -80,6 +80,17 @@ protocol TennisAPIClient: Sendable {
     func submitVenueRequestPrivateNote(id: String, noteText: String) async throws -> PrivateNoteResponse
     func reportVenueRequest(id: String, reason: String, detail: String?) async throws -> ReportContentResponse
     func blockUser(blockedUserId: String) async throws -> BlockUserResponse
+
+    func fetchAdminOverview() async throws -> AdminOverviewResponse
+    func fetchAdminRequests(moderation: String) async throws -> AdminRequestsResponse
+    func approveAdminRequest(id: String, title: String?, status: String?, updateText: String?) async throws
+    func updateAdminRequestStatus(id: String, status: String, updateText: String) async throws
+    func rejectAdminRequest(id: String, reason: String?) async throws
+    func mergeAdminRequest(sourceID: String, targetID: String) async throws
+    func fetchAdminReports(status: String) async throws -> AdminReportsResponse
+    func resolveAdminReport(id: String, action: String, note: String?) async throws
+    func fetchAdminUsers(query: String?) async throws -> AdminUsersResponse
+    func setAdminCompPro(userID: String, action: String, durationDays: Int) async throws -> AdminCompProResponse
 }
 
 extension TennisAPIClient {
@@ -145,6 +156,46 @@ extension TennisAPIClient {
 
     func blockUser(blockedUserId: String) async throws -> BlockUserResponse {
         throw APIError.networkUnavailable("屏蔽服务暂不可用")
+    }
+
+    func fetchAdminOverview() async throws -> AdminOverviewResponse {
+        throw APIError.serverError(statusCode: 403, message: "仅管理员可访问")
+    }
+
+    func fetchAdminRequests(moderation: String) async throws -> AdminRequestsResponse {
+        AdminRequestsResponse(items: [])
+    }
+
+    func approveAdminRequest(id: String, title: String?, status: String?, updateText: String?) async throws {
+        throw APIError.serverError(statusCode: 403, message: "仅管理员可访问")
+    }
+
+    func updateAdminRequestStatus(id: String, status: String, updateText: String) async throws {
+        throw APIError.serverError(statusCode: 403, message: "仅管理员可访问")
+    }
+
+    func rejectAdminRequest(id: String, reason: String?) async throws {
+        throw APIError.serverError(statusCode: 403, message: "仅管理员可访问")
+    }
+
+    func mergeAdminRequest(sourceID: String, targetID: String) async throws {
+        throw APIError.serverError(statusCode: 403, message: "仅管理员可访问")
+    }
+
+    func fetchAdminReports(status: String) async throws -> AdminReportsResponse {
+        AdminReportsResponse(items: [])
+    }
+
+    func resolveAdminReport(id: String, action: String, note: String?) async throws {
+        throw APIError.serverError(statusCode: 403, message: "仅管理员可访问")
+    }
+
+    func fetchAdminUsers(query: String?) async throws -> AdminUsersResponse {
+        AdminUsersResponse(users: [])
+    }
+
+    func setAdminCompPro(userID: String, action: String, durationDays: Int) async throws -> AdminCompProResponse {
+        throw APIError.serverError(statusCode: 403, message: "仅管理员可访问")
     }
 }
 
@@ -487,6 +538,122 @@ final class URLSessionTennisAPIClient: TennisAPIClient, Sendable {
             method: "POST",
             path: "api/ios/blocks",
             body: Body(blockedUserId: blockedUserId),
+            authMode: .required
+        )
+    }
+
+    func fetchAdminOverview() async throws -> AdminOverviewResponse {
+        try await send(
+            method: "GET",
+            pathComponents: ["api", "ios", "admin", "overview"],
+            authMode: .required
+        )
+    }
+
+    func fetchAdminRequests(moderation: String) async throws -> AdminRequestsResponse {
+        try await send(
+            method: "GET",
+            pathComponents: ["api", "ios", "admin", "requests"],
+            queryItems: [URLQueryItem(name: "moderation", value: moderation)],
+            authMode: .required
+        )
+    }
+
+    func approveAdminRequest(id: String, title: String?, status: String?, updateText: String?) async throws {
+        struct Body: Encodable {
+            let title: String?
+            let status: String?
+            let updateText: String?
+        }
+        let _: EmptyResponse = try await send(
+            method: "POST",
+            pathComponents: ["api", "ios", "admin", "requests", id, "approve"],
+            body: Body(title: title, status: status, updateText: updateText),
+            authMode: .required
+        )
+    }
+
+    func updateAdminRequestStatus(id: String, status: String, updateText: String) async throws {
+        struct Body: Encodable {
+            let status: String
+            let updateText: String
+        }
+        let _: EmptyResponse = try await send(
+            method: "POST",
+            pathComponents: ["api", "ios", "admin", "requests", id, "status"],
+            body: Body(status: status, updateText: updateText),
+            authMode: .required
+        )
+    }
+
+    func rejectAdminRequest(id: String, reason: String?) async throws {
+        struct Body: Encodable {
+            let reason: String?
+        }
+        let _: EmptyResponse = try await send(
+            method: "POST",
+            pathComponents: ["api", "ios", "admin", "requests", id, "reject"],
+            body: Body(reason: reason),
+            authMode: .required
+        )
+    }
+
+    func mergeAdminRequest(sourceID: String, targetID: String) async throws {
+        struct Body: Encodable {
+            let targetRequestId: String
+        }
+        let _: EmptyResponse = try await send(
+            method: "POST",
+            pathComponents: ["api", "ios", "admin", "requests", sourceID, "merge"],
+            body: Body(targetRequestId: targetID),
+            authMode: .required
+        )
+    }
+
+    func fetchAdminReports(status: String) async throws -> AdminReportsResponse {
+        try await send(
+            method: "GET",
+            pathComponents: ["api", "ios", "admin", "reports"],
+            queryItems: [URLQueryItem(name: "status", value: status)],
+            authMode: .required
+        )
+    }
+
+    func resolveAdminReport(id: String, action: String, note: String?) async throws {
+        struct Body: Encodable {
+            let action: String
+            let note: String?
+        }
+        let _: EmptyResponse = try await send(
+            method: "POST",
+            pathComponents: ["api", "ios", "admin", "reports", id, "resolve"],
+            body: Body(action: action, note: note),
+            authMode: .required
+        )
+    }
+
+    func fetchAdminUsers(query: String?) async throws -> AdminUsersResponse {
+        var items: [URLQueryItem] = []
+        if let query, !query.isEmpty {
+            items.append(URLQueryItem(name: "q", value: query))
+        }
+        return try await send(
+            method: "GET",
+            pathComponents: ["api", "ios", "admin", "users"],
+            queryItems: items,
+            authMode: .required
+        )
+    }
+
+    func setAdminCompPro(userID: String, action: String, durationDays: Int) async throws -> AdminCompProResponse {
+        struct Body: Encodable {
+            let action: String
+            let durationDays: Int
+        }
+        return try await send(
+            method: "POST",
+            pathComponents: ["api", "ios", "admin", "users", userID, "pro"],
+            body: Body(action: action, durationDays: durationDays),
             authMode: .required
         )
     }
