@@ -64,97 +64,108 @@ struct VenueDetailSheet: View {
         let isFavorite = store.favoriteVenueIDs.contains(currentVenue.id)
 
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    heroHeader(meta: meta, snapshot: snapshot, isFavorite: isFavorite, palette: palette)
-
-                    if let error = store.errorMessage {
-                        FloatingToastView(message: error, isError: true, palette: palette) {
-                            withAnimation { store.errorMessage = nil }
-                        }
-                    }
-
-                    datePillsStrip(palette: palette)
-
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("各球场连续可订时间轴")
-                                .font(.subheadline.weight(.bold))
+            List {
+                if let error = store.errorMessage {
+                    Section {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(palette.warning)
+                                .accessibilityHidden(true)
+                            Text(error)
+                                .font(.subheadline)
                                 .foregroundStyle(palette.textPrimary)
-                            Text("已自动合并重叠碎片时段 · 轻点时段即可复制订场口令")
-                                .font(.caption2)
-                                .foregroundStyle(palette.textTertiary)
-                        }
-                        Spacer()
-                        Button {
-                            Haptics.light()
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                eveningOnly.toggle()
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button {
+                                store.errorMessage = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(palette.textSecondary)
+                                    .frame(minWidth: 44, minHeight: 44)
                             }
-                        } label: {
-                            Text("仅晚间")
-                                .font(.caption.weight(.bold))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(eveningOnly ? palette.accentSoft : palette.surface, in: Capsule())
-                                .foregroundStyle(eveningOnly ? palette.accent : palette.textSecondary)
-                                .overlay(
-                                    Capsule().stroke(
-                                        eveningOnly ? palette.accent.opacity(0.6) : palette.border,
-                                        lineWidth: 1
-                                    )
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if copiedBanner {
-                        FloatingToastView(
-                            message: "已复制「\(currentVenue.bookingChannel.miniProgramName ?? currentVenue.name)」口令，打开微信粘贴即可订场",
-                            isError: false,
-                            palette: palette
-                        ) {
-                            withAnimation { copiedBanner = false }
-                        }
-                    }
-
-                    if filteredCourts.isEmpty {
-                        emptyTimelineCard(palette: palette)
-                    } else {
-                        ForEach(filteredCourts) { row in
-                            courtTimelineCard(row: row, palette: palette)
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("关闭错误提示")
                         }
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 24)
+
+                if copiedBanner {
+                    Section {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(palette.openSlot)
+                                .accessibilityHidden(true)
+                            Text("已复制「\(currentVenue.bookingChannel.miniProgramName ?? currentVenue.name)」口令，打开微信粘贴即可订场。")
+                                .font(.subheadline)
+                                .foregroundStyle(palette.textPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button {
+                                copiedBanner = false
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(palette.textSecondary)
+                                    .frame(minWidth: 44, minHeight: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("关闭复制提示")
+                        }
+                    }
+                }
+
+                summarySection(meta: meta, snapshot: snapshot, palette: palette)
+                filterSection(palette: palette)
+
+                if filteredCourts.isEmpty {
+                    Section {
+                        emptyTimelineState(palette: palette)
+                            .listRowBackground(Color.clear)
+                    }
+                } else {
+                    Section {
+                        ForEach(filteredCourts) { row in
+                            courtTimelineRow(row: row, palette: palette)
+                        }
+                    } header: {
+                        Text("各球场可订时间轴")
+                    } footer: {
+                        Text("绿色 = 可订 · ★ = 晚间黄金时段（18:00–22:00）。已自动合并相邻时段，轻点时段即可复制订场口令。")
+                    }
+                }
             }
-            .background(palette.canvas.ignoresSafeArea())
+            .listStyle(.insetGrouped)
+            .refreshable {
+                await store.refreshVenueDetail(venueID: currentVenue.id)
+            }
             .navigationTitle(currentVenue.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { dismiss() }
-                        .foregroundStyle(palette.accent)
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         Haptics.light()
-                        Task { await store.refreshVenueDetail(venueID: currentVenue.id) }
+                        store.toggleFavorite(venueID: currentVenue.id)
                     } label: {
-                        if store.isRefreshingVenueDetail {
-                            ProgressView().tint(palette.accent)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .foregroundStyle(palette.accent)
-                        }
+                        Image(systemName: isFavorite ? "star.fill" : "star")
                     }
-                    .disabled(store.isRefreshingVenueDetail)
+                    .accessibilityLabel(isFavorite ? "取消常去" : "设为常去")
+
+                    Button {
+                        Haptics.medium()
+                        store.requestCreateAlertAfterVenueDismiss(venueID: currentVenue.id)
+                        dismiss()
+                    } label: {
+                        Label("盯场", systemImage: "bell.badge")
+                    }
+                    .accessibilityLabel("为该场馆设置空场提醒")
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                stickyActionBar(palette: palette)
+                bookingBar(palette: palette)
             }
             .onChange(of: store.selectedVenueInitialDateISO) { _, newDate in
                 if let newDate, !newDate.isEmpty {
@@ -162,177 +173,152 @@ struct VenueDetailSheet: View {
                 }
             }
         }
+        .tint(palette.accent)
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
     }
 
-    private func heroHeader(
+    // MARK: - Sections
+
+    private func summarySection(
         meta: VenueMetadata,
         snapshot: VenueDaySnapshot,
-        isFavorite: Bool,
         palette: ThemePalette
     ) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
+        Section {
+            VStack(alignment: .leading, spacing: 8) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("\(meta.district.rawValue) · \(meta.surfaceBadge)")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3.5)
-                            .background(Color.white.opacity(0.18), in: Capsule())
-                            .foregroundStyle(.white)
-
-                        Text("● \(TimestampFormatter.relativeInspectionLabel(from: currentVenue.lastInspectionAt))")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(palette.heroHighlight)
+                            .font(.subheadline)
+                            .foregroundStyle(palette.textSecondary)
+                        Spacer(minLength: 8)
+                        availabilityBadge(count: snapshot.totalBlockCount, palette: palette)
                     }
-
-                    Text(currentVenue.name)
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(palette.heroPrimaryText)
-
-                    if let mini = currentVenue.bookingChannel.miniProgramName, !mini.isEmpty {
-                        Label("微信官方小程序：\(mini)", systemImage: "arrow.up.right.square")
-                            .font(.caption)
-                            .foregroundStyle(palette.heroSecondaryText)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(meta.district.rawValue) · \(meta.surfaceBadge)")
+                            .font(.subheadline)
+                            .foregroundStyle(palette.textSecondary)
+                        availabilityBadge(count: snapshot.totalBlockCount, palette: palette)
                     }
                 }
 
-                Spacer()
+                HStack(spacing: 6) {
+                    Image(systemName: "clock")
+                        .font(.footnote)
+                        .foregroundStyle(palette.textTertiary)
+                        .accessibilityHidden(true)
+                    Text(TimestampFormatter.relativeInspectionLabel(from: currentVenue.lastInspectionAt))
+                        .font(.footnote)
+                        .foregroundStyle(palette.textSecondary)
+                }
 
-                VStack(alignment: .trailing, spacing: 8) {
-                    Button {
-                        Haptics.light()
-                        store.toggleFavorite(venueID: currentVenue.id)
-                    } label: {
-                        Image(systemName: isFavorite ? "star.fill" : "star")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(isFavorite ? Color(hex: 0xFCD34D) : Color.white.opacity(0.85))
-                            .frame(width: 34, height: 34)
-                            .background(Color.white.opacity(0.16), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-
-                    VStack(alignment: .trailing, spacing: 1) {
-                        Text("\(snapshot.totalBlockCount)")
-                            .font(.title2.weight(.heavy).monospacedDigit())
-                            .foregroundStyle(palette.heroHighlight)
-                        Text("合并时段")
-                            .font(.caption2)
-                            .foregroundStyle(palette.heroSecondaryText)
-                    }
+                if let mini = currentVenue.bookingChannel.miniProgramName, !mini.isEmpty {
+                    Label("微信订场小程序：\(mini)", systemImage: "arrow.up.right.square")
+                        .font(.footnote)
+                        .foregroundStyle(palette.textSecondary)
                 }
             }
+            .padding(.vertical, 2)
         }
-        .padding(16)
-        .background(
-            LinearGradient(
-                colors: palette.heroColors,
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
-        )
-        .shadow(color: palette.cardShadow.opacity(1.5), radius: 16, x: 0, y: 8)
     }
 
-    private func datePillsStrip(palette: ThemePalette) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(availableDateTabs) { option in
-                    let isSelected = selectedDateISO == option.isoDate
-                    let daySnap = SlotTimelineEngine.snapshot(for: currentVenue, on: option.isoDate)
-                    Button {
-                        Haptics.light()
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                            selectedDateISO = option.isoDate
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(option.fullDisplayLabel)
-                                .font(.caption.weight(.bold).monospacedDigit())
-                            if daySnap.totalBlockCount > 0 {
-                                Text("\(daySnap.totalBlockCount)")
-                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        isSelected ? Color.black.opacity(0.18) : palette.openSlotSoft,
-                                        in: Capsule()
-                                    )
-                                    .foregroundStyle(isSelected ? palette.accentForeground : palette.openSlot)
+    @ViewBuilder
+    private func availabilityBadge(count: Int, palette: ThemePalette) -> some View {
+        if count > 0 {
+            Label("\(count) 段可订", systemImage: "checkmark.circle.fill")
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(palette.openSlot)
+        } else {
+            Text("暂无可订空位")
+                .font(.subheadline)
+                .foregroundStyle(palette.textSecondary)
+        }
+    }
+
+    private func filterSection(palette: ThemePalette) -> some View {
+        Section {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(availableDateTabs) { option in
+                        let isSelected = selectedDateISO == option.isoDate
+                        let daySnap = SlotTimelineEngine.snapshot(for: currentVenue, on: option.isoDate)
+                        Button {
+                            Haptics.light()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                selectedDateISO = option.isoDate
                             }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(option.fullDisplayLabel)
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                                if daySnap.totalBlockCount > 0 {
+                                    Text("\(daySnap.totalBlockCount)")
+                                        .font(.caption.weight(.semibold).monospacedDigit())
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            isSelected ? Color.black.opacity(0.18) : palette.openSlotSoft,
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(isSelected ? palette.accentForeground : palette.openSlot)
+                                }
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(minHeight: 44)
+                            .background(
+                                isSelected ? palette.accent : Color(uiColor: .tertiarySystemFill),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                            .foregroundStyle(isSelected ? palette.accentForeground : palette.textPrimary)
                         }
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 9)
-                        .background(isSelected ? palette.accent : palette.surface, in: Capsule())
-                        .foregroundStyle(isSelected ? palette.accentForeground : palette.textPrimary)
-                        .overlay(
-                            Capsule().stroke(isSelected ? Color.clear : palette.border, lineWidth: 1)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(
+                            daySnap.totalBlockCount > 0
+                                ? "\(option.fullDisplayLabel)，\(daySnap.totalBlockCount) 段可订"
+                                : "\(option.fullDisplayLabel)，暂无空位"
                         )
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
                 }
             }
+            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+
+            Toggle("仅看晚间黄金时段（18:00–22:00）", isOn: $eveningOnly)
         }
     }
 
-    private func courtTimelineCard(row: CourtTimelineRow, palette: ThemePalette) -> some View {
+    private func courtTimelineRow(row: CourtTimelineRow, palette: ThemePalette) -> some View {
         let blocksToShow = eveningOnly ? row.blocks.filter(\.isPrimeEvening) : row.blocks
 
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(row.courtName)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(palette.textPrimary)
-                Text(row.courtTag)
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(
-                        row.isIndoor ? palette.openSlotSoft : palette.surfaceSecondary,
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    )
-                    .foregroundStyle(row.isIndoor ? palette.openSlot : palette.textSecondary)
-                Spacer()
-                Text("\(blocksToShow.count) 段可订")
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(palette.openSlot)
+        return VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    courtTitleCluster(row: row, palette: palette)
+                    Spacer(minLength: 8)
+                    Text("\(blocksToShow.count) 段可订")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(palette.openSlot)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    courtTitleCluster(row: row, palette: palette)
+                    Text("\(blocksToShow.count) 段可订")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(palette.openSlot)
+                }
             }
 
-            // Visual 07:00–23:00 timeline track
-            VStack(spacing: 4) {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(palette.surfaceSecondary)
-                            .frame(height: 10)
+            AvailabilityTimelineBar(
+                blocks: blocksToShow,
+                palette: palette,
+                height: 10,
+                showsAxis: true,
+                accessibilitySummary: "\(row.courtName) 可订时段：" + blocksToShow.map(\.rangeLabel).joined(separator: "、")
+            )
 
-                        ForEach(blocksToShow.filter { $0.timelineWidthFraction > 0 }) { block in
-                            let x = geo.size.width * block.timelineStartFraction
-                            let w = max(10, geo.size.width * block.timelineWidthFraction)
-                            Capsule()
-                                .fill(block.isPrimeEvening ? palette.accent : palette.openSlot)
-                                .frame(width: min(w, max(0, geo.size.width - x)), height: 10)
-                                .offset(x: x)
-                        }
-                    }
-                }
-                .frame(height: 10)
-
-                HStack {
-                    Text("07:00")
-                    Spacer()
-                    Text("12:00")
-                    Spacer()
-                    Text("18:00")
-                    Spacer()
-                    Text("23:00")
-                }
-                .font(.system(size: 10, weight: .medium).monospacedDigit())
-                .foregroundStyle(palette.textTertiary)
-            }
-
-            // Tappable merged block chips
+            // Tappable merged block chips: bookable is always green; prime evening adds a star + text label.
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: 150), spacing: 8)],
                 alignment: .leading,
@@ -344,144 +330,141 @@ struct VenueDetailSheet: View {
                     } label: {
                         HStack(spacing: 4) {
                             if block.isPrimeEvening {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 10, weight: .bold))
+                                Image(systemName: "star.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(palette.accent)
+                                    .accessibilityHidden(true)
                             }
                             Text(block.rangeLabel)
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
+                                .font(.footnote.weight(.semibold).monospacedDigit())
                             Text("(\(block.durationLabel))")
-                                .font(.caption2.monospacedDigit())
-                                .lineLimit(1)
-                                .opacity(0.75)
+                                .font(.caption.monospacedDigit())
+                                .opacity(0.85)
                         }
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 9)
                         .background(
-                            block.isPrimeEvening ? palette.accentSoft : palette.openSlotSoft,
-                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            palette.openSlotSoft,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
-                        .foregroundStyle(block.isPrimeEvening ? palette.accent : palette.openSlot)
+                        .foregroundStyle(palette.openSlot)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .stroke(
-                                    block.isPrimeEvening ? palette.accent.opacity(0.45) : Color.clear,
-                                    lineWidth: 1
+                                    block.isPrimeEvening ? palette.accent : Color.clear,
+                                    lineWidth: 1.5
                                 )
                         )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        block.isPrimeEvening
+                            ? "\(block.rangeLabel)，\(block.durationLabel)，晚间黄金时段"
+                            : "\(block.rangeLabel)，\(block.durationLabel)"
+                    )
+                    .accessibilityHint("轻点复制微信订场口令")
                 }
             }
         }
-        .padding(14)
-        .slamCard(palette: palette, cornerRadius: 18)
+        .padding(.vertical, 4)
     }
 
-    private func emptyTimelineCard(palette: ThemePalette) -> some View {
+    private func courtTitleCluster(row: CourtTimelineRow, palette: ThemePalette) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(row.courtName)
+                .font(.headline)
+                .foregroundStyle(palette.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(row.courtTag)
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                .foregroundStyle(palette.textSecondary)
+        }
+    }
+
+    private func emptyTimelineState(palette: ThemePalette) -> some View {
         let isOffHours = store.bootstrap?.inspectionWindow.isOffHours == true
         let resumeTime = (currentVenue.id == "xmty" || currentVenue.id == "hmg" || currentVenue.id == "lhty") ? "09:00" : "08:00"
 
-        return VStack(spacing: 10) {
-            Image(systemName: isOffHours ? "moon.stars.fill" : "calendar.badge.clock")
-                .font(.title2)
-                .foregroundStyle(palette.accent)
+        return ContentUnavailableView {
+            Label(
+                isOffHours
+                    ? "当前凌晨休巡中（\(resumeTime) 恢复）"
+                    : (eveningOnly ? "该日晚间 18:00–22:00 暂无空位" : "该日暂无可订空位"),
+                systemImage: isOffHours ? "moon.stars" : "calendar.badge.clock"
+            )
+        } description: {
             Text(
                 isOffHours
-                    ? "当前凌晨休巡中 · \(resumeTime) 自动恢复"
-                    : (eveningOnly ? "该日晚间 18:00–22:00 暂无空位" : "该日暂无可订空位")
+                    ? "深圳场馆每日 00:00–\(resumeTime) 暂停巡检，可点右上角铃铛提前设好盯场规则，恢复巡检有空位立即推送提醒。"
+                    : "点右上角铃铛设置盯场规则，一旦有人退场，手机将立即推送空场提醒。"
             )
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(palette.textPrimary)
-            Text(
-                isOffHours
-                    ? "深圳场馆每日 00:00–\(resumeTime) 暂停巡检，点左下角「盯场」提前设好规则，恢复巡检有空位立即秒推。"
-                    : "点左下角「盯场」，一旦有人退场放号，手机将立即推送提醒。"
-            )
-                .font(.caption)
-                .foregroundStyle(palette.textSecondary)
-                .multilineTextAlignment(.center)
+        } actions: {
+            if eveningOnly {
+                Button("查看全天时段") {
+                    eveningOnly = false
+                }
+                .buttonStyle(.bordered)
+            }
+            Button("设置空场提醒") {
+                Haptics.medium()
+                store.requestCreateAlertAfterVenueDismiss(venueID: currentVenue.id)
+                dismiss()
+            }
+            .buttonStyle(.borderedProminent)
         }
-        .frame(maxWidth: .infinity)
-        .padding(24)
-        .slamCard(palette: palette)
     }
 
-    private func stickyActionBar(palette: ThemePalette) -> some View {
+    // MARK: - Bottom Action Bar
+
+    private func bookingBar(palette: ThemePalette) -> some View {
         let miniName = currentVenue.bookingChannel.miniProgramName
-        let ctaTitle = (miniName?.isEmpty == false)
-            ? "复制「\(miniName!)」去微信订场"
-            : "复制订场小程序口令"
-
-        return VStack(spacing: 6) {
-            HStack(spacing: 10) {
-                Button {
-                    Haptics.medium()
-                    store.requestCreateAlertAfterVenueDismiss(venueID: currentVenue.id)
-                    dismiss()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "bell.badge.fill")
-                            .font(.subheadline.weight(.semibold))
-                        Text("盯场")
-                            .font(.subheadline.weight(.bold))
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 14)
-                    .background(palette.surfaceSecondary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .foregroundStyle(palette.textPrimary)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(palette.border, lineWidth: 1)
-                    )
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    copyBookingChannel()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: copiedBanner ? "checkmark.circle.fill" : "doc.on.doc.fill")
-                            .font(.subheadline.weight(.semibold))
-                        Text(copiedBanner ? "已复制，去微信粘贴即可" : ctaTitle)
-                            .font(.subheadline.weight(.bold))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
-                    .background(
-                        copiedBanner ? palette.openSlot : palette.accent,
-                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    )
-                    .foregroundStyle(palette.accentForeground)
-                }
-                .buttonStyle(.plain)
-                .disabled(currentVenue.bookingChannel.copyablePayload == nil)
+        let footnoteText: String = {
+            if let miniName, !miniName.isEmpty {
+                return "点击复制「\(miniName)」口令，在微信中粘贴即可前往订场。"
             }
+            return currentVenue.bookingChannel.copyHint
+        }()
 
-            if !currentVenue.bookingChannel.copyHint.isEmpty {
-                Text(currentVenue.bookingChannel.copyHint)
-                    .font(.caption2)
-                    .foregroundStyle(palette.textTertiary)
-                    .lineLimit(1)
+        let hasPayload = currentVenue.bookingChannel.copyablePayload != nil
+
+        return VStack(spacing: 8) {
+            Button {
+                copyBookingChannel()
+            } label: {
+                Label(
+                    copiedBanner ? "已复制，去微信粘贴即可" : "去微信订场",
+                    systemImage: copiedBanner ? "checkmark.circle.fill" : "arrow.up.right.square"
+                )
+                .font(.headline)
+                .frame(maxWidth: .infinity, minHeight: 28)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .tint(copiedBanner ? palette.openSlot : palette.accent)
+            .foregroundStyle(hasPayload ? palette.accentForeground : Color.secondary)
+            .disabled(!hasPayload)
+
+            if !footnoteText.isEmpty {
+                Text(footnoteText)
+                    .font(.footnote)
+                    .foregroundStyle(palette.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 10)
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .top) {
-            Divider().overlay(palette.border)
-        }
+        .padding(.vertical, 12)
+        .background(.bar)
     }
 
     private func copyBookingChannel() {
         guard let payload = currentVenue.bookingChannel.copyablePayload else { return }
         UIPasteboard.general.string = payload
         Haptics.success()
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+        withAnimation(.easeInOut(duration: 0.2)) {
             copiedBanner = true
         }
     }

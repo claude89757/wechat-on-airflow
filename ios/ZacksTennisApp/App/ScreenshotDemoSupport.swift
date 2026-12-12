@@ -11,10 +11,6 @@ enum ScreenshotDemoSupport {
         argumentValue(after: "--screenshot-theme").flatMap(GrandSlamTheme.init(rawValue:))
     }
 
-    static var requestedAppearance: AppAppearanceMode? {
-        argumentValue(after: "--screenshot-appearance").flatMap(AppAppearanceMode.init(rawValue:))
-    }
-
     private static func argumentValue(after flag: String) -> String? {
         let args = ProcessInfo.processInfo.arguments
         guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else {
@@ -29,9 +25,6 @@ enum ScreenshotDemoSupport {
 
         if let theme = requestedTheme {
             themeManager.theme = theme
-        }
-        if let appearance = requestedAppearance {
-            themeManager.appearance = appearance
         }
 
         let dates = SlotTimelineEngine.upcomingDateOptions(count: 4)

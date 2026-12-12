@@ -133,13 +133,12 @@ final class TimelineAndThemeTests: XCTestCase {
     }
 
     @MainActor
-    func testThemeManagerPersistsAllFourGrandSlamThemesAndAppearanceModes() {
+    func testThemeManagerPersistsAllFourGrandSlamThemesAndIgnoresLegacyAppearanceOverride() {
         let suite = "group.com.zacks.tennisalerts.test.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
 
         let manager = ThemeManager(appGroupID: suite)
         XCTAssertEqual(manager.theme, .wimbledon)
-        XCTAssertEqual(manager.appearance, .system)
 
         for slam in GrandSlamTheme.allCases {
             manager.theme = slam
@@ -150,8 +149,11 @@ final class TimelineAndThemeTests: XCTestCase {
             XCTAssertTrue(darkPalette.isDark)
         }
 
-        manager.appearance = .dark
-        XCTAssertEqual(ThemeStorageKeys.loadAppearance(appGroupID: suite), .dark)
+        // Legacy forced Light/Dark preference is discarded on launch.
+        let defaults = ThemeStorageKeys.sharedDefaults(appGroupID: suite)
+        defaults.set("dark", forKey: ThemeStorageKeys.appearanceKey)
+        _ = ThemeManager(appGroupID: suite)
+        XCTAssertNil(defaults.object(forKey: ThemeStorageKeys.appearanceKey))
     }
 
     func testDateOptionsAndFullDateAlwaysIncludeWeekdayWithoutDuplication() {

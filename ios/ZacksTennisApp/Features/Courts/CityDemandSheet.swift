@@ -112,14 +112,12 @@ struct CityDemandSheet: View {
                     .padding(.bottom, 32)
                 }
             }
-            .background(palette.canvas.ignoresSafeArea())
+            .background(palette.canvas)
             .navigationTitle("城市与场馆巡检")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { dismiss() }
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(palette.textSecondary)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -127,14 +125,9 @@ struct CityDemandSheet: View {
                         submitPrefillVenue = ""
                         showingSubmitSheet = true
                     } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "plus")
-                                .font(.caption.weight(.bold))
-                            Text("提需求")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .foregroundStyle(palette.accent)
+                        Label("提需求", systemImage: "plus")
                     }
+                    .accessibilityLabel("提交新场馆需求")
                 }
             }
             .task {
@@ -146,7 +139,7 @@ struct CityDemandSheet: View {
                     store: store,
                     themeManager: themeManager
                 )
-                .preferredColorScheme(themeManager.appearance.preferredColorScheme)
+                .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: $showingSubmitSheet) {
                 SubmitVenueRequestSheet(
@@ -170,9 +163,11 @@ struct CityDemandSheet: View {
                         Task { await reloadBoard() }
                     }
                 )
-                .preferredColorScheme(themeManager.appearance.preferredColorScheme)
+                .presentationDragIndicator(.visible)
             }
         }
+        .tint(palette.accent)
+        .presentationDragIndicator(.visible)
     }
 
     private func segmentBar(palette: ThemePalette) -> some View {

@@ -12,7 +12,6 @@ struct CourtWidgetEntry: TimelineEntry, Sendable {
     let date: Date
     let state: CourtWidgetState
     let theme: GrandSlamTheme
-    let appearance: AppAppearanceMode
 }
 
 struct CourtWidgetProvider: TimelineProvider {
@@ -37,8 +36,7 @@ struct CourtWidgetProvider: TimelineProvider {
                     ]
                 )
             ),
-            theme: ThemeStorageKeys.loadTheme(appGroupID: groupID),
-            appearance: ThemeStorageKeys.loadAppearance(appGroupID: groupID)
+            theme: ThemeStorageKeys.loadTheme(appGroupID: groupID)
         )
     }
 
@@ -66,7 +64,6 @@ struct CourtWidgetProvider: TimelineProvider {
     private func loadEntry() async -> CourtWidgetEntry {
         let config = AppConfig.load()
         let theme = ThemeStorageKeys.loadTheme(appGroupID: config.appGroupID)
-        let appearance = ThemeStorageKeys.loadAppearance(appGroupID: config.appGroupID)
         let result = await apiClient.fetchSummary()
         let state: CourtWidgetState
         switch result {
@@ -77,7 +74,7 @@ struct CourtWidgetProvider: TimelineProvider {
         case .loaded(let summary):
             state = summary.proActive ? .live(summary) : .upgradeRequired
         }
-        return CourtWidgetEntry(date: Date(), state: state, theme: theme, appearance: appearance)
+        return CourtWidgetEntry(date: Date(), state: state, theme: theme)
     }
 }
 
@@ -87,8 +84,7 @@ struct CourtWidgetEntryView: View {
     let entry: CourtWidgetEntry
 
     private var palette: ThemePalette {
-        let resolved: ColorScheme = entry.appearance.preferredColorScheme ?? colorScheme
-        return entry.theme.palette(for: resolved)
+        entry.theme.palette(for: colorScheme)
     }
 
     var body: some View {
@@ -211,31 +207,30 @@ struct CourtWidgetEntryView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Image(systemName: "sportscourt.fill")
-                        .foregroundStyle(palette.heroHighlight)
+                        .foregroundStyle(palette.accent)
+                        .widgetAccentable()
                     Spacer()
                     Text(summary.isOffHours ? "夜间" : "实时")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(palette.heroSecondaryText)
+                        .foregroundStyle(palette.textSecondary)
                 }
                 Spacer()
                 Text("\(summary.totalOpenSlots)")
-                    .font(.system(size: 36, weight: .heavy, design: .rounded).monospacedDigit())
-                    .foregroundStyle(palette.heroHighlight)
+                    .font(.largeTitle.weight(.bold).monospacedDigit())
+                    .foregroundStyle(palette.openSlot)
+                    .widgetAccentable()
                 Text(summary.venues.first?.name ?? "深圳网球空场")
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(palette.heroPrimaryText)
+                    .foregroundStyle(palette.textPrimary)
                     .lineLimit(1)
                 if let next = summary.venues.first?.nextSlotLabel {
                     Text(next)
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(palette.heroSecondaryText)
+                        .foregroundStyle(palette.textSecondary)
                 }
             }
             .padding(2)
-            .containerBackground(
-                LinearGradient(colors: palette.heroColors, startPoint: .topLeading, endPoint: .bottomTrailing),
-                for: .widget
-            )
+            .containerBackground(palette.surface, for: .widget)
             .widgetURL(primaryURL(for: summary))
         }
     }
@@ -266,22 +261,20 @@ struct CourtWidgetEntryView: View {
         default:
             VStack(alignment: .leading, spacing: 6) {
                 Image(systemName: "sportscourt.fill")
-                    .foregroundStyle(palette.heroHighlight)
+                    .foregroundStyle(palette.accent)
+                    .widgetAccentable()
                 Spacer()
                 Text(title)
                     .font(.subheadline.weight(.bold))
-                    .foregroundStyle(palette.heroPrimaryText)
+                    .foregroundStyle(palette.textPrimary)
                     .lineLimit(2)
                 Text(subtitle)
                     .font(.caption2)
-                    .foregroundStyle(palette.heroSecondaryText)
+                    .foregroundStyle(palette.textSecondary)
                     .lineLimit(2)
             }
             .padding(2)
-            .containerBackground(
-                LinearGradient(colors: palette.heroColors, startPoint: .topLeading, endPoint: .bottomTrailing),
-                for: .widget
-            )
+            .containerBackground(palette.surface, for: .widget)
             .widgetURL(url)
         }
     }
