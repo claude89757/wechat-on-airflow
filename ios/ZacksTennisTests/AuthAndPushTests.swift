@@ -71,7 +71,7 @@ final class AuthAndPushTests: XCTestCase {
                     let refreshed = try await coordinator.refreshIfNeeded(failingAccessToken: "expired-token") { _ in
                         await counter.increment()
                         try await Task.sleep(for: .milliseconds(60))
-                        return Self.makeAuthResponse(access: "rotated-token-2", refresh: "refresh-2")
+                        return makeTestAuthResponse(access: "rotated-token-2", refresh: "refresh-2")
                     }
                     return refreshed.accessToken
                 }
@@ -103,10 +103,10 @@ final class AuthAndPushTests: XCTestCase {
             appGroupID: "group.com.zacks.tennisalerts.test.\(UUID().uuidString)"
         )
 
-        let refreshTask = Task {
+        let refreshTask = Task<StoredAuthSession, Error>.detached {
             try await coordinator.refreshIfNeeded(failingAccessToken: "expired-token") { _ in
                 try await Task.sleep(for: .milliseconds(120))
-                return Self.makeAuthResponse(access: "zombie-token", refresh: "zombie-refresh")
+                return makeTestAuthResponse(access: "zombie-token", refresh: "zombie-refresh")
             }
         }
 
@@ -136,7 +136,7 @@ final class AuthAndPushTests: XCTestCase {
             appGroupID: "group.com.zacks.tennisalerts.test.\(UUID().uuidString)"
         )
 
-        let staleWidgetRefresh = Task {
+        let staleWidgetRefresh = Task<StoredAuthSession, Error>.detached {
             try await coordinator.refreshIfNeeded(
                 failingAccessToken: "acctA-expired",
                 shouldClearSessionOnError: { _ in true }
@@ -209,7 +209,7 @@ final class AuthAndPushTests: XCTestCase {
         StubURLProtocol.setHandler { request in
             let path = request.url?.path ?? ""
             if path.hasSuffix("/api/ios/auth/refresh") {
-                let data = try JSONEncoder().encode(Self.makeAuthResponse(access: "fresh-access-1", refresh: "fresh-refresh-1"))
+                let data = try JSONEncoder().encode(makeTestAuthResponse(access: "fresh-access-1", refresh: "fresh-refresh-1"))
                 return (200, data)
             }
             if request.value(forHTTPHeaderField: "Authorization") == "Bearer expired-access" {
@@ -226,7 +226,7 @@ final class AuthAndPushTests: XCTestCase {
         StubURLProtocol.setHandler { request in
             let path = request.url?.path ?? ""
             if path.hasSuffix("/api/ios/auth/refresh") {
-                let data = try JSONEncoder().encode(Self.makeAuthResponse(access: "fresh-access-2", refresh: "fresh-refresh-2"))
+                let data = try JSONEncoder().encode(makeTestAuthResponse(access: "fresh-access-2", refresh: "fresh-refresh-2"))
                 return (200, data)
             }
             if request.value(forHTTPHeaderField: "Authorization") == "Bearer fresh-access-1" {
@@ -250,30 +250,6 @@ final class AuthAndPushTests: XCTestCase {
             // Expected
         }
         StubURLProtocol.setHandler(nil)
-    }
-
-    private static func makeAuthResponse(access: String, refresh: String) -> AuthSessionResponse {
-        AuthSessionResponse(
-            accessToken: access,
-            expiresIn: 900,
-            refreshToken: refresh,
-            refreshExpiresAt: "2027-03-12T00:00:00Z",
-            user: UserProfileDTO(
-                userId: "user-1",
-                shortId: "USR01",
-                tier: "free",
-                entitlement: EntitlementSummary(
-                    tier: "free",
-                    active: false,
-                    source: "none",
-                    productId: nil,
-                    expiresAt: nil,
-                    autoRenewStatus: false
-                ),
-                preferences: .defaultValue,
-                createdAt: nil
-            )
-        )
     }
 
     private static func minimalBootstrapJSON(authenticated: Bool) -> String {
@@ -301,6 +277,30 @@ final class AuthAndPushTests: XCTestCase {
         }
         """
     }
+}
+
+private func makeTestAuthResponse(access: String, refresh: String) -> AuthSessionResponse {
+    AuthSessionResponse(
+        accessToken: access,
+        expiresIn: 900,
+        refreshToken: refresh,
+        refreshExpiresAt: "2027-03-12T00:00:00Z",
+        user: UserProfileDTO(
+            userId: "user-1",
+            shortId: "USR01",
+            tier: "free",
+            entitlement: EntitlementSummary(
+                tier: "free",
+                active: false,
+                source: "none",
+                productId: nil,
+                expiresAt: nil,
+                autoRenewStatus: false
+            ),
+            preferences: .defaultValue,
+            createdAt: nil
+        )
+    )
 }
 
 private actor RefreshCallCounter {
