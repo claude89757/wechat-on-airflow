@@ -200,8 +200,15 @@ def _match_and_enqueue(
                             lease_owner = NULL,
                             lease_until = NULL,
                             updated_at = EXCLUDED.updated_at
-                        WHERE zacks_ios.push_outbox.status = 'cancelled_paused'
-                          AND zacks_ios.push_outbox.submitted_at IS NULL
+                        WHERE zacks_ios.push_outbox.submitted_at IS NULL
+                          AND zacks_ios.push_outbox.status IN (
+                              'cancelled_paused',
+                              'expired',
+                              'cancelled_weather',
+                              'cancelled_quota',
+                              'cancelled_quiet_hours',
+                              'cancelled_downgrade'
+                          )
                         RETURNING id
                         """
                     ),
