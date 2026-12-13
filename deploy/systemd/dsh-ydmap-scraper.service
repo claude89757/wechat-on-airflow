@@ -8,6 +8,7 @@ Type=simple
 User=claude
 Group=claude
 WorkingDirectory=/home/claude/dsh_ydmap
+Nice=10
 Environment=DISPLAY=:0
 Environment=WAYLAND_DISPLAY=wayland-0
 Environment=XDG_RUNTIME_DIR=/run/user/1000

@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import ssl
@@ -66,8 +67,11 @@ _PROXY_COOLDOWNS: dict[str, tuple[float, bool] | float] = {}
 _BAOTI_DIRECT_COOLDOWN_UNTIL: float = 0.0
 LISTEN_HOST = "127.0.0.1"
 LISTEN_PORT = int(os.environ.get("YDMAP_LISTEN_PORT", "8788"))
-PROFILE = Path(os.environ.get("YDMAP_PROFILE", "/tmp/pi-ydmap-service-profile-v2"))
+PROFILE_BASE = Path("/var/lib/pi-ydmap-scraper")
+ALLOWED_PROFILE_ROOTS = (PROFILE_BASE, Path("/tmp"))
+PROFILE = Path(os.environ.get("YDMAP_PROFILE", str(PROFILE_BASE / "profile-v2")))
 PROFILE_MARKER = b"pi-ydmap-service-profile-v2\n"
+CHROMIUM_TMP_PREFIX = "pi-ydmap-chromium-tmp-"
 DEBUG_PORT = int(os.environ.get("YDMAP_DEBUG_PORT", "9224"))
 BAOTI_DEBUG_PORT = int(os.environ.get("YDMAP_BAOTI_DEBUG_PORT", str(DEBUG_PORT + 1)))
 FTTY_DEBUG_PORT = int(os.environ.get("YDMAP_FTTY_DEBUG_PORT", str(DEBUG_PORT + 2)))
@@ -254,9 +258,10 @@ function visible(el) {
 const challengeText = /Access\s+Verification|slide\s+to\s+verify|访问\s*验证|安全\s*验证|人机\s*验证|验证码|滑动\s*验证/i.test(bodyText);
 const challengeMaskVisible = [...document.querySelectorAll('.waf-nc-mask')].some(visible);
 const captcha = challengeText || challengeMaskVisible;
+const loginPath = /\/(?:user\/login|pages\/login\/login)(?:\/|$)/i.test(location.pathname || '');
 const accessError = captcha ? 'captcha' :
   /访问的?频次过快|请求过于频繁|too many requests|rate limit/i.test(bodyText) ? 'rate_limited' :
-  /请先登录|登录后查看|sign in to continue/i.test(bodyText) ? 'login_required' : null;
+  (loginPath || /请先登录|您好，?请登录|登录后查看|请登录后再操作|手机短信验证登录|请选择快捷登录方式|sign in to continue/i.test(bodyText)) ? 'login_required' : null;
 function findByName(vm, name, seen) {
   if (!vm || seen.has(vm)) return null;
   seen.add(vm);
@@ -467,20 +472,61 @@ return result;
 """
 
 
+def _is_allowed_profile_root(base: Path) -> bool:
+    for root in ALLOWED_PROFILE_ROOTS:
+        if root != Path("/tmp") and root.is_symlink():
+            continue
+        resolved_root = root.resolve()
+        if base != resolved_root and base.is_relative_to(resolved_root):
+            return True
+    return False
+
+
+def _venue_profile(venue: str, key: str) -> Path:
+    # Venues sharing one origin and scrape lock reuse one dedicated profile so
+    # a single owner login on that origin serves every venue/product on it.
+    if venue in FTTY_VENUES:
+        return PROFILE / "ftty-main"
+    if venue in BAOTI_VENUES:
+        return PROFILE / "baoti-main"
+    return PROFILE / f"{venue}-{key or 'main'}"
+
+
+def _chromium_tmpdir(debug_port: int) -> Path:
+    return Path("/tmp") / f"{CHROMIUM_TMP_PREFIX}{debug_port}"
+
+
+def _remove_chromium_tmpdir(tmpdir: Path) -> None:
+    tmp_root = Path("/tmp").resolve()
+    if tmpdir.is_symlink():
+        return
+    try:
+        resolved = tmpdir.resolve()
+    except OSError:
+        return
+    if (
+        resolved == tmp_root
+        or not resolved.is_relative_to(tmp_root)
+        or not resolved.name.startswith(CHROMIUM_TMP_PREFIX)
+    ):
+        return
+    shutil.rmtree(resolved, ignore_errors=True)
+
+
 def _cleanup_stale_browser(profile: Path | None = None, *, debug_port: int = DEBUG_PORT) -> None:
     # Never reuse or chmod a shared/home profile via a typo or final symlink.
-    temporary_root = Path("/tmp").resolve()
     profile = profile or PROFILE
     base = PROFILE.resolve()
     resolved = profile.resolve()
     if (
         PROFILE.is_symlink()
         or profile.is_symlink()
-        or base == temporary_root
-        or not base.is_relative_to(temporary_root)
+        or not _is_allowed_profile_root(base)
         or not resolved.is_relative_to(base)
     ):
-        raise ValueError("YDMAP_PROFILE must be a dedicated directory below /tmp")
+        raise ValueError(
+            "YDMAP_PROFILE must be a dedicated directory below /var/lib/pi-ydmap-scraper or /tmp"
+        )
     subprocess.run(
         ["pkill", "-f", "--", f"--remote-debugging-port={debug_port}([[:space:]]|$)"],
         check=False,
@@ -488,6 +534,7 @@ def _cleanup_stale_browser(profile: Path | None = None, *, debug_port: int = DEB
         stderr=subprocess.DEVNULL,
     )
     time.sleep(1)
+    _remove_chromium_tmpdir(_chromium_tmpdir(debug_port))
     # Let Chromium retain its own site state/cache across inspections. This is
     # the service's dedicated profile, never a copied personal browser profile.
     try:
@@ -520,6 +567,11 @@ def _start_chromium(
     env["LANG"] = "zh_CN.UTF-8"
     env["LANGUAGE"] = "zh_CN:zh"
     env["LC_ALL"] = "zh_CN.UTF-8"
+    tmpdir = _chromium_tmpdir(debug_port)
+    if not tmpdir.is_symlink():
+        tmpdir.mkdir(mode=0o700, exist_ok=True)
+        tmpdir.chmod(0o700)
+        env["TMPDIR"] = str(tmpdir)
     cmd = [
         CHROMIUM_BIN,
         f"--remote-debugging-port={debug_port}",
@@ -538,13 +590,15 @@ def _start_chromium(
     if proxy is not None:
         cmd.append(f"--proxy-server=http://{proxy}")
     cmd.append(url)
-    return subprocess.Popen(
+    proc = subprocess.Popen(
         cmd,
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+    proc._ydmap_tmpdir = tmpdir  # type: ignore[attr-defined]
+    return proc
 
 
 def _validate_proxy(raw: object) -> str | None:
@@ -910,18 +964,23 @@ def _stop(proc: subprocess.Popen[Any], driver: webdriver.Remote | None) -> None:
             pass
         _stop_driver_service(getattr(driver, "_ydmap_service", None))
     try:
-        proc.wait(timeout=5)
-        return
-    except Exception:
-        pass
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except Exception:
-        proc.terminate()
-    try:
-        proc.wait(timeout=8)
-    except Exception:
-        proc.kill()
+        try:
+            proc.wait(timeout=5)
+            return
+        except Exception:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except Exception:
+            proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except Exception:
+            proc.kill()
+    finally:
+        tmpdir = getattr(proc, "_ydmap_tmpdir", None)
+        if isinstance(tmpdir, Path):
+            _remove_chromium_tmpdir(tmpdir)
 
 
 def _extract_day(driver: webdriver.Remote, *, source_evidence: bool = False) -> dict[str, Any]:
@@ -1271,11 +1330,15 @@ def _wait_for_schedule(
             }
         time.sleep(min(1.0, max(0.0, end - time.monotonic())))
     # Never return a ready stale snapshot when the date switch timed out.
+    diagnostics = _access_diagnostics(driver)
+    error = issue or "schedule_timeout"
+    if error == "schedule_not_ready" and diagnostics.get("lastOrderStatus") == 401:
+        error = "login_required"
     return {
         **last,
-        "accessDiagnostics": _access_diagnostics(driver),
+        "accessDiagnostics": diagnostics,
         "ready": False,
-        "error": issue or "schedule_timeout",
+        "error": error,
         "failurePhase": phase,
         "requestedProduct": identity.get("sales_item_id"),
     }
@@ -1650,10 +1713,10 @@ def _scrape_available_slots(
                 driver = None
             phase = "browser_start"
             _remaining(deadline, 20)
-            # A fixed private profile belongs to this product across polls.
+            # A fixed private profile belongs to this venue origin across polls.
             # Each source opens its supported URL natively, like Dashah;
             # no cross-product browser/app state or product-tab click is reused.
-            profile = PROFILE / f"{venue}-{key or 'main'}"
+            profile = _venue_profile(venue, key)
             debug_port = (
                 BAOTI_DEBUG_PORT
                 if venue in BAOTI_VENUES

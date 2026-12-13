@@ -1607,6 +1607,92 @@ class BaotiProxyScrapeTest(unittest.TestCase):
             )
         self.assertFalse(ok)
 
+    def test_venue_profile_shares_persistent_profile_per_origin(self) -> None:
+        base = Path("/var/lib/pi-ydmap-scraper/profile-v2")
+        with patch.object(server, "PROFILE", base):
+            self.assertEqual(server._venue_profile("dsh", ""), base / "dsh-main")
+            for ftty in ("xmty", "hmg", "lhty"):
+                self.assertEqual(server._venue_profile(ftty, ""), base / "ftty-main")
+            for baoti in ("baoti_outdoor", "baoti_indoor", "baoti_covered"):
+                self.assertEqual(server._venue_profile(baoti, ""), base / "baoti-main")
+
+    def test_cleanup_allows_dedicated_persistent_profile_base_and_rejects_base_itself(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="pi-ydmap-persist-") as directory:
+            persist_base = Path(directory) / "pi-ydmap-scraper"
+            persist_base.mkdir(mode=0o755)
+            profile = persist_base / "profile-v2"
+            with (
+                patch.object(server, "PROFILE_BASE", persist_base),
+                patch.object(server, "ALLOWED_PROFILE_ROOTS", (persist_base,)),
+                patch.object(server, "PROFILE", persist_base),
+                patch.object(server.subprocess, "run") as run,
+            ):
+                with self.assertRaisesRegex(ValueError, "dedicated directory"):
+                    server._cleanup_stale_browser()
+                run.assert_not_called()
+
+            with (
+                patch.object(server, "PROFILE_BASE", persist_base),
+                patch.object(server, "ALLOWED_PROFILE_ROOTS", (persist_base,)),
+                patch.object(server, "PROFILE", profile),
+                patch.object(server.subprocess, "run"),
+                patch.object(server.time, "sleep"),
+            ):
+                server._cleanup_stale_browser(profile / "ftty-main", debug_port=9226)
+                self.assertEqual(
+                    (profile / ".pi-ydmap-profile").read_bytes(),
+                    b"pi-ydmap-service-profile-v2\n",
+                )
+                self.assertTrue((profile / "ftty-main").is_dir())
+
+    def test_chromium_tmpdir_is_isolated_per_port_and_removed_on_stop(self) -> None:
+        profile = Path("/tmp/service-profile/ftty-main")
+        debug_port = 19299
+        tmpdir = server._chromium_tmpdir(debug_port)
+        server._remove_chromium_tmpdir(tmpdir)
+        try:
+            with patch.object(server.subprocess, "Popen") as popen:
+                fake_proc = Mock(pid=54321)
+                fake_proc.wait.return_value = 0
+                popen.return_value = fake_proc
+                proc = server._start_chromium(
+                    server.FTTY_BOOKING_URLS["xmty"],
+                    profile=profile,
+                    debug_port=debug_port,
+                )
+            env = popen.call_args.kwargs["env"]
+            self.assertEqual(env["TMPDIR"], str(tmpdir))
+            self.assertTrue(tmpdir.is_dir())
+            (tmpdir / ".org.chromium.Chromium.dummy").mkdir()
+            driver = Mock()
+            driver._ydmap_client_config = types.SimpleNamespace(timeout=30)
+            driver._ydmap_service = types.SimpleNamespace(process=None)
+            server._stop(proc, driver)
+            self.assertFalse(tmpdir.exists())
+        finally:
+            server._remove_chromium_tmpdir(tmpdir)
+
+    def test_login_redirect_and_401_order_status_classify_as_login_required(self) -> None:
+        self.assertIn("/(?:user\\/login|pages\\/login\\/login)", server.EXTRACT_DAY_JS)
+        self.assertIn("您好，?请登录", server.EXTRACT_DAY_JS)
+        self.assertIn("手机短信验证登录", server.EXTRACT_DAY_JS)
+
+        driver = Mock()
+        with (
+            patch.object(server, "_extract_day", return_value={"ready": False, "cellCount": 0}),
+            patch.object(
+                server,
+                "_access_diagnostics",
+                return_value={"orderJsonResponses": 1, "lastOrderStatus": 401},
+            ),
+            patch.object(server.time, "sleep"),
+            patch.object(server.time, "monotonic", side_effect=[0.0, 0.0, 0.5, 5.0]),
+        ):
+            result = server._wait_for_schedule(driver, timeout=1, **DSH_IDENTITY)
+        self.assertFalse(result["ready"])
+        self.assertEqual(result["error"], "login_required")
+        self.assertEqual(result["accessDiagnostics"]["lastOrderStatus"], 401)
+
 
 if __name__ == "__main__":
     unittest.main()

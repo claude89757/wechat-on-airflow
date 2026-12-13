@@ -25,7 +25,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 BASE = Path("/opt/pi-ydmap-scraper")
-SERVICE_PROFILE = Path("/tmp/pi-ydmap-service-profile-v2")
+PROFILE_BASE = Path("/var/lib/pi-ydmap-scraper")
+SERVICE_PROFILE = PROFILE_BASE / "profile-v2"
+ALLOWED_PROFILE_ROOTS = (PROFILE_BASE, Path("/tmp"))
 PROFILE_MARKER = b"pi-ydmap-service-profile-v2\n"
 RUNUSER = Path("/usr/sbin/runuser")
 UNIT = "dsh-ydmap-scraper.service"
@@ -1477,19 +1479,35 @@ def wait_idle() -> None:
     raise OperationFailure("scraper_drain_timeout")
 
 
+def _is_allowed_service_profile(profile: Path) -> bool:
+    if profile.is_symlink():
+        return False
+    resolved = profile.resolve()
+    for root in ALLOWED_PROFILE_ROOTS:
+        if root != Path("/tmp") and root.is_symlink():
+            continue
+        resolved_root = root.resolve()
+        if resolved != resolved_root and resolved.is_relative_to(resolved_root):
+            return True
+    return False
+
+
 def service_profile(account: pwd.struct_passwd) -> Path:
     """Keep only this service's browser state on the Pi, never a personal profile."""
     uid, gid = account.pw_uid, account.pw_gid
     if type(uid) is not int or uid <= 0 or type(gid) is not int or gid < 0:
         raise OperationFailure("unrecognized_service_profile")
     profile = SERVICE_PROFILE
-    temporary = Path("/tmp").resolve()
-    if (
-        profile.is_symlink()
-        or profile.resolve() == temporary
-        or not profile.resolve().is_relative_to(temporary)
-    ):
+    if not _is_allowed_service_profile(profile):
         raise OperationFailure("unrecognized_service_profile")
+    parent = profile.parent
+    if parent == PROFILE_BASE or (
+        not PROFILE_BASE.is_symlink() and profile.resolve().is_relative_to(PROFILE_BASE.resolve())
+    ):
+        if PROFILE_BASE.is_symlink() or parent.is_symlink():
+            raise OperationFailure("unrecognized_service_profile")
+        parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+        parent.chmod(0o755)
     try:
         profile.mkdir(mode=0o700)
     except FileExistsError:
@@ -1711,6 +1729,7 @@ def activate(
             override = (
                 MARKER + "[Service]\nExecStart=\n"
                 f"ExecStart=/usr/bin/python3 {current}/server.py\n"
+                "Nice=10\n"
                 f"Environment=YDMAP_DEPLOYMENT_COMMIT={commit}\n"
                 "Environment=YDMAP_LISTEN_PORT=8788\nEnvironment=YDMAP_DEBUG_PORT=9224\n"
                 f"Environment=YDMAP_PROFILE={SERVICE_PROFILE}\n"
@@ -1805,6 +1824,7 @@ def operate(args) -> dict:
     elif allow_interruption:
         account = verify_existing_service()
         candidate = prepare_candidate(args.staging, args.commit, args.source_sha256, account)
+        service_profile(account)
         report = activate(candidate, args.commit, args.source_sha256, None, allow_interruption=True)
     else:
         account = verify_existing_service()
