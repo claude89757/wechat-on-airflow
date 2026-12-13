@@ -1675,3 +1675,79 @@ def test_retired_venue_diagnostics_are_excluded_and_dashah_evidence_is_bounded()
     assert "failedVenueDiagnostics" not in item["sourceDiagnostic"]
     assert "never-export" not in json.dumps(safe)
     assert INSTALL.safe_source_diagnostic(safe) == safe
+
+
+def test_service_profile_defaults_to_persistent_var_lib_and_creates_parent(monkeypatch):
+    assert INSTALL.SERVICE_PROFILE == Path("/var/lib/pi-ydmap-scraper/profile-v2")
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="pi-persist-root-") as directory:
+        persist_base = Path(directory) / "pi-ydmap-scraper"
+        profile = persist_base / "profile-v2"
+        monkeypatch.setattr(INSTALL, "PROFILE_BASE", persist_base)
+        monkeypatch.setattr(INSTALL, "ALLOWED_PROFILE_ROOTS", (persist_base,))
+        monkeypatch.setattr(INSTALL, "SERVICE_PROFILE", profile)
+        account = SimpleNamespace(pw_uid=os.geteuid() or 1001, pw_gid=os.getegid())
+        assert INSTALL.service_profile(account) == profile
+        assert persist_base.is_dir()
+        assert profile.stat().st_mode & 0o777 == 0o700
+        assert (profile / ".pi-ydmap-profile").read_bytes() == INSTALL.PROFILE_MARKER
+
+        # Reject the base directory itself as a profile root.
+        monkeypatch.setattr(INSTALL, "SERVICE_PROFILE", persist_base)
+        with pytest.raises(INSTALL.OperationFailure, match="unrecognized_service_profile"):
+            INSTALL.service_profile(account)
+
+
+def test_managed_systemd_override_sets_nice_and_persistent_profile(monkeypatch, tmp_path):
+    base = tmp_path / "opt"
+    candidate = base / "releases/cand"
+    (candidate / "pi_host/dsh_ydmap").mkdir(parents=True)
+    dropin = tmp_path / "unit/90-managed-release.conf"
+    dropin.parent.mkdir()
+    monkeypatch.setattr(INSTALL, "BASE", base)
+    monkeypatch.setattr(INSTALL, "DROPIN", dropin)
+    monkeypatch.setattr(INSTALL, "run", lambda *a, **k: None)
+    monkeypatch.setattr(INSTALL, "request_json", lambda *a, **k: health())
+    monkeypatch.setattr(INSTALL, "wait_health", lambda *a, **k: health())
+
+    result = INSTALL.activate(candidate, COMMIT, HASH, None, allow_interruption=True)
+    assert result["applied"] is True
+    content = dropin.read_text(encoding="utf-8")
+    assert "Nice=10\n" in content
+    assert f"Environment=YDMAP_PROFILE={INSTALL.SERVICE_PROFILE}\n" in content
+
+    unit = (ROOT / "deploy/systemd/dsh-ydmap-scraper.service").read_text(encoding="utf-8")
+    assert "Nice=10\n" in unit
+
+
+def test_allow_interruption_operate_initializes_service_profile_before_activate(monkeypatch):
+    events = []
+    account = SimpleNamespace(pw_name="claude", pw_uid=1000, pw_gid=1000, pw_dir="/home/claude")
+    monkeypatch.setattr(INSTALL, "other_service_identities", lambda: {"unchanged": True})
+    monkeypatch.setattr(INSTALL, "verify_existing_service", lambda: account)
+    monkeypatch.setattr(
+        INSTALL,
+        "prepare_candidate",
+        lambda *a, **k: events.append("prepare") or Path("/tmp/cand"),
+    )
+    monkeypatch.setattr(
+        INSTALL,
+        "service_profile",
+        lambda acc: events.append(("service_profile", acc.pw_name)) or Path("/tmp/p"),
+    )
+    monkeypatch.setattr(
+        INSTALL,
+        "activate",
+        lambda *a, **k: events.append("activate") or {"applied": True},
+    )
+    args = SimpleNamespace(
+        operation="apply",
+        commit=COMMIT,
+        source_sha256=HASH,
+        staging=Path("/tmp/staging"),
+        allow_interruption=True,
+        drain_preflight=False,
+        capture_browser_ui=False,
+    )
+    report = INSTALL.operate(args)
+    assert report["ok"] is True
+    assert events == ["prepare", ("service_profile", "claude"), "activate"]
