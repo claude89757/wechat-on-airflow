@@ -537,3 +537,276 @@ def test_m3_iap_lifecycle_downgrade_clamp_restore_and_widget_on_real_postgres(
         engine.dispose()
         host_database.reset_engine_for_test()
         ios_database.reset_ios_schema_cache_for_test()
+
+
+def test_assn_token_only_cannot_rebind_or_downgrade_active_pro(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Foreign appAccountToken webhooks must not steal/refund another user's Pro.
+
+    Demand-board responses expose raw submitter UUIDs; an attacker can purchase
+    with that UUID as StoreKit appAccountToken. ASSN must refuse to rebind a
+    different originalTransactionId onto an already-active Pro, and must refuse
+    token-only REFUND against owner_comp / unbound entitlements.
+    """
+    url_raw = os.environ.get("ZACKS_TEST_DATABASE_URL", "")
+    if not url_raw:
+        pytest.skip("isolated PostgreSQL test URL not supplied")
+    url = make_url(url_raw)
+    if url.database != "zacks_test" or url.host not in {"localhost", "127.0.0.1", "postgres"}:
+        pytest.fail("Refusing destructive integration fixture outside zacks_test")
+
+    monkeypatch.setenv("ZACKS_DATABASE_URL", url_raw)
+    host_database.reset_engine_for_test()
+    ios_database.reset_ios_schema_cache_for_test()
+    engine = create_engine(url_raw)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("DROP SCHEMA IF EXISTS zacks_ios CASCADE"))
+            conn.execute(text("DROP SCHEMA IF EXISTS zacks CASCADE"))
+        host_database.ensure_schema(engine)
+        ios_database.ensure_ios_schema(engine)
+
+        now = utc_now()
+        pki = _TestApplePKI(now)
+        settings = IosSettings(
+            bundle_id="com.zacks.tennisalerts",
+            apple_team_id="TEAM123456",
+            apple_siwa_key_id=None,
+            apple_siwa_private_key_pem=None,
+            apple_apns_key_id=None,
+            apple_apns_private_key_pem=None,
+            access_jwt_secret="s",
+            refresh_token_pepper="p",
+            apple_refresh_fernet_key=Fernet.generate_key().decode(),
+            access_token_ttl_seconds=900,
+            refresh_token_ttl_days=90,
+            refresh_grace_seconds=30,
+            deployment_commit="a" * 40,
+        )
+
+        with host_database.transaction(engine) as conn:
+            paid = sign_in_with_apple(
+                conn,
+                identity_token="stub-paid",
+                raw_nonce=None,
+                authorization_code=None,
+                device_id=str(uuid.uuid4()),
+                settings=settings,
+                apple_client=_StubAppleAuth(),
+                now=now,
+            )
+            # Override stub subject uniqueness by inserting a second user directly.
+            victim_paid = paid["user"]["userId"]
+            victim_comp = str(uuid.uuid4())
+            free_user = str(uuid.uuid4())
+            for uid, sub in (
+                (victim_comp, "apple-sub-comp-victim"),
+                (free_user, "apple-sub-free-user"),
+            ):
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO zacks_ios.users(
+                            id, apple_sub, status, weather_gate_enabled,
+                            sound_preference, time_sensitive_enabled,
+                            created_at, last_active_at, updated_at
+                        )
+                        VALUES (:id, :sub, 'active', true, 'pure_rally', true, :now, :now, :now)
+                        """
+                    ),
+                    {"id": uid, "sub": sub, "now": now},
+                )
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO zacks_ios.entitlements(
+                            user_id, tier, source, auto_renew_status, updated_at
+                        )
+                        VALUES (:uid, 'free', 'none', false, :now)
+                        """
+                    ),
+                    {"uid": uid, "now": now},
+                )
+
+            # Victim A: real Apple IAP Pro (orig-victim).
+            verify_and_record_transaction(
+                conn,
+                user_id=victim_paid,
+                signed_transaction_jws=pki.sign_jws(
+                    {
+                        "transactionId": "tx-victim-1",
+                        "originalTransactionId": "orig-victim",
+                        "bundleId": "com.zacks.tennisalerts",
+                        "productId": IOS_PRODUCT_YEARLY,
+                        "appAccountToken": victim_paid,
+                        "purchaseDate": int(now.timestamp() * 1000),
+                        "expiresDate": int((now + timedelta(days=200)).timestamp() * 1000),
+                        "environment": "Sandbox",
+                    }
+                ),
+                settings=settings,
+                now=now,
+                trusted_root_fingerprints={pki.root_fingerprint},
+            )
+
+            # Victim B: owner_comp Pro with no originalTransactionId.
+            conn.execute(
+                text(
+                    """
+                    UPDATE zacks_ios.entitlements
+                    SET tier = 'pro', source = 'owner_comp',
+                        expires_at = :exp, original_transaction_id = NULL, updated_at = :now
+                    WHERE user_id = :uid
+                    """
+                ),
+                {"uid": victim_comp, "exp": now + timedelta(days=365), "now": now},
+            )
+
+            # Attack: longer foreign SUBSCRIBED correlated only via appAccountToken.
+            foreign_sub = pki.sign_jws(
+                {
+                    "notificationUUID": "notif-foreign-sub",
+                    "notificationType": "SUBSCRIBED",
+                    "signedDate": int(now.timestamp() * 1000),
+                    "data": {
+                        "bundleId": "com.zacks.tennisalerts",
+                        "environment": "Sandbox",
+                        "signedTransactionInfo": pki.sign_jws(
+                            {
+                                "transactionId": "tx-attacker-1",
+                                "originalTransactionId": "orig-attacker",
+                                "bundleId": "com.zacks.tennisalerts",
+                                "productId": IOS_PRODUCT_YEARLY,
+                                "appAccountToken": victim_paid,
+                                "expiresDate": int(
+                                    (now + timedelta(days=400)).timestamp() * 1000
+                                ),
+                                "environment": "Sandbox",
+                            }
+                        ),
+                    },
+                }
+            )
+            res_rebind = process_apple_notification_v2(
+                conn,
+                signed_payload=foreign_sub,
+                settings=settings,
+                now=now,
+                trusted_root_fingerprints={pki.root_fingerprint},
+            )
+            assert res_rebind["appliedTier"] is None
+            paid_ent = (
+                conn.execute(
+                    text(
+                        """
+                        SELECT original_transaction_id, tier, source
+                        FROM zacks_ios.entitlements WHERE user_id = :uid
+                        """
+                    ),
+                    {"uid": victim_paid},
+                )
+                .mappings()
+                .one()
+            )
+            assert paid_ent["original_transaction_id"] == "orig-victim"
+            assert paid_ent["tier"] == "pro"
+
+            # Attack: token-only REFUND against owner_comp must not wipe Pro.
+            comp_refund = pki.sign_jws(
+                {
+                    "notificationUUID": "notif-comp-refund",
+                    "notificationType": "REFUND",
+                    "signedDate": int(now.timestamp() * 1000),
+                    "data": {
+                        "bundleId": "com.zacks.tennisalerts",
+                        "environment": "Sandbox",
+                        "signedTransactionInfo": pki.sign_jws(
+                            {
+                                "transactionId": "tx-attacker-2",
+                                "originalTransactionId": "orig-attacker-2",
+                                "bundleId": "com.zacks.tennisalerts",
+                                "productId": IOS_PRODUCT_YEARLY,
+                                "appAccountToken": victim_comp,
+                                "revocationDate": int(now.timestamp() * 1000),
+                                "expiresDate": int(
+                                    (now + timedelta(days=30)).timestamp() * 1000
+                                ),
+                                "environment": "Sandbox",
+                            }
+                        ),
+                    },
+                }
+            )
+            res_comp = process_apple_notification_v2(
+                conn,
+                signed_payload=comp_refund,
+                settings=settings,
+                now=now,
+                trusted_root_fingerprints={pki.root_fingerprint},
+            )
+            assert res_comp["appliedTier"] is None
+            comp_ent = (
+                conn.execute(
+                    text(
+                        "SELECT tier, source FROM zacks_ios.entitlements WHERE user_id = :uid"
+                    ),
+                    {"uid": victim_comp},
+                )
+                .mappings()
+                .one()
+            )
+            assert comp_ent["tier"] == "pro" and comp_ent["source"] == "owner_comp"
+
+            # Legitimate: token-only SUBSCRIBED may still grant Pro to unbound free users.
+            free_grant = pki.sign_jws(
+                {
+                    "notificationUUID": "notif-free-grant",
+                    "notificationType": "SUBSCRIBED",
+                    "signedDate": int(now.timestamp() * 1000),
+                    "data": {
+                        "bundleId": "com.zacks.tennisalerts",
+                        "environment": "Sandbox",
+                        "signedTransactionInfo": pki.sign_jws(
+                            {
+                                "transactionId": "tx-free-1",
+                                "originalTransactionId": "orig-free-1",
+                                "bundleId": "com.zacks.tennisalerts",
+                                "productId": IOS_PRODUCT_YEARLY,
+                                "appAccountToken": free_user,
+                                "expiresDate": int(
+                                    (now + timedelta(days=30)).timestamp() * 1000
+                                ),
+                                "environment": "Sandbox",
+                            }
+                        ),
+                    },
+                }
+            )
+            res_free = process_apple_notification_v2(
+                conn,
+                signed_payload=free_grant,
+                settings=settings,
+                now=now,
+                trusted_root_fingerprints={pki.root_fingerprint},
+            )
+            assert res_free["appliedTier"] == "pro"
+            free_ent = (
+                conn.execute(
+                    text(
+                        """
+                        SELECT tier, original_transaction_id
+                        FROM zacks_ios.entitlements WHERE user_id = :uid
+                        """
+                    ),
+                    {"uid": free_user},
+                )
+                .mappings()
+                .one()
+            )
+            assert free_ent["tier"] == "pro"
+            assert free_ent["original_transaction_id"] == "orig-free-1"
+    finally:
+        engine.dispose()
+        host_database.reset_engine_for_test()
+        ios_database.reset_ios_schema_cache_for_test()

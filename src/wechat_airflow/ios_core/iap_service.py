@@ -658,6 +658,11 @@ def process_apple_notification_v2(
     app_account_token = str(tx_claims.get("appAccountToken") or "").strip().lower() or None
 
     user_id: str | None = None
+    # True only when the active user was located via originalTransactionId.
+    # appAccountToken is attacker-chosen at purchase time (and demand-board
+    # submitterRef now exposes raw user UUIDs), so token-only correlation must
+    # not rebind or downgrade an entitlement that was never tied to this sub.
+    bound_via_original_transaction = False
     if orig_id:
         found = connection.execute(
             text(
@@ -673,6 +678,7 @@ def process_apple_notification_v2(
         ).scalar_one_or_none()
         if found is not None:
             user_id = str(found)
+            bound_via_original_transaction = True
     if user_id is None and app_account_token:
         found_user = connection.execute(
             text("SELECT id FROM zacks_ios.users WHERE id = :id AND status = 'active'"),
@@ -771,6 +777,26 @@ def process_apple_notification_v2(
         )
         # Never allow a different subscription's downgrade/failure webhook to clobber current entitlement.
         mismatched_orig = bool(current_orig and orig_id and current_orig != orig_id)
+        token_only = not bound_via_original_transaction
+        # Token-only events may grant Pro to unbound free users (race before /iap/verify),
+        # but must not overwrite an already-active Pro (owner_comp / other Apple sub) or
+        # apply refund/expiry until this originalTransactionId is the bound one.
+        token_only_blocks_mutation = bool(
+            token_only
+            and (
+                mismatched_orig
+                or (
+                    current_ent is not None
+                    and current_ent["tier"] == "pro"
+                    and current_effective_until is not None
+                    and current_effective_until > now
+                    and (current_orig is None or current_orig != orig_id)
+                )
+            )
+        )
+        token_only_blocks_downgrade = bool(
+            token_only and (current_orig is None or current_orig != orig_id)
+        )
 
         if not sandbox_blocked:
             if notification_type in DOWNGRADE_NOTIFICATION_TYPES:
@@ -789,7 +815,7 @@ def process_apple_notification_v2(
                         )
                     )
                 )
-                if not mismatched_orig and not stale_expiry:
+                if not mismatched_orig and not stale_expiry and not token_only_blocks_downgrade:
                     applied_tier = "free"
                     connection.execute(
                         text(
@@ -812,7 +838,7 @@ def process_apple_notification_v2(
                     and current_expires > now
                     and (expires_dt is None or expires_dt < current_expires)
                 )
-                if not mismatched_orig and not stale_failure:
+                if not mismatched_orig and not stale_failure and not token_only_blocks_downgrade:
                     in_grace = bool(subtype == "GRACE_PERIOD" and grace_dt and grace_dt > now)
                     applied_tier = "pro" if in_grace else "free"
                     connection.execute(
@@ -837,7 +863,7 @@ def process_apple_notification_v2(
                     if not in_grace:
                         clamp_subscriptions_for_free_tier(connection, user_id=user_id, now=now)
             elif notification_type == "DID_CHANGE_RENEWAL_STATUS":
-                if not mismatched_orig:
+                if not mismatched_orig and not token_only_blocks_downgrade:
                     new_auto_renew = subtype == "AUTO_RENEW_ENABLED"
                     connection.execute(
                         text(
@@ -873,13 +899,13 @@ def process_apple_notification_v2(
                         and not_revoked
                         and (expires_dt is None or expires_dt > now or in_current_grace)
                     )
-                    applied_tier = "pro" if is_still_valid else "free"
                     preserved_grace = (
                         current_grace
                         if (in_current_grace and not (expires_dt is not None and expires_dt > now))
                         else None
                     )
-                    if applied_tier == "pro" or not mismatched_orig:
+                    if not mismatched_orig and not token_only_blocks_mutation:
+                        applied_tier = "pro" if is_still_valid else "free"
                         if orig_id:
                             connection.execute(
                                 text(
