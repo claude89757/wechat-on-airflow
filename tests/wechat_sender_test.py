@@ -1,3 +1,4 @@
+import subprocess
 import unittest
 from types import ModuleType
 from unittest.mock import patch
@@ -5,6 +6,7 @@ from unittest.mock import patch
 from wechat_sender.appium_text_sender import (
     VISUAL_INPUT_CLEAR_KEYSTROKES,
     VISUAL_MAIN_NAVIGATION_TOP_RATIO,
+    VISUAL_OCR_OMP_THREAD_LIMIT,
     VISUAL_OCR_THRESHOLD,
     VISUAL_RECENT_CHAT_SCAN_ATTEMPTS,
     VISUAL_SEND_BUTTON_REGION,
@@ -883,6 +885,136 @@ class WeChatSenderTest(unittest.TestCase):
         self.assertEqual(
             screenshot.crop_bounds,
             (0, 2164, 292, 2340),
+        )
+
+    def test_ocr_lines_defaults_tesseract_omp_thread_limit_to_one(self):
+        class FakeGrayImage:
+            size = (100, 100)
+            width = 100
+            height = 100
+
+            def point(self, _transform):
+                return self
+
+            def resize(self, _size, _resample):
+                return self
+
+            def save(self, path):
+                path.write_bytes(b"fake-png")
+
+        class FakeScreenshot:
+            size = (100, 100)
+
+            def convert(self, _mode):
+                return self
+
+            def crop(self, _bounds):
+                return self
+
+            def point(self, _transform):
+                return self
+
+            def resize(self, _size, _resample):
+                return self
+
+            def tobytes(self):
+                return b"\x00" * 64
+
+        class FakeResampling:
+            LANCZOS = 1
+            BILINEAR = 2
+
+        image_module = ModuleType("PIL.Image")
+        image_module.open = lambda _value: FakeScreenshot()
+        image_module.Resampling = FakeResampling
+        image_ops_module = ModuleType("PIL.ImageOps")
+        image_ops_module.grayscale = lambda _image: FakeGrayImage()
+        pil_module = ModuleType("PIL")
+        pil_module.Image = image_module
+        pil_module.ImageOps = image_ops_module
+
+        operator = TextWeChatOperator.__new__(TextWeChatOperator)
+        operator.progress = SendProgress()
+        operator.driver = VisualOnlyDriver()
+        operator.driver.get_screenshot_as_png = lambda: b"png"
+
+        tsv_output = (
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\t"
+            "left\ttop\twidth\theight\tconf\ttext\n"
+            "5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t95\tChat\n"
+        )
+        captured_envs = []
+
+        def fake_run(_command, **kwargs):
+            captured_envs.append(kwargs.get("env"))
+            return subprocess.CompletedProcess([], 0, stdout=tsv_output, stderr="")
+
+        with (
+            patch.dict(
+                "sys.modules",
+                {
+                    "PIL": pil_module,
+                    "PIL.Image": image_module,
+                    "PIL.ImageOps": image_ops_module,
+                },
+            ),
+            patch("wechat_sender.appium_text_sender.subprocess.run", side_effect=fake_run),
+            patch.dict("os.environ", {}, clear=True),
+        ):
+            lines = operator._ocr_lines(
+                region=(0.0, 0.0, 1.0, 1.0),
+                scale=1.0,
+                page_segmentation_mode=11,
+            )
+
+        self.assertEqual([line.text for line in lines], ["Chat"])
+        self.assertEqual(len(captured_envs), 1)
+        self.assertEqual(
+            captured_envs[0]["OMP_THREAD_LIMIT"],
+            VISUAL_OCR_OMP_THREAD_LIMIT,
+        )
+
+        with (
+            patch.dict(
+                "sys.modules",
+                {
+                    "PIL": pil_module,
+                    "PIL.Image": image_module,
+                    "PIL.ImageOps": image_ops_module,
+                },
+            ),
+            patch("wechat_sender.appium_text_sender.subprocess.run", side_effect=fake_run),
+            patch.dict("os.environ", {"OMP_THREAD_LIMIT": "2"}, clear=True),
+        ):
+            operator._ocr_lines(
+                region=(0.0, 0.0, 1.0, 1.0),
+                scale=1.0,
+                page_segmentation_mode=11,
+            )
+
+        self.assertEqual(captured_envs[1]["OMP_THREAD_LIMIT"], "2")
+
+        with (
+            patch.dict(
+                "sys.modules",
+                {
+                    "PIL": pil_module,
+                    "PIL.Image": image_module,
+                    "PIL.ImageOps": image_ops_module,
+                },
+            ),
+            patch("wechat_sender.appium_text_sender.subprocess.run", side_effect=fake_run),
+            patch.dict("os.environ", {"OMP_THREAD_LIMIT": "   "}, clear=True),
+        ):
+            operator._ocr_lines(
+                region=(0.0, 0.0, 1.0, 1.0),
+                scale=1.0,
+                page_segmentation_mode=11,
+            )
+
+        self.assertEqual(
+            captured_envs[2]["OMP_THREAD_LIMIT"],
+            VISUAL_OCR_OMP_THREAD_LIMIT,
         )
 
     def test_send_reuses_an_already_open_verified_target_chat(self):

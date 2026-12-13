@@ -249,7 +249,10 @@ create stale or duplicate notifications. Resolve the sender fault, verify
   falling back to OCR, and verifies that the control disappears after the tap.
   Green outgoing message bubbles are outside this bounded control region.
 - Visual recognition runs entirely on the Android host; screenshots and
-  recognized message content are not logged or retained.
+  recognized message content are not logged or retained. Tesseract OCR defaults
+  to `OMP_THREAD_LIMIT=1` (also set in `wechat-sender.service`) to prevent
+  OpenMP thread-pool contention and `504 appium_timeout` stalls on busy ARM
+  hosts.
 - It reuses a warm Appium/WeChat session across requests in the single worker.
   A send creates a session only when none is usable. Failed sends discard the
   session; successful sends leave WeChat on the chat list for the next request.
