@@ -278,9 +278,14 @@ create stale or duplicate notifications. Resolve the sender fault, verify
   messages. A real send requires explicit human approval.
 
 For a dedicated, USB-powered phone, apply mode configures stay-awake on USB,
-disables window animations, and exempts WeChat from Android idle mode. Huawei
-power management still needs manual confirmation that WeChat is allowed to run
-in the background and that USB debugging authorization survives reconnects.
+disables window animations, disables Huawei's USB connection-mode popup
+(`settings put secure usb_conn_prompt 0`), disables Android's 7-day idle
+revocation of ADB debugging authorizations
+(`settings put global adb_allowed_connection_time 0`), and exempts WeChat from
+Android idle mode. Huawei settings still require manual confirmation that
+WeChat is allowed to run in the background, that charging-only ADB debugging
+(`allow_charging_adb`) stays enabled, and that initial USB debugging
+authorization is granted.
 
 ### 2026-10-24 compatibility finding
 
