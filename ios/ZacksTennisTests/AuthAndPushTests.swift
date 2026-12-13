@@ -33,6 +33,52 @@ final class AuthAndPushTests: XCTestCase {
         XCTAssertEqual(selfTest.venueId, "self_test")
     }
 
+    func testResolveApnsEnvironmentReadsEmbeddedProvisioningEntitlementOverBuildMode() {
+        let cmsPrefix = Data([0x30, 0x82, 0xFF, 0xFE, 0x06, 0x09])
+        let cmsSuffix = Data([0xA0, 0x82, 0x01, 0xFF, 0x00])
+
+        let devPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Entitlements</key>
+            <dict>
+                <key>aps-environment</key>
+                <string>development</string>
+            </dict>
+        </dict>
+        </plist>
+        """
+        let devProvision = cmsPrefix + Data(devPlist.utf8) + cmsSuffix
+        XCTAssertEqual(
+            ZacksAppDelegate.resolveApnsEnvironment(embeddedProvisioningData: devProvision, isDebugBuild: false),
+            "sandbox",
+            "Release build signed with a Development profile must report sandbox APNs environment"
+        )
+
+        let prodPlist = devPlist.replacingOccurrences(of: "development", with: "production")
+        let prodProvision = cmsPrefix + Data(prodPlist.utf8) + cmsSuffix
+        XCTAssertEqual(
+            ZacksAppDelegate.resolveApnsEnvironment(embeddedProvisioningData: prodProvision, isDebugBuild: true),
+            "production",
+            "Ad Hoc / Production profile must report production APNs environment"
+        )
+
+        XCTAssertEqual(
+            ZacksAppDelegate.resolveApnsEnvironment(embeddedProvisioningData: nil, isDebugBuild: false),
+            "production"
+        )
+        XCTAssertEqual(
+            ZacksAppDelegate.resolveApnsEnvironment(embeddedProvisioningData: nil, isDebugBuild: true),
+            "sandbox"
+        )
+        XCTAssertEqual(
+            ZacksAppDelegate.resolveApnsEnvironment(embeddedProvisioningData: Data([0xFF, 0x00, 0x42]), isDebugBuild: false),
+            "production"
+        )
+    }
+
     func testAuthSessionCoordinatorSkipsNetworkRefreshWhenAnotherProcessAlreadyRotatedToken() async throws {
         let store = InMemorySessionStore(
             session: StoredAuthSession(
