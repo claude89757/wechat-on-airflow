@@ -2,6 +2,7 @@ import csv
 import difflib
 import io
 import json
+import os
 import random
 import re
 import subprocess
@@ -80,6 +81,7 @@ class OcrLine:
 
 VISUAL_INPUT_CLEAR_KEYSTROKES = 1024
 VISUAL_MAIN_NAVIGATION_TOP_RATIO = 0.925
+VISUAL_OCR_OMP_THREAD_LIMIT = "1"
 VISUAL_OCR_THRESHOLD = 200
 VISUAL_RECENT_CHAT_SCAN_ATTEMPTS = 3
 VISUAL_ROW_FINGERPRINT_MAX_MISMATCH_RATIO = 0.005
@@ -97,6 +99,13 @@ def _http_json_request(method: str, url: str) -> dict[str, Any]:
     if not body:
         return {}
     return json.loads(body.decode("utf-8"))
+
+
+def _ocr_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if not env.get("OMP_THREAD_LIMIT", "").strip():
+        env["OMP_THREAD_LIMIT"] = VISUAL_OCR_OMP_THREAD_LIMIT
+    return env
 
 
 def _run_cleanup_command(command: list[str], timeout: int) -> None:
@@ -887,6 +896,7 @@ class TextWeChatOperator:
                 text=True,
                 timeout=35,
                 check=False,
+                env=_ocr_subprocess_env(),
             )
         except FileNotFoundError as exc:
             raise DeviceNotReadyError("tesseract is required for visual WeChat automation") from exc

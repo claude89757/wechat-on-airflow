@@ -204,6 +204,7 @@ class WeChatSenderServiceContractTest(unittest.TestCase):
         self.assertIn("LoadCredential=wechat_allowed_device_name:", unit)
         self.assertIn("LoadCredential=wechat_appium_url:", unit)
         self.assertIn("EnvironmentFile=/etc/wechat-sender/release.env", unit)
+        self.assertIn("Environment=OMP_THREAD_LIMIT=1", unit)
         self.assertIn("StateDirectory=wechat-sender", unit)
         self.assertNotIn("PASSWORD=", unit)
         self.assertIn(

@@ -20,6 +20,7 @@ Environment=WECHAT_DEVICE_LOCK_DIR=/run/wechat-device
 Environment=WECHAT_WARM_IDLE_SECONDS=5
 EnvironmentFile=/etc/wechat-sender/release.env
 Environment=WECHAT_IDEMPOTENCY_PATH=/var/lib/wechat-sender/idempotency.sqlite3
+Environment=OMP_THREAD_LIMIT=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/wechat-sender-venv/bin/python -m uvicorn sender_agent.app:app --host 0.0.0.0 --port 7001 --workers 1
