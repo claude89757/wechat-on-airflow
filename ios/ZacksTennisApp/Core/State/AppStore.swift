@@ -98,6 +98,7 @@ final class AppStore: ObservableObject {
     private var hasReloadedWidgetsAfterAuthBootstrap = false
     private var apnsSyncedForAuthEpoch: UInt64?
     private var lastSyncedApnsToken: String?
+    private var lastSyncedApnsEnvironment: String?
     private var lastSyncedApnsAuthorized: Bool?
     private var lastConfirmedPreferences: UserPreferences = .defaultValue
     private var pendingPreferencesToSave: UserPreferences?
@@ -1270,6 +1271,7 @@ final class AppStore: ObservableObject {
         let authorized = notificationAuthStatus == .authorized || notificationAuthStatus == .provisional
         return apnsSyncedForAuthEpoch != authEpoch
             || lastSyncedApnsToken != token
+            || lastSyncedApnsEnvironment != latestApnsEnvironment
             || lastSyncedApnsAuthorized != authorized
     }
 
@@ -1284,6 +1286,7 @@ final class AppStore: ObservableObject {
         if !force,
            apnsSyncedForAuthEpoch == currentEpoch,
            lastSyncedApnsToken == token,
+           lastSyncedApnsEnvironment == latestApnsEnvironment,
            lastSyncedApnsAuthorized == authorized {
             return
         }
@@ -1305,6 +1308,7 @@ final class AppStore: ObservableObject {
             if authEpoch == currentEpoch {
                 apnsSyncedForAuthEpoch = currentEpoch
                 lastSyncedApnsToken = token
+                lastSyncedApnsEnvironment = latestApnsEnvironment
                 lastSyncedApnsAuthorized = authorized
             }
         } catch {

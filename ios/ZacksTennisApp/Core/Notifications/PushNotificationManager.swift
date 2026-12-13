@@ -80,10 +80,49 @@ struct ParsedPushPayload: Equatable, Sendable {
 final class ZacksAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate, @unchecked Sendable {
     static var currentApnsEnvironment: String {
         #if DEBUG
-        return "sandbox"
+        let isDebug = true
         #else
-        return "production"
+        let isDebug = false
         #endif
+        let provisioningData: Data? = Bundle.main
+            .url(forResource: "embedded", withExtension: "mobileprovision")
+            .flatMap { try? Data(contentsOf: $0) }
+        return resolveApnsEnvironment(
+            embeddedProvisioningData: provisioningData,
+            isDebugBuild: isDebug
+        )
+    }
+
+    /// Resolves the actual APNs environment from `embedded.mobileprovision`'s
+    /// `Entitlements["aps-environment"]` so Development-signed Release builds report `"sandbox"`
+    /// matching the sandbox APNs token iOS issues. App Store / TestFlight builds omit the embedded
+    /// profile and fall back to the build configuration.
+    static func resolveApnsEnvironment(
+        embeddedProvisioningData: Data?,
+        isDebugBuild: Bool
+    ) -> String {
+        if let data = embeddedProvisioningData,
+           let start = data.range(of: Data("<?xml".utf8)),
+           let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound ..< data.endIndex) {
+            let plistData = data[start.lowerBound ..< end.upperBound]
+            if let plist = try? PropertyListSerialization.propertyList(
+                from: plistData,
+                options: [],
+                format: nil
+            ) as? [String: Any],
+               let entitlements = plist["Entitlements"] as? [String: Any],
+               let apsEnv = entitlements["aps-environment"] as? String {
+                switch apsEnv.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "development":
+                    return "sandbox"
+                case "production":
+                    return "production"
+                default:
+                    break
+                }
+            }
+        }
+        return isDebugBuild ? "sandbox" : "production"
     }
 
     func application(
