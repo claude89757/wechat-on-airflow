@@ -1,5 +1,46 @@
 # Production Baseline
 
+## Huawei phone USB connection prompt disabled and verified across reboot, 2026-12-13
+
+**Symptom.** After every two-day `zacks_phone_daily_reboot` (05:00 Asia/Shanghai),
+the connected Huawei `SEA-AL10` (HarmonyOS 4.0 / Android 10) required manual USB
+connection-mode selection before automated WeChat sends resumed.
+
+**Cause.** `adb_enabled=1` and `allow_charging_adb=1` already kept ADB online
+across reboots (`/readyz` remained HTTP 200), but Huawei's Developer Options
+toggle "Always prompt when connecting to USB" (`Settings.Secure`
+`usb_conn_prompt`) was unset and defaulted to `1`. Upon wake/unlock,
+`UsbSettingsService` displayed a non-cancelable (`setCancelable(false)`) USB
+mode chooser dialog that `input keyevent BACK` could not dismiss. In addition,
+`Settings.Global` `adb_allowed_connection_time` was unset (Android 10 default
+7-day idle authorization revocation).
+
+**Change.** Owner-approved configuration applied via Pi operations MCP (runtime
+`421790c1db165b5308d60d195fe7f1ccc59966b1`) with no protected deployment active:
+`settings put secure usb_conn_prompt 0` and
+`settings put global adb_allowed_connection_time 0`. Also persisted in
+`scripts/install_wechat_sender.sh` apply mode for future Sender deployments.
+
+**Result.**
+- Developer Options UI confirmed "连接USB时总是弹出提示" switched to OFF while
+  USB debugging, charging-only ADB debugging, stay-awake on USB, and MTP
+  remained enabled.
+- Owner-authorized controlled `adb reboot` completed in 45.3 seconds; both
+  settings persisted (`usb_conn_prompt=0`, `adb_allowed_connection_time=0`,
+  `adb_enabled=1`, `allow_charging_adb=1`), simulated wake/unlock showed no USB
+  dialog (`isStatusBarKeyguard=false`), and `wechat-sender` `/readyz` returned
+  HTTP 200 (`deploymentCommit=6c995177ca70b75d48e4daac5cbc76af24480629`).
+- Separately, live inspection observed ongoing `504 appium_timeout` failures
+  caused by Pi 5 thermal throttling (`83.4–85.1°C`, `throttled=0xe0006`,
+  1.5 GHz cap under three concurrent Chromium scrapers) combined with default
+  4-thread OpenMP `tesseract` contention (19.2–24.0 s vs 1.7–2.2 s with
+  `OMP_THREAD_LIMIT=1..2`). Natural WeChat delivery remains affected by that
+  separate issue until addressed.
+
+**Rollback.** Run `adb shell settings put secure usb_conn_prompt 1` and
+`adb shell settings delete global adb_allowed_connection_time` (or re-enable the
+toggle in Developer Options).
+
 ## Pi SSH MaxStartups raised against brute force, 2026-11-26
 
 **Symptom.** From 11-25 20:00 and again from 11-26 08:00 (Asia/Shanghai), 8–17 of

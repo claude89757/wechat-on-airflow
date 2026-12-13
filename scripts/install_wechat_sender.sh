@@ -194,6 +194,8 @@ adb -s "$DEVICE_NAME" shell svc power stayon usb
 adb -s "$DEVICE_NAME" shell settings put global window_animation_scale 0
 adb -s "$DEVICE_NAME" shell settings put global transition_animation_scale 0
 adb -s "$DEVICE_NAME" shell settings put global animator_duration_scale 0
+adb -s "$DEVICE_NAME" shell settings put secure usb_conn_prompt 0
+adb -s "$DEVICE_NAME" shell settings put global adb_allowed_connection_time 0
 adb -s "$DEVICE_NAME" shell dumpsys deviceidle whitelist +com.tencent.mm >/dev/null || true
 
 printf 'DEPLOYMENT_COMMIT=%s\n' "$TARGET_COMMIT" >/etc/wechat-sender/release.env

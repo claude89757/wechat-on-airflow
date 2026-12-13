@@ -248,6 +248,15 @@ class WeChatSenderServiceContractTest(unittest.TestCase):
         )
         self.assertIn('adb -s "$DEVICE_NAME" get-state', installer)
         self.assertIn("appium-6002.override.conf", installer)
+        apply_section = installer.split('if [[ "$APPLY" != true ]]; then', 1)[1]
+        self.assertIn(
+            'adb -s "$DEVICE_NAME" shell settings put secure usb_conn_prompt 0',
+            apply_section,
+        )
+        self.assertIn(
+            'adb -s "$DEVICE_NAME" shell settings put global adb_allowed_connection_time 0',
+            apply_section,
+        )
 
 
 class DockerComposeCommandTest(unittest.TestCase):
