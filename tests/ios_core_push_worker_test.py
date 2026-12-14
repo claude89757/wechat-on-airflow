@@ -375,6 +375,8 @@ def test_outbox_rematch_reopens_terminal_unsubmitted_statuses() -> None:
         "cancelled_quota",
         "cancelled_quiet_hours",
         "cancelled_downgrade",
+        "cancelled_device_revoked",
+        "failed_permanent",
     ):
         assert f"'{status}'" in matching_src
     # Never reopen a successfully submitted alert via ON CONFLICT rematch.

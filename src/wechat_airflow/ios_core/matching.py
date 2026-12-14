@@ -207,7 +207,9 @@ def _match_and_enqueue(
                               'cancelled_weather',
                               'cancelled_quota',
                               'cancelled_quiet_hours',
-                              'cancelled_downgrade'
+                              'cancelled_downgrade',
+                              'cancelled_device_revoked',
+                              'failed_permanent'
                           )
                         RETURNING id
                         """
