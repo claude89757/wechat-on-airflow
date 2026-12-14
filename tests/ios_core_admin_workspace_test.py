@@ -232,6 +232,16 @@ def test_admin_workspace_lifecycle_and_rbac_on_real_postgres(
             users = list_admin_ios_users(conn, query="111111", now=now)["users"]
             assert len(users) == 1 and users[0]["tier"] == "free"
 
+            # Leave a stale Apple originalTransactionId as if EXPIRED never cleared it.
+            conn.execute(
+                text(
+                    """
+                    UPDATE zacks_ios.entitlements
+                    SET original_transaction_id = 'orig-stale-apple'
+                    WHERE user_id = '00000000-0000-0000-0000-000000111111'
+                    """
+                )
+            )
             granted = set_admin_comp_pro(
                 conn,
                 target_user_id="111111",
@@ -240,6 +250,16 @@ def test_admin_workspace_lifecycle_and_rbac_on_real_postgres(
                 now=now + timedelta(minutes=8),
             )
             assert granted["tier"] == "pro" and granted["source"] == "owner_comp"
+            grant_orig = conn.execute(
+                text(
+                    """
+                    SELECT original_transaction_id
+                    FROM zacks_ios.entitlements
+                    WHERE user_id = '00000000-0000-0000-0000-000000111111'
+                    """
+                )
+            ).scalar_one()
+            assert grant_orig is None
 
             revoked = set_admin_comp_pro(
                 conn,

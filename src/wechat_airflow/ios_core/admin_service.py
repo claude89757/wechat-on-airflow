@@ -667,17 +667,18 @@ def set_admin_comp_pro(
             text(
                 """
                 INSERT INTO zacks_ios.entitlements(
-                    user_id, tier, source, product_id, expires_at,
+                    user_id, tier, source, product_id, original_transaction_id, expires_at,
                     grace_period_expires_at, auto_renew_status, environment, updated_at
                 )
                 VALUES (
-                    :uid, 'pro', 'owner_comp', NULL, :expires_at,
+                    :uid, 'pro', 'owner_comp', NULL, NULL, :expires_at,
                     NULL, false, 'Internal', :now
                 )
                 ON CONFLICT (user_id) DO UPDATE
                 SET tier = 'pro',
                     source = 'owner_comp',
                     product_id = NULL,
+                    original_transaction_id = NULL,
                     expires_at = :expires_at,
                     grace_period_expires_at = NULL,
                     auto_renew_status = false,
@@ -712,6 +713,8 @@ def set_admin_comp_pro(
             UPDATE zacks_ios.entitlements
             SET tier = 'free',
                 source = 'none',
+                product_id = NULL,
+                original_transaction_id = NULL,
                 expires_at = NULL,
                 grace_period_expires_at = NULL,
                 auto_renew_status = false,

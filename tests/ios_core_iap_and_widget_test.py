@@ -537,3 +537,172 @@ def test_m3_iap_lifecycle_downgrade_clamp_restore_and_widget_on_real_postgres(
         engine.dispose()
         host_database.reset_engine_for_test()
         ios_database.reset_ios_schema_cache_for_test()
+
+
+def test_owner_comp_source_guards_appear_in_iap_and_admin_sql() -> None:
+    """Finite owner_comp must clear orig ids and ignore Apple lifecycle clobbers."""
+    from pathlib import Path
+
+    admin_src = (
+        Path(__file__).resolve().parents[1] / "src/wechat_airflow/ios_core/admin_service.py"
+    ).read_text(encoding="utf-8")
+    iap_src = (
+        Path(__file__).resolve().parents[1] / "src/wechat_airflow/ios_core/iap_service.py"
+    ).read_text(encoding="utf-8")
+    assert "original_transaction_id = NULL" in admin_src.split("def set_admin_comp_pro(", 1)[1]
+    assert 'str(current_ent.get("source") or "") == "owner_comp"' in iap_src
+    assert "owner_comp_protected" in iap_src
+    assert "preserve_owner_comp" in iap_src
+
+
+def test_assn_refund_cannot_clobber_owner_comp_with_leftover_orig(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Apple REFUND for a leftover originalTransactionId must not wipe finite owner_comp.
+
+    After Apple EXPIRED, original_transaction_id stayed bound. Admin 30-day owner_comp
+    historically did not clear it. REFUND with expiresDate still beyond the comp window
+    bypassed stale_expiry (requires expires_dt < current_expires) and downgraded Pro.
+    """
+    url_raw = os.environ.get("ZACKS_TEST_DATABASE_URL", "")
+    if not url_raw:
+        pytest.skip("isolated PostgreSQL test URL not supplied")
+    url = make_url(url_raw)
+    if url.database != "zacks_test" or url.host not in {"localhost", "127.0.0.1", "postgres"}:
+        pytest.fail("Refusing destructive integration fixture outside zacks_test")
+
+    monkeypatch.setenv("ZACKS_DATABASE_URL", url_raw)
+    host_database.reset_engine_for_test()
+    ios_database.reset_ios_schema_cache_for_test()
+    engine = create_engine(url_raw)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("DROP SCHEMA IF EXISTS zacks_ios CASCADE"))
+            conn.execute(text("DROP SCHEMA IF EXISTS zacks CASCADE"))
+        host_database.ensure_schema(engine)
+        ios_database.ensure_ios_schema(engine)
+
+        now = utc_now()
+        pki = _TestApplePKI(now)
+        settings = IosSettings(
+            bundle_id="com.zacks.tennisalerts",
+            apple_team_id="TEAM123456",
+            apple_siwa_key_id=None,
+            apple_siwa_private_key_pem=None,
+            apple_apns_key_id=None,
+            apple_apns_private_key_pem=None,
+            access_jwt_secret="s",
+            refresh_token_pepper="p",
+            apple_refresh_fernet_key=Fernet.generate_key().decode(),
+            access_token_ttl_seconds=900,
+            refresh_token_ttl_days=90,
+            refresh_grace_seconds=30,
+            deployment_commit="a" * 40,
+        )
+
+        with host_database.transaction(engine) as conn:
+            user_id = str(uuid.uuid4())
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO zacks_ios.users(
+                        id, apple_sub, status, weather_gate_enabled,
+                        sound_preference, time_sensitive_enabled,
+                        created_at, last_active_at, updated_at
+                    )
+                    VALUES (:id, :sub, 'active', true, 'pure_rally', true, :now, :now, :now)
+                    """
+                ),
+                {"id": user_id, "sub": "apple-sub-comp-leftover", "now": now},
+            )
+            # Simulate historical grant that left Apple orig bound under owner_comp.
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO zacks_ios.entitlements(
+                        user_id, tier, source, original_transaction_id,
+                        expires_at, auto_renew_status, environment, updated_at
+                    )
+                    VALUES (
+                        :uid, 'pro', 'owner_comp', 'orig-leftover',
+                        :exp, false, 'Internal', :now
+                    )
+                    """
+                ),
+                {"uid": user_id, "exp": now + timedelta(days=30), "now": now},
+            )
+
+            refund_notif = pki.sign_jws(
+                {
+                    "notificationUUID": "notif-comp-leftover-refund",
+                    "notificationType": "REFUND",
+                    "signedDate": int(now.timestamp() * 1000),
+                    "data": {
+                        "bundleId": "com.zacks.tennisalerts",
+                        "environment": "Production",
+                        "signedTransactionInfo": pki.sign_jws(
+                            {
+                                "transactionId": "tx-leftover-refund",
+                                "originalTransactionId": "orig-leftover",
+                                "bundleId": "com.zacks.tennisalerts",
+                                "productId": IOS_PRODUCT_YEARLY,
+                                "revocationDate": int(now.timestamp() * 1000),
+                                "expiresDate": int(
+                                    (now + timedelta(days=200)).timestamp() * 1000
+                                ),
+                                "environment": "Production",
+                            }
+                        ),
+                    },
+                }
+            )
+            res = process_apple_notification_v2(
+                conn,
+                signed_payload=refund_notif,
+                settings=settings,
+                now=now,
+                trusted_root_fingerprints={pki.root_fingerprint},
+            )
+            assert res["appliedTier"] is None
+            ent = (
+                conn.execute(
+                    text(
+                        """
+                        SELECT tier, source, expires_at
+                        FROM zacks_ios.entitlements WHERE user_id = :uid
+                        """
+                    ),
+                    {"uid": user_id},
+                )
+                .mappings()
+                .one()
+            )
+            assert ent["tier"] == "pro" and ent["source"] == "owner_comp"
+            assert ent["expires_at"] > now
+
+            # Client restore of the revoked Apple JWS must also preserve owner_comp.
+            verify_res = verify_and_record_transaction(
+                conn,
+                user_id=user_id,
+                signed_transaction_jws=pki.sign_jws(
+                    {
+                        "transactionId": "tx-leftover-refund",
+                        "originalTransactionId": "orig-leftover",
+                        "bundleId": "com.zacks.tennisalerts",
+                        "productId": IOS_PRODUCT_YEARLY,
+                        "appAccountToken": user_id,
+                        "revocationDate": int(now.timestamp() * 1000),
+                        "expiresDate": int((now + timedelta(days=200)).timestamp() * 1000),
+                        "environment": "Production",
+                    }
+                ),
+                settings=settings,
+                now=now + timedelta(seconds=1),
+                trusted_root_fingerprints={pki.root_fingerprint},
+            )
+            assert verify_res["entitlement"]["tier"] == "pro"
+            assert verify_res["entitlement"]["source"] == "owner_comp"
+    finally:
+        engine.dispose()
+        host_database.reset_engine_for_test()
+        ios_database.reset_ios_schema_cache_for_test()

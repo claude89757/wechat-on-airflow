@@ -371,6 +371,10 @@ def verify_and_record_transaction(
         .mappings()
         .first()
     )
+    # Capture source early for owner_comp protection below (same row).
+    existing_source = (
+        str(existing_entitlement["source"] or "") if existing_entitlement is not None else ""
+    )
 
     recorded_revocation = connection.execute(
         text(
@@ -437,7 +441,9 @@ def verify_and_record_transaction(
         existing_entitlement and existing_entitlement["original_transaction_id"] == orig_id
     )
     # Never let an older expired or previously refunded transaction overwrite a newer
-    # active (or billing-grace-period) Pro entitlement.
+    # active (or billing-grace-period) Pro entitlement. Also never let Apple JWS restore
+    # paths clobber an active admin owner_comp grant (leftover originalTransactionId made
+    # same_subscription true so revoked yearly txs with expiresDate >= comp window won).
     if (
         existing_entitlement
         and existing_entitlement["tier"] == "pro"
@@ -459,7 +465,8 @@ def verify_and_record_transaction(
                 or (revocation_dt is None and (expires_dt is None or expires_dt < existing_expires))
             )
         )
-        if older_different_sub or older_same_sub_period:
+        preserve_owner_comp = existing_source == "owner_comp"
+        if older_different_sub or older_same_sub_period or preserve_owner_comp:
             return {
                 "verified": True,
                 "entitlement": {
@@ -721,7 +728,7 @@ def process_apple_notification_v2(
             connection.execute(
                 text(
                     """
-                    SELECT tier, original_transaction_id, expires_at,
+                    SELECT tier, source, original_transaction_id, expires_at,
                            grace_period_expires_at, environment
                     FROM zacks_ios.entitlements
                     WHERE user_id = :user_id
@@ -769,10 +776,21 @@ def process_apple_notification_v2(
             and current_ent
             and current_ent["tier"] == "pro"
         )
+        # Admin owner_comp Pro must not be clobbered by Apple lifecycle webhooks.
+        # set_admin_comp_pro historically left original_transaction_id set after an expired
+        # Apple sub; REFUND/REVOKE then bypassed stale_expiry whenever Apple's expiresDate
+        # was still >= the finite comp window and wiped the grant.
+        owner_comp_protected = bool(
+            current_ent
+            and str(current_ent.get("source") or "") == "owner_comp"
+            and current_ent["tier"] == "pro"
+            and current_effective_until is not None
+            and current_effective_until > now
+        )
         # Never allow a different subscription's downgrade/failure webhook to clobber current entitlement.
         mismatched_orig = bool(current_orig and orig_id and current_orig != orig_id)
 
-        if not sandbox_blocked:
+        if not sandbox_blocked and not owner_comp_protected:
             if notification_type in DOWNGRADE_NOTIFICATION_TYPES:
                 stale_expiry = bool(
                     current_expires is not None
