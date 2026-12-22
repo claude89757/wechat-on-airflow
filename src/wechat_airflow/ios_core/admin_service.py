@@ -21,6 +21,7 @@ from .demand_service import (
     admin_merge_request,
     admin_update_request_status,
 )
+from .iap_service import clamp_subscriptions_for_free_tier
 
 _PERMANENT_COMP_EXPIRY = datetime(2099, 12, 31, 23, 59, 59, tzinfo=UTC)
 _SPORT_EMOJIS = {
@@ -722,6 +723,9 @@ def set_admin_comp_pro(
         ),
         {"uid": uid, "now": now},
     )
+    # Same free-tier clamp as ASSN/verify downgrade: pause Pro-only auto_renew rules and
+    # excess free-eligible rules so matching cannot keep delivering Pro-scale alerts.
+    clamp_subscriptions_for_free_tier(connection, user_id=uid, now=now)
     return {
         "userId": uid,
         "shortId": uid[-6:].upper(),

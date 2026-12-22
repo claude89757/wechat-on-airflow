@@ -31,6 +31,7 @@ from wechat_airflow.ios_core.demand_service import (
     submit_private_note,
 )
 from wechat_airflow.ios_core.schema import IOS_SCHEMA_STATEMENTS
+from wechat_airflow.ios_core.subscriptions_service import create_subscription
 
 
 def test_admin_table_and_web_admin_console_asset_exist() -> None:
@@ -43,6 +44,65 @@ def test_admin_table_and_web_admin_console_asset_exist() -> None:
     assert "/api/admin/ios/requests" in admin_html
     assert "/api/admin/ios/reports" in admin_html
     assert "/api/admin/ios/users" in admin_html
+
+    admin_src = (root / "src/wechat_airflow/ios_core/admin_service.py").read_text(encoding="utf-8")
+    assert "clamp_subscriptions_for_free_tier" in admin_src
+
+
+def test_admin_comp_revoke_invokes_free_tier_clamp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Revoke must clamp like ASSN/verify downgrade so Pro-scale rules cannot keep matching."""
+    uid = "00000000-0000-0000-0000-000000111111"
+    now = datetime(2026, 12, 22, 11, 0, tzinfo=UTC)
+    clamp_calls: list[tuple[str, datetime]] = []
+
+    class _Result:
+        def __init__(self, rows: list[dict] | None = None) -> None:
+            self._rows = rows or []
+
+        def mappings(self) -> "_Result":
+            return self
+
+        def all(self) -> list[dict]:
+            return list(self._rows)
+
+        def first(self) -> dict | None:
+            return self._rows[0] if self._rows else None
+
+    class _Conn:
+        def execute(self, statement: object, params: dict | None = None) -> _Result:
+            sql = str(statement)
+            params = params or {}
+            if "FROM zacks_ios.users" in sql and "RIGHT(UPPER(id), 6)" in sql:
+                return _Result([{"id": uid}])
+            if "FROM zacks_ios.entitlements" in sql and "SELECT tier, source" in sql:
+                return _Result(
+                    [
+                        {
+                            "tier": "pro",
+                            "source": "owner_comp",
+                            "expires_at": now + timedelta(days=30),
+                            "grace_period_expires_at": None,
+                        }
+                    ]
+                )
+            if "UPDATE zacks_ios.entitlements" in sql and "tier = 'free'" in sql:
+                return _Result()
+            raise AssertionError(f"unexpected SQL in revoke clamp test: {sql}")
+
+    monkeypatch.setattr(
+        "wechat_airflow.ios_core.admin_service.clamp_subscriptions_for_free_tier",
+        lambda connection, user_id, now: clamp_calls.append((user_id, now)) or 3,
+    )
+
+    result = set_admin_comp_pro(
+        _Conn(),  # type: ignore[arg-type]
+        target_user_id="111111",
+        action="revoke",
+        duration_days=0,
+        now=now,
+    )
+    assert result["tier"] == "free"
+    assert clamp_calls == [(uid, now)]
 
 
 def test_admin_workspace_lifecycle_and_rbac_on_real_postgres(
@@ -241,6 +301,29 @@ def test_admin_workspace_lifecycle_and_rbac_on_real_postgres(
             )
             assert granted["tier"] == "pro" and granted["source"] == "owner_comp"
 
+            grant_at = now + timedelta(minutes=8)
+            regular_uid = "00000000-0000-0000-0000-000000111111"
+            # While Pro, seed more free-eligible rules than Free allows plus a Pro-only
+            # auto_renew rule. Revoke must clamp these the same way ASSN/verify downgrade does.
+            for vid, term in (
+                ("szw", "7d"),
+                ("tops", "7d"),
+                ("dsh", "7d"),
+                ("sysh", "pro_ongoing"),
+            ):
+                create_subscription(
+                    conn,
+                    user_id=regular_uid,
+                    payload={
+                        "venueIds": [vid],
+                        "startTime": "18:00",
+                        "endTime": "21:00",
+                        "weekdays": [1, 2, 3, 4, 5, 6, 7],
+                        "termCode": term,
+                    },
+                    now=grant_at,
+                )
+
             revoked = set_admin_comp_pro(
                 conn,
                 target_user_id="111111",
@@ -249,6 +332,38 @@ def test_admin_workspace_lifecycle_and_rbac_on_real_postgres(
                 now=now + timedelta(minutes=9),
             )
             assert revoked["tier"] == "free"
+            paused = list(
+                conn.execute(
+                    text(
+                        """
+                        SELECT auto_renew
+                        FROM zacks_ios.subscriptions
+                        WHERE user_id = :uid AND active = true AND paused_by_downgrade = true
+                        ORDER BY created_at DESC
+                        """
+                    ),
+                    {"uid": regular_uid},
+                ).mappings()
+            )
+            assert len(paused) == 2
+            assert any(bool(row["auto_renew"]) for row in paused)
+            assert any(not bool(row["auto_renew"]) for row in paused)
+            still_active = int(
+                conn.execute(
+                    text(
+                        """
+                        SELECT count(*)
+                        FROM zacks_ios.subscriptions
+                        WHERE user_id = :uid
+                          AND active = true
+                          AND paused_by_downgrade = false
+                          AND active_until > :now
+                        """
+                    ),
+                    {"uid": regular_uid, "now": now + timedelta(minutes=9)},
+                ).scalar_one()
+            )
+            assert still_active == 2
 
             with pytest.raises(HTTPException) as iap_guard:
                 set_admin_comp_pro(
