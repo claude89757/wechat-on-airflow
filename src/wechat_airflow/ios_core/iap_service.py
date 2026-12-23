@@ -109,6 +109,60 @@ def clamp_subscriptions_for_free_tier(
     return len(excess_ids)
 
 
+def materialize_clock_expired_pro_entitlements(
+    connection: Connection,
+    *,
+    now: datetime,
+    user_ids: Iterable[str] | None = None,
+) -> int:
+    """Persist clock-expired Pro entitlements as free and clamp excess rules.
+
+    Matching / push already treat `expires_at`/`grace` in the past as free for
+    tier gates, but `owner_comp` has no ASSN closer and Apple clock-expiry can
+    precede ASSN/`/iap/verify`. Without materializing, `paused_by_downgrade`
+    stays false and free-eligible rules above `FREE_MAX_SUBSCRIPTIONS` keep
+    alerting after the Pro window ends.
+    """
+    params: dict[str, Any] = {"now": now}
+    user_filter = ""
+    if user_ids is not None:
+        ids = sorted({str(uid) for uid in user_ids if uid})
+        if not ids:
+            return 0
+        user_filter = "AND user_id = ANY(:user_ids)"
+        params["user_ids"] = ids
+
+    expired_rows = list(
+        connection.execute(
+            text(
+                f"""
+                UPDATE zacks_ios.entitlements
+                SET tier = 'free',
+                    source = CASE WHEN source = 'owner_comp' THEN 'none' ELSE source END,
+                    expires_at = CASE WHEN source = 'owner_comp' THEN NULL ELSE expires_at END,
+                    auto_renew_status = false,
+                    grace_period_expires_at = NULL,
+                    updated_at = :now
+                WHERE tier = 'pro'
+                  {user_filter}
+                  AND GREATEST(
+                        COALESCE(expires_at, to_timestamp(0)),
+                        COALESCE(grace_period_expires_at, to_timestamp(0))
+                      ) <= :now
+                RETURNING user_id
+                """
+            ),
+            params,
+        ).mappings()
+    )
+    paused = 0
+    for row in expired_rows:
+        paused += clamp_subscriptions_for_free_tier(
+            connection, user_id=str(row["user_id"]), now=now
+        )
+    return paused
+
+
 def restore_downgraded_subscriptions(
     connection: Connection,
     *,

@@ -34,7 +34,10 @@ from .domain import (
     PRO_DAILY_PUSH_LIMIT,
     format_booking_date_with_weekday,
 )
-from .iap_service import renew_pro_ongoing_subscriptions
+from .iap_service import (
+    materialize_clock_expired_pro_entitlements,
+    renew_pro_ongoing_subscriptions,
+)
 from .settings import IosSettings, load_ios_settings
 
 LOGGER = logging.getLogger("zacks.ios_core.push_worker")
@@ -496,6 +499,12 @@ def _process_batch(
                 connection, row_ids, "cancelled_device_revoked", now, worker_id=worker_id
             )
             return "cancelled"
+
+        # Materialize clock-expired Pro before tier/eligibility gates so excess
+        # free-eligible rules are paused and their pending outbox cancelled.
+        materialize_clock_expired_pro_entitlements(
+            connection, now=now, user_ids=[user_id]
+        )
 
         ent = (
             connection.execute(

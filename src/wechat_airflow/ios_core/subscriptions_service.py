@@ -32,6 +32,7 @@ from .domain import (
     PRO_SUBSCRIPTION_TERMS,
     format_booking_date_with_weekday,
 )
+from .iap_service import materialize_clock_expired_pro_entitlements
 
 _APNS_TOKEN_RE: Final = re.compile(r"^[0-9a-fA-F]{32,256}$")
 _VALID_SOUNDS: Final = VALID_SOUND_PREFERENCES
@@ -44,6 +45,10 @@ _PRO_ONGOING_LEASE_DAYS: Final = 90
 
 
 def effective_tier(connection: Connection, user_id: str, now: datetime) -> str:
+    # Persist clock expiry + free-tier clamp so API reads match matching/push.
+    materialize_clock_expired_pro_entitlements(
+        connection, now=now, user_ids=[user_id]
+    )
     row = (
         connection.execute(
             text(

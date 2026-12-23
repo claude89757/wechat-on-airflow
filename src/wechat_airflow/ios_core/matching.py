@@ -20,6 +20,7 @@ from wechat_airflow.host_core.domain import (
 )
 
 from .domain import booking_channel_for_venue
+from .iap_service import materialize_clock_expired_pro_entitlements
 
 LOGGER = logging.getLogger("zacks.ios_core.matching")
 
@@ -60,6 +61,10 @@ def _match_and_enqueue(
     observation: VenueObservation,
     now: datetime,
 ) -> int:
+    # Clock-expired Pro (owner_comp or Apple before ASSN) must clamp before match,
+    # otherwise free-eligible rules above FREE_MAX still enqueue.
+    materialize_clock_expired_pro_entitlements(connection, now=now)
+
     sub_rows = [
         dict(row)
         for row in connection.execute(
