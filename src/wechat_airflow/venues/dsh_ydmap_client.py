@@ -16,6 +16,7 @@ DEFAULT_SCRAPE_URL = "http://127.0.0.1:8788/inspect"
 DEFAULT_DAYS = 5
 DEFAULT_VENUE = "dsh"
 VENUE_KEY = re.compile(r"[a-z][a-z0-9_]{0,31}")
+ACCOUNT_KEY = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 TIME_WIDTH = 5
 MAX_PASSED_PROXIES = 40
 
@@ -160,11 +161,16 @@ def fetch_inspect_payload(
     days: int = DEFAULT_DAYS,
     venue: str = DEFAULT_VENUE,
     proxies: Sequence[str] | None = None,
+    account: str | None = None,
 ) -> dict[str, Any]:
     if not VENUE_KEY.fullmatch(venue):
         raise ValueError("venue must be a scraper venue key")
+    if account is not None and not ACCOUNT_KEY.fullmatch(account):
+        raise ValueError("account must be a valid ftty account key")
     # The Pi service defaults to Dashah; keep its request unchanged.
     query = f"days={int(days)}" if venue == DEFAULT_VENUE else f"venue={venue}&days={int(days)}"
+    if account is not None:
+        query += f"&account={account}"
     valid_proxies = normalize_proxies(proxies)
     if valid_proxies:
         query += f"&proxies={','.join(valid_proxies)}"

@@ -3,23 +3,28 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import concurrent.futures
 import hashlib
 import ipaddress
 import json
 import os
+import random
 import re
 import shutil
 import signal
 import socket
 import ssl
 import subprocess
+import sys
+import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TypedDict
@@ -47,6 +52,47 @@ BAOTI_PRODUCTS = {
     "baoti_covered": ("风雨", "111319"),
 }
 FTTY_VENUES = frozenset(FTTY_BOOKING_URLS)
+FTTY_DEFAULT_ACCOUNT = "ftty-main"
+FTTY_ACCOUNTS_CONFIG_NAME = "ftty-accounts.json"
+FTTY_ACCOUNTS_CONFIG_MAX_BYTES = 65536
+FTTY_ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+FTTY_LOGIN_DEBUG_PORT = int(os.environ.get("YDMAP_FTTY_LOGIN_DEBUG_PORT", "9236"))
+FTTY_TOTAL_BUDGET_SECONDS = 135.0
+FTTY_ATTEMPT_BUDGET_SECONDS = 70.0
+FTTY_MIN_FAILOVER_REMAINING_SECONDS = 50.0
+FTTY_TRANSIENT_COOLDOWN_SECONDS = 300.0
+FTTY_TRANSIENT_STREAK_THRESHOLD = 3
+FTTY_TRANSIENT_STREAK_COOLDOWN_SECONDS = 900.0
+FTTY_CHALLENGE_COOLDOWN_BASE_SECONDS = 1800.0
+FTTY_CHALLENGE_COOLDOWN_MAX_SECONDS = 7200.0
+FTTY_LOGIN_QUARANTINE_PROBE_SECONDS = 21600.0
+FTTY_MAX_CHALLENGE_ATTEMPTS_PER_REQUEST = 2
+FTTY_MAX_TRANSIENT_ATTEMPTS_PER_REQUEST = 2
+FTTY_CHALLENGE_ERRORS = frozenset({"captcha", "rate_limited"})
+FTTY_LOGIN_ERRORS = frozenset({"login_required"})
+FTTY_NON_ACCOUNT_ERRORS = frozenset(
+    {
+        "bookability_predicate_unavailable",
+        "bookability_predicate_invalid",
+        "bookability_product_type_unverified",
+        "venue_host_mismatch",
+        "venue_id_mismatch",
+        "product_id_mismatch",
+        "product_name_unverified",
+        "product_name_mismatch",
+        "court_group_mismatch",
+        "requested_date_unavailable",
+        "refresh_date_unavailable",
+    }
+)
+_FTTY_ACCOUNT_LOCK = threading.Lock()
+_FTTY_ACCOUNT_STATES: dict[str, dict[str, Any]] = {}
+_FTTY_SEEN_RESET_TOKENS: dict[str, str | None] = {}
+_FTTY_ROTATION_BAG: list[str] = []
+_FTTY_ROTATION_CYCLE_MEMBERS: set[str] = set()
+_FTTY_LAST_GLOBAL_ACCOUNT: str | None = None
+_FTTY_LAST_VENUE_ACCOUNT: dict[str, str] = {}
+_FTTY_SHUFFLE = random.SystemRandom().shuffle
 BAOTI_VENUES = frozenset(BAOTI_PRODUCTS)
 PROXY_REQUIRED_VENUES = BAOTI_VENUES
 BAOTI_PROXY_LIST_URL = os.environ.get(
@@ -482,11 +528,330 @@ def _is_allowed_profile_root(base: Path) -> bool:
     return False
 
 
-def _venue_profile(venue: str, key: str) -> Path:
-    # Venues sharing one origin and scrape lock reuse one dedicated profile so
-    # a single owner login on that origin serves every venue/product on it.
+def _valid_ftty_account_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not FTTY_ACCOUNT_ID_RE.fullmatch(text):
+        return None
+    return text
+
+
+def _ftty_accounts_config_path() -> Path:
+    return PROFILE / FTTY_ACCOUNTS_CONFIG_NAME
+
+
+def _load_ftty_accounts_config() -> tuple[list[str], dict[str, str | None]]:
+    """Load enabled ftty account IDs from profile-v2/ftty-accounts.json.
+
+    Missing config falls back to the single legacy profile ``ftty-main``.
+    An explicit valid config with zero enabled accounts returns an empty list
+    so disabled accounts are never silently used.
+    """
+    path = _ftty_accounts_config_path()
+    try:
+        if path.is_symlink() or not path.is_file():
+            return [FTTY_DEFAULT_ACCOUNT], {FTTY_DEFAULT_ACCOUNT: None}
+        raw_bytes = path.read_bytes()
+    except OSError:
+        return [FTTY_DEFAULT_ACCOUNT], {FTTY_DEFAULT_ACCOUNT: None}
+    if len(raw_bytes) > FTTY_ACCOUNTS_CONFIG_MAX_BYTES:
+        return [FTTY_DEFAULT_ACCOUNT], {FTTY_DEFAULT_ACCOUNT: None}
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return [FTTY_DEFAULT_ACCOUNT], {FTTY_DEFAULT_ACCOUNT: None}
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("accounts"), list):
+        return [FTTY_DEFAULT_ACCOUNT], {FTTY_DEFAULT_ACCOUNT: None}
+    enabled: list[str] = []
+    seen: set[str] = set()
+    reset_tokens: dict[str, str | None] = {}
+    for item in parsed["accounts"]:
+        if not isinstance(item, dict):
+            continue
+        account_id = _valid_ftty_account_id(item.get("id"))
+        if account_id is None or account_id in seen:
+            continue
+        seen.add(account_id)
+        raw_reset = item.get("reset_at")
+        reset_tokens[account_id] = (
+            raw_reset.strip() if isinstance(raw_reset, str) and raw_reset.strip() else None
+        )
+        if item.get("enabled") is True:
+            enabled.append(account_id)
+    return enabled, reset_tokens
+
+
+def _sync_ftty_account_resets_locked(reset_tokens: dict[str, str | None]) -> None:
+    for account_id, token in reset_tokens.items():
+        if account_id not in _FTTY_SEEN_RESET_TOKENS:
+            _FTTY_SEEN_RESET_TOKENS[account_id] = token
+            continue
+        if token and _FTTY_SEEN_RESET_TOKENS[account_id] != token:
+            _FTTY_SEEN_RESET_TOKENS[account_id] = token
+            state = _FTTY_ACCOUNT_STATES.get(account_id)
+            if state is not None:
+                state["status"] = "healthy"
+                state["cooldown_until"] = 0.0
+                state["quarantined_at"] = None
+                state["consecutive_challenges"] = 0
+                state["consecutive_transient"] = 0
+                state["last_error"] = None
+
+
+def _ensure_ftty_state_locked(account_id: str) -> dict[str, Any]:
+    state = _FTTY_ACCOUNT_STATES.get(account_id)
+    if state is None:
+        state = {
+            "status": "healthy",
+            "cooldown_until": 0.0,
+            "quarantined_at": None,
+            "consecutive_challenges": 0,
+            "consecutive_transient": 0,
+            "last_error": None,
+            "last_success_at": None,
+            "last_failure_at": None,
+            "success_count": 0,
+            "failure_count": 0,
+        }
+        _FTTY_ACCOUNT_STATES[account_id] = state
+    return state
+
+
+def _account_status_locked(account_id: str, now: float) -> str:
+    state = _FTTY_ACCOUNT_STATES.get(account_id)
+    if state is None:
+        return "healthy"
+    if state.get("status") == "login_required":
+        return "login_required"
+    if float(state.get("cooldown_until") or 0.0) > now:
+        return "cooldown"
+    return "healthy"
+
+
+def _ftty_accounts_summary(now: float | None = None) -> dict[str, Any]:
+    enabled, reset_tokens = _load_ftty_accounts_config()
+    current = time.monotonic() if now is None else now
+    accounts: list[dict[str, Any]] = []
+    with _FTTY_ACCOUNT_LOCK:
+        _sync_ftty_account_resets_locked(reset_tokens)
+        for account_id in enabled:
+            state = _FTTY_ACCOUNT_STATES.get(account_id) or {}
+            status = _account_status_locked(account_id, current)
+            cooldown_remaining = (
+                max(0, int(round(float(state.get("cooldown_until") or 0.0) - current)))
+                if status == "cooldown"
+                else 0
+            )
+            accounts.append(
+                {
+                    "id": account_id,
+                    "status": status,
+                    "cooldownRemainingSeconds": cooldown_remaining,
+                    "lastError": state.get("last_error"),
+                    "lastSuccessAt": state.get("last_success_at"),
+                    "lastFailureAt": state.get("last_failure_at"),
+                    "successCount": int(state.get("success_count") or 0),
+                    "failureCount": int(state.get("failure_count") or 0),
+                }
+            )
+    healthy_count = sum(1 for item in accounts if item["status"] == "healthy")
+    degraded = [item["id"] for item in accounts if item["status"] != "healthy"]
+    return {
+        "enabledCount": len(enabled),
+        "healthyCount": healthy_count,
+        "degradedAccounts": degraded,
+        "accounts": accounts,
+    }
+
+
+def _select_ftty_candidates(venue: str) -> list[str]:
+    """Select an ordered candidate list via no-repeat shuffled rotation."""
+    global _FTTY_ROTATION_BAG, _FTTY_ROTATION_CYCLE_MEMBERS
+    enabled, reset_tokens = _load_ftty_accounts_config()
+    if not enabled:
+        return []
+    now = time.monotonic()
+    with _FTTY_ACCOUNT_LOCK:
+        _sync_ftty_account_resets_locked(reset_tokens)
+        healthy = [a for a in enabled if _account_status_locked(a, now) == "healthy"]
+        transient_cooled = sorted(
+            (
+                a
+                for a in enabled
+                if _account_status_locked(a, now) == "cooldown"
+                and (_FTTY_ACCOUNT_STATES.get(a) or {}).get("last_error")
+                not in FTTY_CHALLENGE_ERRORS
+            ),
+            key=lambda a: float((_FTTY_ACCOUNT_STATES.get(a) or {}).get("cooldown_until") or 0.0),
+        )
+        quarantined_probeable = sorted(
+            (
+                a
+                for a in enabled
+                if _account_status_locked(a, now) == "login_required"
+                and (now - float((_FTTY_ACCOUNT_STATES.get(a) or {}).get("quarantined_at") or now))
+                >= FTTY_LOGIN_QUARANTINE_PROBE_SECONDS
+            ),
+            key=lambda a: float((_FTTY_ACCOUNT_STATES.get(a) or {}).get("quarantined_at") or 0.0),
+        )
+        if not healthy:
+            if transient_cooled:
+                return transient_cooled[:1]
+            if quarantined_probeable:
+                return quarantined_probeable[:1]
+            return []
+
+        healthy_set = set(healthy)
+        _FTTY_ROTATION_BAG = [a for a in _FTTY_ROTATION_BAG if a in healthy_set]
+        _FTTY_ROTATION_CYCLE_MEMBERS &= healthy_set
+        newly_healthy = [a for a in healthy if a not in _FTTY_ROTATION_CYCLE_MEMBERS]
+        if newly_healthy:
+            _FTTY_ROTATION_BAG.extend(newly_healthy)
+            _FTTY_SHUFFLE(_FTTY_ROTATION_BAG)
+            _FTTY_ROTATION_CYCLE_MEMBERS.update(newly_healthy)
+        if not _FTTY_ROTATION_BAG:
+            _FTTY_ROTATION_BAG = list(healthy)
+            _FTTY_SHUFFLE(_FTTY_ROTATION_BAG)
+            _FTTY_ROTATION_CYCLE_MEMBERS = set(healthy)
+
+        last_global = _FTTY_LAST_GLOBAL_ACCOUNT
+        last_venue = _FTTY_LAST_VENUE_ACCOUNT.get(venue)
+        strict_forbidden = {x for x in (last_global, last_venue) if x is not None}
+
+        def pop_first_allowed(forbidden: set[str]) -> str | None:
+            for index, candidate in enumerate(_FTTY_ROTATION_BAG):
+                if candidate not in forbidden:
+                    return _FTTY_ROTATION_BAG.pop(index)
+            return None
+
+        primary = pop_first_allowed(strict_forbidden)
+        if primary is None and len(healthy) >= 3:
+            extra_cycle = list(healthy)
+            _FTTY_SHUFFLE(extra_cycle)
+            _FTTY_ROTATION_BAG.extend(extra_cycle)
+            _FTTY_ROTATION_CYCLE_MEMBERS = set(healthy)
+            primary = pop_first_allowed(strict_forbidden)
+        if primary is None and last_global is not None:
+            primary = pop_first_allowed({last_global})
+        if primary is None and last_venue is not None:
+            primary = pop_first_allowed({last_venue})
+        if primary is None:
+            primary = _FTTY_ROTATION_BAG.pop(0)
+
+        seen = {primary}
+        tail: list[str] = []
+        for candidate in _FTTY_ROTATION_BAG:
+            if candidate not in seen:
+                tail.append(candidate)
+                seen.add(candidate)
+        rest = [candidate for candidate in healthy if candidate not in seen]
+        _FTTY_SHUFFLE(rest)
+        tail.extend(rest)
+        return [primary, *tail]
+
+
+def _mark_ftty_account_success(
+    account_id: str, *, venue: str | None = None, consume_from_bag: bool = False
+) -> None:
+    global _FTTY_LAST_GLOBAL_ACCOUNT
+    iso_now = datetime.now(UTC).isoformat()
+    with _FTTY_ACCOUNT_LOCK:
+        state = _ensure_ftty_state_locked(account_id)
+        state["status"] = "healthy"
+        state["cooldown_until"] = 0.0
+        state["quarantined_at"] = None
+        state["consecutive_challenges"] = 0
+        state["consecutive_transient"] = 0
+        state["last_error"] = None
+        state["last_success_at"] = iso_now
+        state["success_count"] = int(state["success_count"]) + 1
+        if venue is not None:
+            _FTTY_LAST_GLOBAL_ACCOUNT = account_id
+            _FTTY_LAST_VENUE_ACCOUNT[venue] = account_id
+            if consume_from_bag and account_id in _FTTY_ROTATION_BAG:
+                _FTTY_ROTATION_BAG.remove(account_id)
+
+
+def _mark_ftty_account_login_required(account_id: str) -> None:
+    now = time.monotonic()
+    iso_now = datetime.now(UTC).isoformat()
+    with _FTTY_ACCOUNT_LOCK:
+        state = _ensure_ftty_state_locked(account_id)
+        state["status"] = "login_required"
+        state["cooldown_until"] = 0.0
+        state["quarantined_at"] = now
+        state["last_error"] = "login_required"
+        state["last_failure_at"] = iso_now
+        state["failure_count"] = int(state["failure_count"]) + 1
+
+
+def _mark_ftty_account_challenge(account_id: str, *, error: str) -> None:
+    now = time.monotonic()
+    iso_now = datetime.now(UTC).isoformat()
+    with _FTTY_ACCOUNT_LOCK:
+        state = _ensure_ftty_state_locked(account_id)
+        streak = int(state["consecutive_challenges"]) + 1
+        cooldown = min(
+            FTTY_CHALLENGE_COOLDOWN_MAX_SECONDS,
+            FTTY_CHALLENGE_COOLDOWN_BASE_SECONDS * (2 ** (streak - 1)),
+        )
+        state["status"] = "cooldown"
+        state["cooldown_until"] = now + cooldown
+        state["consecutive_challenges"] = streak
+        state["last_error"] = error
+        state["last_failure_at"] = iso_now
+        state["failure_count"] = int(state["failure_count"]) + 1
+
+
+def _mark_ftty_account_transient_failure(account_id: str, *, error: str) -> None:
+    now = time.monotonic()
+    iso_now = datetime.now(UTC).isoformat()
+    with _FTTY_ACCOUNT_LOCK:
+        state = _ensure_ftty_state_locked(account_id)
+        streak = int(state["consecutive_transient"]) + 1
+        cooldown = (
+            FTTY_TRANSIENT_STREAK_COOLDOWN_SECONDS
+            if streak >= FTTY_TRANSIENT_STREAK_THRESHOLD
+            else FTTY_TRANSIENT_COOLDOWN_SECONDS
+        )
+        state["status"] = "cooldown"
+        state["cooldown_until"] = now + cooldown
+        state["consecutive_transient"] = streak
+        state["last_error"] = error
+        state["last_failure_at"] = iso_now
+        state["failure_count"] = int(state["failure_count"]) + 1
+
+
+def _attach_ftty_diagnostics(
+    result: dict[str, Any],
+    *,
+    account_id: str | None,
+    attempted: list[str],
+    failover_stopped_reason: str | None = None,
+) -> dict[str, Any]:
+    summary = _ftty_accounts_summary()
+    diagnostics = result.setdefault("diagnostics", {})
+    if account_id is not None:
+        diagnostics["accountId"] = account_id
+    diagnostics["attemptedAccounts"] = list(attempted)
+    diagnostics["failoverCount"] = max(0, len(attempted) - 1)
+    diagnostics["enabledAccountCount"] = summary["enabledCount"]
+    diagnostics["healthyAccountCount"] = summary["healthyCount"]
+    diagnostics["degradedAccounts"] = list(summary["degradedAccounts"])
+    if failover_stopped_reason is not None:
+        diagnostics["failoverStoppedReason"] = failover_stopped_reason
+    return result
+
+
+def _venue_profile(venue: str, key: str, *, account_id: str | None = None) -> Path:
+    # Venues sharing one origin and scrape lock reuse dedicated per-account
+    # profiles so each owner login stays isolated on disk across reboots.
     if venue in FTTY_VENUES:
-        return PROFILE / "ftty-main"
+        chosen = account_id or FTTY_DEFAULT_ACCOUNT
+        if _valid_ftty_account_id(chosen) is None:
+            raise ValueError("invalid ftty account id")
+        return PROFILE / chosen
     if venue in BAOTI_VENUES:
         return PROFILE / "baoti-main"
     return PROFILE / f"{venue}-{key or 'main'}"
@@ -1677,6 +2042,7 @@ def _scrape_available_slots(
     runtime: dict[str, Any] | None = None,
     proxy: str | None = None,
     budget_seconds: float = 135,
+    account_id: str | None = None,
 ) -> dict[str, Any]:
     groups = VENUE_GROUPS.get(venue)
     if not groups:
@@ -1716,7 +2082,11 @@ def _scrape_available_slots(
             # A fixed private profile belongs to this venue origin across polls.
             # Each source opens its supported URL natively, like Dashah;
             # no cross-product browser/app state or product-tab click is reused.
-            profile = _venue_profile(venue, key)
+            profile = (
+                _venue_profile(venue, key, account_id=account_id)
+                if account_id is not None
+                else _venue_profile(venue, key)
+            )
             debug_port = (
                 BAOTI_DEBUG_PORT
                 if venue in BAOTI_VENUES
@@ -1919,13 +2289,135 @@ def _scrape_available_slots(
             _stop(proc, driver)
 
 
+def _scrape_ftty_with_failover(
+    venue: str,
+    days: int,
+    *,
+    source_evidence: bool = False,
+    account: str | None = None,
+) -> dict[str, Any]:
+    if account is not None:
+        validated = _valid_ftty_account_id(account)
+        if validated is None:
+            return _stop_with_error(error="invalid_account", venue=venue)
+        _, reset_tokens = _load_ftty_accounts_config()
+        with _FTTY_ACCOUNT_LOCK:
+            _sync_ftty_account_resets_locked(reset_tokens)
+        runtime: dict[str, Any] = {}
+        result = _scrape_available_slots(
+            venue,
+            days,
+            source_evidence=source_evidence,
+            runtime=runtime,
+            budget_seconds=FTTY_TOTAL_BUDGET_SECONDS,
+            account_id=validated,
+        )
+        if runtime:
+            result.setdefault("diagnostics", {}).update(runtime)
+        if result.get("ok") is True:
+            _mark_ftty_account_success(validated, venue=venue)
+        else:
+            err = str(result.get("error") or "")
+            is_captcha = bool(result.get("captcha"))
+            if err in FTTY_LOGIN_ERRORS:
+                _mark_ftty_account_login_required(validated)
+            elif is_captcha or err in FTTY_CHALLENGE_ERRORS:
+                _mark_ftty_account_challenge(validated, error="captcha" if is_captcha else err)
+            elif err not in FTTY_NON_ACCOUNT_ERRORS:
+                _mark_ftty_account_transient_failure(validated, error=err or "scrape_failed")
+        return _attach_ftty_diagnostics(result, account_id=validated, attempted=[validated])
+
+    candidates = _select_ftty_candidates(venue)
+    if not candidates:
+        return _attach_ftty_diagnostics(
+            _stop_with_error(error="all_ftty_accounts_unavailable", venue=venue),
+            account_id=None,
+            attempted=[],
+        )
+
+    started = time.monotonic()
+    attempted: list[str] = []
+    challenge_failures = 0
+    transient_failures = 0
+    last_result: dict[str, Any] | None = None
+    last_account: str | None = None
+    stopped_reason: str | None = None
+
+    for index, account_id in enumerate(candidates):
+        elapsed = time.monotonic() - started
+        remaining = FTTY_TOTAL_BUDGET_SECONDS - elapsed
+        if index > 0 and remaining < FTTY_MIN_FAILOVER_REMAINING_SECONDS:
+            stopped_reason = "budget_exhausted"
+            break
+        has_more = index < len(candidates) - 1
+        attempt_budget = (
+            min(remaining, FTTY_ATTEMPT_BUDGET_SECONDS)
+            if has_more
+            else max(FTTY_MIN_FAILOVER_REMAINING_SECONDS, min(FTTY_TOTAL_BUDGET_SECONDS, remaining))
+        )
+        runtime = {}
+        result = _scrape_available_slots(
+            venue,
+            days,
+            source_evidence=source_evidence,
+            runtime=runtime,
+            budget_seconds=attempt_budget,
+            account_id=account_id,
+        )
+        if runtime:
+            result.setdefault("diagnostics", {}).update(runtime)
+        attempted.append(account_id)
+        last_account = account_id
+        last_result = result
+        if result.get("ok") is True:
+            _mark_ftty_account_success(account_id, venue=venue, consume_from_bag=index > 0)
+            return _attach_ftty_diagnostics(result, account_id=account_id, attempted=attempted)
+
+        err = str(result.get("error") or "")
+        is_captcha = bool(result.get("captcha"))
+        if err in FTTY_NON_ACCOUNT_ERRORS:
+            stopped_reason = "non_account_error"
+            break
+        if err in FTTY_LOGIN_ERRORS:
+            _mark_ftty_account_login_required(account_id)
+            continue
+        if is_captcha or err in FTTY_CHALLENGE_ERRORS:
+            _mark_ftty_account_challenge(account_id, error="captcha" if is_captcha else err)
+            challenge_failures += 1
+            if challenge_failures >= FTTY_MAX_CHALLENGE_ATTEMPTS_PER_REQUEST:
+                stopped_reason = "suspected_ip_challenge"
+                break
+            continue
+        _mark_ftty_account_transient_failure(account_id, error=err or "scrape_failed")
+        transient_failures += 1
+        if transient_failures >= FTTY_MAX_TRANSIENT_ATTEMPTS_PER_REQUEST:
+            stopped_reason = "transient_limit_reached"
+            break
+
+    assert last_result is not None
+    return _attach_ftty_diagnostics(
+        last_result,
+        account_id=last_account,
+        attempted=attempted,
+        failover_stopped_reason=stopped_reason,
+    )
+
+
 def scrape_available_slots(
     venue: str = DEFAULT_VENUE,
     days: int = DEFAULT_DAYS,
     *,
     source_evidence: bool = False,
     proxies: Sequence[str] | None = None,
+    account: str | None = None,
 ) -> dict[str, Any]:
+    if venue in FTTY_VENUES:
+        return _scrape_ftty_with_failover(
+            venue,
+            days,
+            source_evidence=source_evidence,
+            account=account,
+        )
     if venue not in BAOTI_VENUES:
         runtime: dict[str, Any] = {}
         result = _scrape_available_slots(
@@ -2036,6 +2528,7 @@ class Handler(BaseHTTPRequestHandler):
                     "busy": SCRAPE_LOCK.locked(),
                     "baoti_busy": BAOTI_SCRAPE_LOCK.locked(),
                     "ftty_busy": FTTY_SCRAPE_LOCK.locked(),
+                    "fttyAccounts": _ftty_accounts_summary(),
                 },
             )
             return
@@ -2047,6 +2540,15 @@ class Handler(BaseHTTPRequestHandler):
         if venue not in VENUE_GROUPS or "verification" in query:
             self._send_json(400, _stop_with_error(error="unsupported_inspection", venue=venue))
             return
+        account_id: str | None = None
+        if "account" in query:
+            if venue not in FTTY_VENUES or len(query["account"]) != 1:
+                self._send_json(400, _stop_with_error(error="unsupported_inspection", venue=venue))
+                return
+            account_id = _valid_ftty_account_id(query["account"][0])
+            if account_id is None:
+                self._send_json(400, _stop_with_error(error="invalid_account", venue=venue))
+                return
         try:
             days = int((query.get("days") or [str(DEFAULT_DAYS)])[0])
         except ValueError:
@@ -2074,6 +2576,13 @@ class Handler(BaseHTTPRequestHandler):
                     source_evidence=requested_evidence,
                     proxies=passed_proxies,
                 )
+            elif account_id is not None:
+                payload = scrape_available_slots(
+                    venue,
+                    days,
+                    source_evidence=requested_evidence,
+                    account=account_id,
+                )
             else:
                 payload = scrape_available_slots(
                     venue,
@@ -2087,7 +2596,218 @@ class Handler(BaseHTTPRequestHandler):
             lock.release()
 
 
+def _read_ftty_accounts_document() -> dict[str, Any]:
+    path = _ftty_accounts_config_path()
+    if path.is_symlink():
+        raise ValueError("ftty-accounts.json must not be a symlink")
+    if path.is_file():
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("accounts"), list):
+            return {"schema_version": 1, "accounts": list(raw["accounts"])}
+    return {
+        "schema_version": 1,
+        "accounts": [{"id": FTTY_DEFAULT_ACCOUNT, "enabled": True}],
+    }
+
+
+def _write_ftty_accounts_document(document: dict[str, Any]) -> Path:
+    base = PROFILE.resolve()
+    if PROFILE.is_symlink() or not _is_allowed_profile_root(base):
+        raise ValueError(
+            "YDMAP_PROFILE must be a dedicated directory below /var/lib/pi-ydmap-scraper or /tmp"
+        )
+    PROFILE.mkdir(parents=True, mode=0o700, exist_ok=True)
+    PROFILE.chmod(0o700)
+    path = _ftty_accounts_config_path()
+    if path.is_symlink():
+        raise ValueError("ftty-accounts.json must not be a symlink")
+    payload = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".ftty-accounts-", dir=PROFILE)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_path.chmod(0o600)
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return path
+
+
+def _mutate_ftty_account_entry(
+    account_id: str,
+    *,
+    enabled: bool | None = None,
+    bump_reset: bool = False,
+    require_profile_dir: bool = False,
+) -> dict[str, Any]:
+    validated = _valid_ftty_account_id(account_id)
+    if validated is None:
+        raise ValueError(f"invalid account id: {account_id!r}")
+    profile_dir = PROFILE / validated
+    if profile_dir.is_symlink():
+        raise ValueError(f"profile directory must not be a symlink: {profile_dir}")
+    if require_profile_dir and not profile_dir.is_dir():
+        raise FileNotFoundError(
+            f"profile directory does not exist yet: {profile_dir} (run 'accounts login {validated}' first)"
+        )
+    doc = _read_ftty_accounts_document()
+    accounts: list[dict[str, Any]] = [
+        dict(item)
+        for item in doc["accounts"]
+        if isinstance(item, dict) and _valid_ftty_account_id(item.get("id")) is not None
+    ]
+    entry = next((item for item in accounts if item["id"] == validated), None)
+    if entry is None:
+        entry = {"id": validated, "enabled": bool(enabled) if enabled is not None else False}
+        accounts.append(entry)
+    elif enabled is not None:
+        entry["enabled"] = enabled
+    if bump_reset:
+        entry["reset_at"] = datetime.now(UTC).isoformat()
+    doc["accounts"] = accounts
+    _write_ftty_accounts_document(doc)
+    return doc
+
+
+def _accounts_cli(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="server.py accounts",
+        description="Manage local Chromium profiles for ftty.ydmap.cn multi-account rotation.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("status", help="Show configured and live ftty account pool status.")
+    login_p = sub.add_parser(
+        "login", help="Open Chromium with an isolated profile for manual interactive login."
+    )
+    login_p.add_argument("account_id")
+    login_p.add_argument("--venue", choices=sorted(FTTY_VENUES), default="xmty")
+    verify_p = sub.add_parser(
+        "verify", help="Run a read-only /inspect check against one ftty account."
+    )
+    verify_p.add_argument("account_id")
+    verify_p.add_argument("--venue", choices=sorted(FTTY_VENUES), default="xmty")
+    enable_p = sub.add_parser("enable", help="Enable an account in ftty-accounts.json.")
+    enable_p.add_argument("account_id")
+    enable_p.add_argument("--create-dir", action="store_true")
+    disable_p = sub.add_parser("disable", help="Disable an account in ftty-accounts.json.")
+    disable_p.add_argument("account_id")
+    reset_p = sub.add_parser(
+        "reset", help="Clear quarantine/cooldown for an account in the live service."
+    )
+    reset_p.add_argument("account_id")
+    args = parser.parse_args(argv)
+
+    if args.action == "status":
+        config_doc = _read_ftty_accounts_document()
+        live: dict[str, Any] | None = None
+        try:
+            with urllib.request.urlopen(
+                f"http://{LISTEN_HOST}:{LISTEN_PORT}/healthz", timeout=5
+            ) as resp:
+                live = json.loads(resp.read().decode("utf-8")).get("fttyAccounts")
+        except Exception as exc:
+            live = {"unavailable": type(exc).__name__}
+        print(
+            json.dumps(
+                {
+                    "configPath": str(_ftty_accounts_config_path()),
+                    "configured": config_doc["accounts"],
+                    "live": live,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.action == "login":
+        account_id = _valid_ftty_account_id(args.account_id)
+        if account_id is None:
+            raise SystemExit(f"invalid account id: {args.account_id!r}")
+        profile = _venue_profile(args.venue, "", account_id=account_id)
+        _cleanup_stale_browser(profile, debug_port=FTTY_LOGIN_DEBUG_PORT)
+        url = FTTY_BOOKING_URLS[args.venue]
+        print(
+            f"[ftty-accounts] launching Chromium for '{account_id}' at {profile} -> {url}\n"
+            "[ftty-accounts] sign in manually in the browser, verify the schedule loads, "
+            "then close the browser window cleanly.",
+            flush=True,
+        )
+        proc = _start_chromium(url, profile=profile, debug_port=FTTY_LOGIN_DEBUG_PORT)
+        try:
+            proc.wait()
+        finally:
+            tmpdir = getattr(proc, "_ydmap_tmpdir", None)
+            if isinstance(tmpdir, Path):
+                _remove_chromium_tmpdir(tmpdir)
+        print(
+            f"[ftty-accounts] browser closed. Next run:\n"
+            f"  python3 {Path(__file__).resolve()} accounts verify {account_id}\n"
+            f"  python3 {Path(__file__).resolve()} accounts enable {account_id}",
+            flush=True,
+        )
+        return 0
+
+    if args.action == "verify":
+        account_id = _valid_ftty_account_id(args.account_id)
+        if account_id is None:
+            raise SystemExit(f"invalid account id: {args.account_id!r}")
+        url = f"http://{LISTEN_HOST}:{LISTEN_PORT}/inspect?venue={args.venue}&days=2&account={account_id}"
+        try:
+            with urllib.request.urlopen(url, timeout=160) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            payload = json.loads(exc.read().decode("utf-8"))
+        summary = {
+            "ok": payload.get("ok") is True,
+            "venue": payload.get("venue"),
+            "accountId": account_id,
+            "error": payload.get("error"),
+            "days": [
+                {"date": d.get("date"), "courtCount": len(d.get("court_names") or [])}
+                for d in (payload.get("days") or [])
+                if isinstance(d, dict)
+            ],
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0 if summary["ok"] else 1
+
+    if args.action == "enable":
+        if args.create_dir:
+            validated = _valid_ftty_account_id(args.account_id)
+            if validated is None:
+                raise SystemExit(f"invalid account id: {args.account_id!r}")
+            profile = _venue_profile("xmty", "", account_id=validated)
+            profile.mkdir(parents=True, mode=0o700, exist_ok=True)
+            profile.chmod(0o700)
+        doc = _mutate_ftty_account_entry(
+            args.account_id,
+            enabled=True,
+            bump_reset=True,
+            require_profile_dir=not args.create_dir,
+        )
+        print(json.dumps(doc, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.action == "disable":
+        doc = _mutate_ftty_account_entry(args.account_id, enabled=False)
+        print(json.dumps(doc, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.action == "reset":
+        doc = _mutate_ftty_account_entry(args.account_id, bump_reset=True)
+        print(json.dumps(doc, ensure_ascii=False, indent=2))
+        return 0
+
+    return 1
+
+
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "accounts":
+        raise SystemExit(_accounts_cli(sys.argv[2:]))
     server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
     print(f"[dsh-ydmap] listening on {LISTEN_HOST}:{LISTEN_PORT}", flush=True)
     try:

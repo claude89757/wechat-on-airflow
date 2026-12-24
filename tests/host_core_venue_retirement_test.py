@@ -150,6 +150,34 @@ def test_retirement_does_not_relax_active_venue_health_or_freshness(unhealthy, s
     assert report(stored)["ok"] is False
 
 
+def test_slow_cadence_ftty_venues_scale_freshness_without_relaxing_standard_venues():
+    manifest, contract = policy()
+    stored = rows()
+    xmty = next(row for row in stored if row["venue_id"] == "xmty")
+    xmty["last_inspection_at"] = NOW - timedelta(minutes=18)
+    assert (
+        venue_observation_health(
+            stored,
+            manifest=manifest,
+            contract=contract,
+            now=NOW,
+            since=NOW - timedelta(minutes=30),
+        )["ok"]
+        is True
+    )
+    xmty["last_inspection_at"] = NOW - timedelta(minutes=33)
+    assert (
+        venue_observation_health(
+            stored,
+            manifest=manifest,
+            contract=contract,
+            now=NOW,
+            since=NOW - timedelta(minutes=40),
+        )["ok"]
+        is False
+    )
+
+
 @pytest.mark.parametrize("change", ["extra_retirement", "reactivation", "approval_date"])
 def test_only_the_exact_approved_venue_retirement_is_allowed(monkeypatch, change):
     manifest, contract = _simulate_retired_baoti(monkeypatch)

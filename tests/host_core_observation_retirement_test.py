@@ -84,6 +84,28 @@ def test_active_and_unlisted_bad_scopes_still_fail(observation_key, healthy, las
     assert result["retiredScopeCount"] == 0
 
 
+def test_slow_cadence_ftty_scope_scales_freshness_window():
+    fresh = [
+        *active_scopes(),
+        {
+            "observation_key": "xmty:check_tennis_courts",
+            "healthy": True,
+            "last_seen_at": NOW - timedelta(minutes=18),
+        },
+    ]
+    assert report(fresh)["ok"] is True
+
+    stale = [
+        *active_scopes(),
+        {
+            "observation_key": "xmty:check_tennis_courts",
+            "healthy": True,
+            "last_seen_at": NOW - timedelta(minutes=33),
+        },
+    ]
+    assert report(stale)["ok"] is False
+
+
 def test_retired_history_does_not_substitute_for_active_observation_evidence():
     assert report([])["ok"] is False
     assert (

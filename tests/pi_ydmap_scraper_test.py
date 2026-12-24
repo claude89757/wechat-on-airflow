@@ -1694,5 +1694,242 @@ class BaotiProxyScrapeTest(unittest.TestCase):
         self.assertEqual(result["accessDiagnostics"]["lastOrderStatus"], 401)
 
 
+class PiFttyMultiAccountFailoverTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory(dir="/tmp", prefix="pi-ydmap-ftty-acct-")
+        self.addCleanup(self._tmpdir.cleanup)
+        self.profile_root = Path(self._tmpdir.name) / "profile-v2"
+        self.profile_root.mkdir(mode=0o700)
+        self.clock = Clock()
+        self.reset_state()
+        contexts = [
+            patch.object(server, "PROFILE", self.profile_root),
+            patch.object(server.time, "monotonic", self.clock.monotonic),
+        ]
+        for context in contexts:
+            context.start()
+            self.addCleanup(context.stop)
+        self.addCleanup(self.reset_state)
+
+    @staticmethod
+    def reset_state() -> None:
+        with server._FTTY_ACCOUNT_LOCK:
+            server._FTTY_ACCOUNT_STATES.clear()
+            server._FTTY_SEEN_RESET_TOKENS.clear()
+            server._FTTY_ROTATION_BAG.clear()
+            server._FTTY_ROTATION_CYCLE_MEMBERS.clear()
+            server._FTTY_LAST_GLOBAL_ACCOUNT = None
+            server._FTTY_LAST_VENUE_ACCOUNT.clear()
+
+    def write_accounts(self, accounts: list[dict[str, object]]) -> None:
+        (self.profile_root / server.FTTY_ACCOUNTS_CONFIG_NAME).write_text(
+            json.dumps({"schema_version": 1, "accounts": accounts}),
+            encoding="utf-8",
+        )
+
+    def test_missing_config_falls_back_to_ftty_main_and_rejects_bad_ids(self) -> None:
+        enabled, _ = server._load_ftty_accounts_config()
+        self.assertEqual(enabled, ["ftty-main"])
+        self.assertEqual(
+            server._venue_profile("xmty", "", account_id="ftty-acct-2"),
+            self.profile_root / "ftty-acct-2",
+        )
+        with self.assertRaises(ValueError):
+            server._venue_profile("xmty", "", account_id="../escape")
+
+    def test_shuffled_rotation_never_repeats_adjacent_global_or_venue_accounts(self) -> None:
+        self.write_accounts(
+            [
+                {"id": "ftty-main", "enabled": True},
+                {"id": "ftty-acct-2", "enabled": True},
+                {"id": "ftty-acct-3", "enabled": True},
+                {"id": "ftty-disabled", "enabled": False},
+            ]
+        )
+        rng = server.random.Random(20261225)
+        venues = ("xmty", "hmg", "lhty")
+        last_global: str | None = None
+        last_per_venue: dict[str, str] = {}
+        counts: dict[str, int] = {"ftty-main": 0, "ftty-acct-2": 0, "ftty-acct-3": 0}
+
+        def fake_scrape(
+            venue, days, *, source_evidence, runtime=None, budget_seconds=135, account_id=None
+        ):
+            return {
+                "schema_version": 2,
+                "ok": True,
+                "captcha": False,
+                "venue": venue,
+                "days": [],
+            }
+
+        with (
+            patch.object(server, "_FTTY_SHUFFLE", rng.shuffle),
+            patch.object(server, "_scrape_available_slots", side_effect=fake_scrape),
+        ):
+            for step in range(30):
+                venue = venues[step % len(venues)]
+                result = server.scrape_available_slots(venue, 2)
+                self.assertTrue(result["ok"])
+                picked = result["diagnostics"]["accountId"]
+                self.assertIn(picked, counts)
+                self.assertNotEqual(picked, last_global)
+                self.assertNotEqual(picked, last_per_venue.get(venue))
+                last_global = picked
+                last_per_venue[venue] = picked
+                counts[picked] += 1
+
+        self.assertLessEqual(max(counts.values()) - min(counts.values()), 1)
+
+    def test_login_required_quarantines_account_and_fails_over_within_same_request(self) -> None:
+        self.write_accounts(
+            [
+                {"id": "ftty-main", "enabled": True, "reset_at": "2026-12-25T00:00:00+00:00"},
+                {"id": "ftty-acct-2", "enabled": True},
+                {"id": "ftty-acct-3", "enabled": True},
+            ]
+        )
+        attempts: list[str] = []
+
+        def fake_scrape(
+            venue, days, *, source_evidence, runtime=None, budget_seconds=135, account_id=None
+        ):
+            assert account_id is not None
+            attempts.append(account_id)
+            if account_id == "ftty-main":
+                return server._stop_with_error(error="login_required", venue=venue)
+            return {"schema_version": 2, "ok": True, "captcha": False, "venue": venue, "days": []}
+
+        with (
+            patch.object(server, "_FTTY_SHUFFLE", lambda seq: None),
+            patch.object(server, "_scrape_available_slots", side_effect=fake_scrape),
+        ):
+            first = server.scrape_available_slots("xmty", 2)
+            self.assertTrue(first["ok"])
+            self.assertEqual(attempts, ["ftty-main", "ftty-acct-2"])
+            self.assertEqual(first["diagnostics"]["accountId"], "ftty-acct-2")
+            self.assertEqual(
+                first["diagnostics"]["attemptedAccounts"], ["ftty-main", "ftty-acct-2"]
+            )
+            self.assertEqual(first["diagnostics"]["failoverCount"], 1)
+            self.assertEqual(first["diagnostics"]["healthyAccountCount"], 2)
+            self.assertEqual(first["diagnostics"]["degradedAccounts"], ["ftty-main"])
+
+            # Subsequent calls must keep ftty-main quarantined even though reset_at existed at boot.
+            attempts.clear()
+            second = server.scrape_available_slots("hmg", 2)
+            self.assertTrue(second["ok"])
+            self.assertEqual(attempts, ["ftty-acct-3"])
+
+            # Operator bumps reset_at via CLI; ftty-main immediately returns to healthy.
+            server._mutate_ftty_account_entry("ftty-main", bump_reset=True)
+            summary = server._ftty_accounts_summary()
+            self.assertEqual(summary["healthyCount"], 3)
+            self.assertEqual(summary["degradedAccounts"], [])
+
+    def test_consecutive_challenges_stop_failover_to_protect_remaining_accounts(self) -> None:
+        self.write_accounts(
+            [
+                {"id": "ftty-main", "enabled": True},
+                {"id": "ftty-acct-2", "enabled": True},
+                {"id": "ftty-acct-3", "enabled": True},
+            ]
+        )
+        attempts: list[str] = []
+
+        def fake_scrape(
+            venue, days, *, source_evidence, runtime=None, budget_seconds=135, account_id=None
+        ):
+            assert account_id is not None
+            attempts.append(account_id)
+            return server._stop_with_error(error="captcha", venue=venue, captcha=True)
+
+        with (
+            patch.object(server, "_FTTY_SHUFFLE", lambda seq: None),
+            patch.object(server, "_scrape_available_slots", side_effect=fake_scrape),
+        ):
+            result = server.scrape_available_slots("xmty", 2)
+        self.assertFalse(result["ok"])
+        self.assertEqual(attempts, ["ftty-main", "ftty-acct-2"])
+        self.assertEqual(result["diagnostics"]["failoverStoppedReason"], "suspected_ip_challenge")
+        summary = server._ftty_accounts_summary()
+        by_id = {item["id"]: item for item in summary["accounts"]}
+        self.assertEqual(by_id["ftty-main"]["status"], "cooldown")
+        self.assertEqual(by_id["ftty-acct-2"]["status"], "cooldown")
+        self.assertEqual(by_id["ftty-acct-3"]["status"], "healthy")
+
+    def test_structural_error_does_not_penalize_account_or_fail_over(self) -> None:
+        self.write_accounts(
+            [
+                {"id": "ftty-main", "enabled": True},
+                {"id": "ftty-acct-2", "enabled": True},
+            ]
+        )
+        attempts: list[str] = []
+
+        def fake_scrape(
+            venue, days, *, source_evidence, runtime=None, budget_seconds=135, account_id=None
+        ):
+            assert account_id is not None
+            attempts.append(account_id)
+            return server._stop_with_error(error="bookability_predicate_unavailable", venue=venue)
+
+        with (
+            patch.object(server, "_FTTY_SHUFFLE", lambda seq: None),
+            patch.object(server, "_scrape_available_slots", side_effect=fake_scrape),
+        ):
+            result = server.scrape_available_slots("hmg", 2)
+        self.assertFalse(result["ok"])
+        self.assertEqual(attempts, ["ftty-main"])
+        self.assertEqual(result["diagnostics"]["failoverStoppedReason"], "non_account_error")
+        self.assertEqual(server._ftty_accounts_summary()["healthyCount"], 2)
+
+    def test_explicit_account_query_runs_only_target_and_clears_quarantine_on_success(self) -> None:
+        server._mark_ftty_account_login_required("ftty-acct-2")
+        seen: list[str] = []
+
+        def fake_scrape(
+            venue, days, *, source_evidence, runtime=None, budget_seconds=135, account_id=None
+        ):
+            assert account_id is not None
+            seen.append(account_id)
+            return {"schema_version": 2, "ok": True, "captcha": False, "venue": venue, "days": []}
+
+        handler = server.Handler.__new__(server.Handler)
+        responses: list[tuple[int, dict[str, object]]] = []
+        handler._send_json = lambda status, body: responses.append((status, body))
+        with patch.object(server, "_scrape_available_slots", side_effect=fake_scrape):
+            handler.path = "/inspect?venue=xmty&days=2&account=ftty-acct-2"
+            handler.do_GET()
+            handler.path = "/inspect?venue=xmty&days=2&account=../bad"
+            handler.do_GET()
+            handler.path = "/inspect?venue=dsh&days=2&account=ftty-acct-2"
+            handler.do_GET()
+        self.assertEqual([s for s, _ in responses], [200, 400, 400])
+        self.assertEqual(seen, ["ftty-acct-2"])
+        self.assertEqual(responses[1][1]["error"], "invalid_account")
+        self.assertEqual(responses[2][1]["error"], "unsupported_inspection")
+        with server._FTTY_ACCOUNT_LOCK:
+            self.assertEqual(server._FTTY_ACCOUNT_STATES["ftty-acct-2"]["status"], "healthy")
+
+    def test_healthz_exposes_privacy_safe_ftty_account_summary_and_cli_manages_config(self) -> None:
+        (self.profile_root / "ftty-acct-2").mkdir(mode=0o700)
+        doc = server._mutate_ftty_account_entry(
+            "ftty-acct-2", enabled=True, bump_reset=True, require_profile_dir=True
+        )
+        self.assertEqual([a["id"] for a in doc["accounts"]], ["ftty-main", "ftty-acct-2"])
+        handler = server.Handler.__new__(server.Handler)
+        handler.path = "/healthz"
+        responses: list[tuple[int, dict[str, object]]] = []
+        handler._send_json = lambda status, body: responses.append((status, body))
+        handler.do_GET()
+        status, body = responses[0]
+        self.assertEqual(status, 200)
+        self.assertEqual(body["fttyAccounts"]["enabledCount"], 2)
+        self.assertEqual(body["fttyAccounts"]["healthyCount"], 2)
+        server._mutate_ftty_account_entry("ftty-acct-2", enabled=False)
+        self.assertEqual(server._load_ftty_accounts_config()[0], ["ftty-main"])
+
+
 if __name__ == "__main__":
     unittest.main()

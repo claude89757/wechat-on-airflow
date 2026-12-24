@@ -179,7 +179,7 @@ def needs_resume_match(
     # generation change and prevent the next fresh, identical poll matching.
     return any(
         not rule["paused"]
-        and (last_seen_at <= rule["updated_at"] or last_seen_at < now - timedelta(minutes=15))
+        and (last_seen_at <= rule["updated_at"] or last_seen_at < now - timedelta(minutes=20))
         for rule in rules
     )
 
@@ -190,7 +190,7 @@ def rule_allows_observation(
     return rule is None or (
         not rule["paused"]
         and checked_at > rule["updated_at"]
-        and checked_at > now - timedelta(minutes=15)
+        and checked_at > now - timedelta(minutes=20)
     )
 
 

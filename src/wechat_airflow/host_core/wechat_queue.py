@@ -119,7 +119,7 @@ def _enqueue(payload: dict[str, Any]) -> dict[str, Any]:
             SELECT s.* FROM zacks.observed_slots s
             WHERE s.venue_id = :venue AND EXISTS(
                 SELECT 1 FROM zacks.current_availability c WHERE c.event_key = s.event_key
-                AND c.last_seen_at > now() - interval '15 minutes')
+                AND c.last_seen_at > now() - interval '20 minutes')
               AND (s.booking_date + CAST(s.start_time AS time)) AT TIME ZONE 'Asia/Shanghai' > now()
         """),
                 {"venue": venue},

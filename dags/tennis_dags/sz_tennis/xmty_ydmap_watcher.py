@@ -21,8 +21,9 @@ dag = DAG(
     "香蜜体育中心网球场巡检",
     default_args=DEFAULT_ARGS,
     description="香蜜体育中心网球场巡检 - YDMap 树莓派浏览器采集（ftty.ydmap.cn）",
-    # ftty.ydmap.cn venues share one host on isolated ydmap_ftty_browser pool/port 9226: minutes 0/1/2 of each three.
-    schedule="0-59/3 * * * *",
+    # ftty.ydmap.cn venues share one host on isolated ydmap_ftty_browser pool/port 9226:
+    # staggered every 15 minutes at 0/5/10 with 0-150s in-slot random jitter (10:00-22:00).
+    schedule="0-59/15 * * * *",
     max_active_runs=1,
     dagrun_timeout=timedelta(minutes=10),
     catchup=False,

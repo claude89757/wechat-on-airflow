@@ -33,4 +33,16 @@ describe("venue inspection cadence display", () => {
     expect(inspectionCadenceSeconds("dsh")).toBe(120);
     expect(formatInspectionCadence("dsh")).toBe("2分钟/次");
   });
+
+  it.each([
+    { venueId: "xmty", seconds: 900, label: "15分钟/次" },
+    { venueId: "hmg", seconds: 900, label: "15分钟/次" },
+    { venueId: "lhty", seconds: 900, label: "15分钟/次" },
+  ])(
+    "shows the approved Futian ftty.ydmap.cn 15-minute cadence for $venueId",
+    ({ venueId, seconds, label }) => {
+      expect(inspectionCadenceSeconds(venueId)).toBe(seconds);
+      expect(formatInspectionCadence(venueId)).toBe(label);
+    },
+  );
 });

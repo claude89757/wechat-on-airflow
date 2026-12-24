@@ -26,35 +26,35 @@ exceptions:
     interval_seconds: 120
     reason: Business-approved two-minute cadence for Raspberry Pi Chromium scraping.
   香蜜体育中心网球场巡检:
-    schedule: "0-59/3 * * * *"
-    interval_seconds: 180
+    schedule: "0-59/15 * * * *"
+    interval_seconds: 900
     reason: >-
-      Owner-approved on 2026-11-29 after stable full-load observation (98.8%
-      morning scrape rate, zero challenges): isolate the three ftty.ydmap.cn
-      venues onto dedicated Airflow pool ydmap_ftty_browser and Raspberry Pi
-      FTTY_DEBUG_PORT (9226) / FTTY_SCRAPE_LOCK, running every three minutes
-      at offsets 0/1/2 (one page load per minute) without competing with
-      Dashah (9224) or Bao'an (9225).
+      Owner-approved on 2026-12-25: inspect the three ftty.ydmap.cn venues every
+      15 minutes on staggered 5-minute slots (0/5/10) with 0-150s in-slot random
+      jitter (zero cross-slot concurrency), only from 10:00 (inclusive) to 22:00
+      (exclusive) Asia/Shanghai, using isolated pool ydmap_ftty_browser,
+      FTTY_DEBUG_PORT (9226) / FTTY_SCRAPE_LOCK, and Pi-side multi-account
+      no-repeat shuffled rotation with automatic failover.
   黄木岗网球中心巡检:
-    schedule: "1-59/3 * * * *"
-    interval_seconds: 180
+    schedule: "5-59/15 * * * *"
+    interval_seconds: 900
     reason: >-
-      Owner-approved on 2026-11-29 after stable full-load observation (98.8%
-      morning scrape rate, zero challenges): isolate the three ftty.ydmap.cn
-      venues onto dedicated Airflow pool ydmap_ftty_browser and Raspberry Pi
-      FTTY_DEBUG_PORT (9226) / FTTY_SCRAPE_LOCK, running every three minutes
-      at offsets 0/1/2 (one page load per minute) without competing with
-      Dashah (9224) or Bao'an (9225).
+      Owner-approved on 2026-12-25: inspect the three ftty.ydmap.cn venues every
+      15 minutes on staggered 5-minute slots (0/5/10) with 0-150s in-slot random
+      jitter (zero cross-slot concurrency), only from 10:00 (inclusive) to 22:00
+      (exclusive) Asia/Shanghai, using isolated pool ydmap_ftty_browser,
+      FTTY_DEBUG_PORT (9226) / FTTY_SCRAPE_LOCK, and Pi-side multi-account
+      no-repeat shuffled rotation with automatic failover.
   莲花体育中心网球场巡检:
-    schedule: "2-59/3 * * * *"
-    interval_seconds: 180
+    schedule: "10-59/15 * * * *"
+    interval_seconds: 900
     reason: >-
-      Owner-approved on 2026-11-29 after stable full-load observation (98.8%
-      morning scrape rate, zero challenges): isolate the three ftty.ydmap.cn
-      venues onto dedicated Airflow pool ydmap_ftty_browser and Raspberry Pi
-      FTTY_DEBUG_PORT (9226) / FTTY_SCRAPE_LOCK, running every three minutes
-      at offsets 0/1/2 (one page load per minute) without competing with
-      Dashah (9224) or Bao'an (9225).
+      Owner-approved on 2026-12-25: inspect the three ftty.ydmap.cn venues every
+      15 minutes on staggered 5-minute slots (0/5/10) with 0-150s in-slot random
+      jitter (zero cross-slot concurrency), only from 10:00 (inclusive) to 22:00
+      (exclusive) Asia/Shanghai, using isolated pool ydmap_ftty_browser,
+      FTTY_DEBUG_PORT (9226) / FTTY_SCRAPE_LOCK, and Pi-side multi-account
+      no-repeat shuffled rotation with automatic failover.
   宝安网球中心巡检:
     schedule: "1-59/2 * * * *"
     interval_seconds: 120

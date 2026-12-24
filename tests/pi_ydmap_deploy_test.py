@@ -863,7 +863,9 @@ def test_http_source_failure_is_bounded_and_preserved(monkeypatch):
     assert INSTALL.safe_source_diagnostic(error.source_diagnostic) == error.source_diagnostic
 
 
-@pytest.mark.parametrize("hour,minute,days", [(7, 59, 4), (8, 59, 4), (11, 59, 4), (12, 0, 5)])
+@pytest.mark.parametrize(
+    "hour,minute,days", [(7, 59, 4), (8, 59, 4), (9, 59, 4), (11, 59, 4), (12, 0, 5), (22, 0, 5)]
+)
 def test_inspection_matches_dashah_released_horizon(monkeypatch, hour, minute, days):
     requests = []
     monkeypatch.setattr(
@@ -877,9 +879,17 @@ def test_inspection_matches_dashah_released_horizon(monkeypatch, hour, minute, d
     result = INSTALL.inspect_venues(
         18788, at=datetime(2026, 11, 1, hour, minute, tzinfo=ZoneInfo("Asia/Shanghai"))
     )
-    # One Futian venue per inspection from 09:00 and one Bao'an product from 08:00, rotating by hour.
-    futian = {7: [], 8: [], 11: ["lhty"], 12: ["xmty"]}[hour]
-    baoti = {7: [], 8: ["baoti_covered"], 11: ["baoti_covered"], 12: ["baoti_outdoor"]}[hour]
+    # One Futian venue per inspection between 10:00 (inclusive) and 22:00 (exclusive)
+    # and one Bao'an product from 08:00, rotating by hour.
+    futian = {7: [], 8: [], 9: [], 11: ["lhty"], 12: ["xmty"], 22: []}[hour]
+    baoti = {
+        7: [],
+        8: ["baoti_covered"],
+        9: ["baoti_outdoor"],
+        11: ["baoti_covered"],
+        12: ["baoti_outdoor"],
+        22: ["baoti_indoor"],
+    }[hour]
     extra = futian + baoti
     assert requests == [f"/inspect?venue=dsh&days={days}"] + [
         f"/inspect?venue={venue}&days=2" for venue in extra
@@ -895,7 +905,7 @@ def test_inspection_rotates_one_futian_and_baoti_venue_per_hour(monkeypatch):
     )
     seen_ftty = []
     seen_baoti = []
-    for hour in (9, 10, 11):
+    for hour in (10, 11, 12):
         result = INSTALL.inspect_venues(
             18788, at=datetime(2026, 11, 1, hour, tzinfo=ZoneInfo("Asia/Shanghai"))
         )
@@ -1279,7 +1289,7 @@ def test_preflight_reports_the_failed_futian_venue_with_dashah_evidence(monkeypa
     with pytest.raises(INSTALL.OperationFailure) as caught:
         INSTALL.inspect_venues(
             18788,
-            at=datetime(2026, 11, 1, 9, tzinfo=ZoneInfo("Asia/Shanghai")),
+            at=datetime(2026, 11, 1, 12, tzinfo=ZoneInfo("Asia/Shanghai")),
             source_evidence=True,
         )
     assert len(paths) == 3
