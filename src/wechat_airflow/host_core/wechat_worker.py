@@ -203,7 +203,7 @@ def _prepare(row: dict[str, Any], worker: str) -> bool:
             SELECT s.* FROM zacks.observed_slots s WHERE s.event_key = ANY(:keys)
             AND (s.booking_date + CAST(s.start_time AS time)) AT TIME ZONE 'Asia/Shanghai' > now()
             AND EXISTS (SELECT 1 FROM zacks.current_availability c
-                WHERE c.event_key = s.event_key AND c.last_seen_at > now() - interval '15 minutes')
+                WHERE c.event_key = s.event_key AND c.last_seen_at > now() - interval '20 minutes')
             """),
                 {"keys": row["event_keys"]},
             ).mappings()

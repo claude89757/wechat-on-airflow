@@ -2,14 +2,18 @@
 
 三个场馆与大沙河国际网球中心同属 YDMap 预订平台，由树莓派上的同一个
 ``dsh_ydmap`` Chromium 采集服务按 ``venue`` 读取。这里只负责场馆配置、
-场地过滤、发布观测和微信去重。
+时间窗口、防并发随机抖动、场地过滤、发布观测和微信去重。
 
-页面规则是「09:00开放预定」，可订今明两天。09:00 前第二天尚未放场，
-放场前日期条的形态没有经过验证，所以 09:00 前不巡检，之后固定读两天。
+巡检规则是「仅在北京时间 10:00–22:00 巡检」，固定读今明两天。
+22:00 至次日 10:00 窗口外不访问树莓派和站点，仅发布内部健康空观测以
+保活并清空夜间残留空场。
 
-三个 DAG 用 cron 错开在独立资源池 ``ydmap_ftty_browser`` 中每馆每 3 分钟运行一次（与树莓派 ``9226`` 端口 / ``FTTY_SCRAPE_LOCK`` 物理隔离，同站每 1 分钟加载一次页面）。恢复调度或发布后，
-Airflow 会立刻补跑每个 DAG 最近一次错过的 tick，多次加载挤在一分钟内会
-触发站点滑块验证；所以明显晚于计划时间启动的运行（补跑、重试）直接跳过。
+三个 DAG 用 cron 错开 5 分钟（0/5/10，基准每馆 15 分钟）在独立资源池
+``ydmap_ftty_browser`` 中串行运行（与树莓派 ``9226`` 端口 / ``FTTY_SCRAPE_LOCK``
+物理隔离）。每次巡检前在 5 分钟独占时间槽内随机延迟 0–150 秒（扣除调度
+延迟后总耗时仍严格小于 300 秒，硬保证三馆零并发碰撞），且由树莓派侧按
+不连号洗牌轮换多账号并自动容灾切换。恢复调度或发布后明显晚于计划时间
+启动的运行（补跑、重试）直接跳过以免拥堵。
 
 宝安网球中心（``baoti_ydmap_watcher``）复用这里的巡检流程：一个场馆有多
 个独立产品，每次运行只读当前两分钟窗口对应的那一个产品，并通过代理池访问。
@@ -18,6 +22,7 @@ Airflow 会立刻补跑每个 DAG 最近一次错过的 tick，多次加载挤�
 from __future__ import annotations
 
 import datetime
+import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -49,12 +54,17 @@ from wechat_airflow.venues.dsh_ydmap_watcher import (
 
 LOOKAHEAD_DAYS = 2
 BOOKING_OPEN_TIME = datetime.time(9, 0)
+FTTY_INSPECTION_START = datetime.time(10, 0)
+FTTY_INSPECTION_END = datetime.time(22, 0)
+FTTY_MAX_JITTER_SECONDS = 150
+FTTY_MAX_START_DELAY = datetime.timedelta(seconds=90)
 MAX_CACHED_MESSAGES = 100
 LOCAL_TIMEZONE = ZoneInfo("Asia/Shanghai")
 ROTATION_MINUTES = 2
 # Natural runs start within seconds of their tick. Anything later is a catch-up
 # or retry that would land close to a neighbouring venue's page load.
 MAX_START_DELAY = datetime.timedelta(seconds=45)
+_JITTER_RNG = random.SystemRandom()
 
 
 @dataclass(frozen=True)
@@ -72,10 +82,12 @@ class YdmapVenue:
     venue_id: str
     excluded_court_tokens: tuple[str, ...] = ()
     booking_open: datetime.time = BOOKING_OPEN_TIME
+    booking_close: datetime.time | None = None
     products: tuple[YdmapProduct, ...] = ()
     proxy_provider: Callable[[], list[str]] | None = None
     max_start_delay: datetime.timedelta = MAX_START_DELAY
     rotation_minutes: int = ROTATION_MINUTES
+    max_jitter_seconds: int = 0
 
     @property
     def _entry(self) -> Venue:
@@ -97,10 +109,29 @@ class YdmapVenue:
 
 FttyVenue = YdmapVenue
 
-XMTY = YdmapVenue("xmty")
+XMTY = YdmapVenue(
+    "xmty",
+    booking_open=FTTY_INSPECTION_START,
+    booking_close=FTTY_INSPECTION_END,
+    max_start_delay=FTTY_MAX_START_DELAY,
+    max_jitter_seconds=FTTY_MAX_JITTER_SECONDS,
+)
 # Training walls are practice walls, not bookable match courts.
-HMG = YdmapVenue("hmg", excluded_court_tokens=("训练墙",))
-LHTY = YdmapVenue("lhty")
+HMG = YdmapVenue(
+    "hmg",
+    excluded_court_tokens=("训练墙",),
+    booking_open=FTTY_INSPECTION_START,
+    booking_close=FTTY_INSPECTION_END,
+    max_start_delay=FTTY_MAX_START_DELAY,
+    max_jitter_seconds=FTTY_MAX_JITTER_SECONDS,
+)
+LHTY = YdmapVenue(
+    "lhty",
+    booking_open=FTTY_INSPECTION_START,
+    booking_close=FTTY_INSPECTION_END,
+    max_start_delay=FTTY_MAX_START_DELAY,
+    max_jitter_seconds=FTTY_MAX_JITTER_SECONDS,
+)
 FTTY_VENUES = (XMTY, HMG, LHTY)
 
 
@@ -176,29 +207,125 @@ def _run_slot() -> datetime.datetime | None:
     return None
 
 
+def _sleep(seconds: float) -> None:
+    if seconds > 0:
+        time.sleep(seconds)
+
+
+def _sample_jitter_seconds(upper_bound: int) -> int:
+    if upper_bound <= 0:
+        return 0
+    return _JITTER_RNG.randint(0, upper_bound)
+
+
+def _is_manual_run(dag_run: object) -> bool:
+    run_type = getattr(dag_run, "run_type", None)
+    return str(getattr(run_type, "value", run_type)) == "manual"
+
+
+def inspection_window_open(venue: YdmapVenue, now: datetime.datetime) -> bool:
+    local_time = now.astimezone(LOCAL_TIMEZONE).time()
+    if local_time < venue.booking_open:
+        return False
+    if venue.booking_close is not None and local_time >= venue.booking_close:
+        return False
+    return True
+
+
+def compute_jitter_seconds(
+    venue: YdmapVenue,
+    now: datetime.datetime,
+    *,
+    delay: datetime.timedelta | None,
+    manual_run: bool = False,
+) -> int:
+    """Pick an in-slot random delay that never crosses the next 5-min venue slot or close time."""
+    if manual_run or venue.max_jitter_seconds <= 0:
+        return 0
+    elapsed = max(0, int(delay.total_seconds())) if delay is not None else 0
+    remaining_slot_budget = max(0, venue.max_jitter_seconds - elapsed)
+    if venue.booking_close is not None:
+        local = now.astimezone(LOCAL_TIMEZONE)
+        close_dt = datetime.datetime.combine(
+            local.date(), venue.booking_close, tzinfo=LOCAL_TIMEZONE
+        )
+        seconds_until_close = max(0, int((close_dt - local).total_seconds()))
+        # Reserve enough time so we do not sleep right into the close boundary.
+        remaining_slot_budget = min(remaining_slot_budget, max(0, seconds_until_close - 1))
+    return _sample_jitter_seconds(remaining_slot_budget)
+
+
+def _publish_idle_observation(venue: YdmapVenue, scope: str | None) -> None:
+    opens = venue.booking_open.strftime("%H:%M")
+    if venue.booking_close is not None:
+        closes = venue.booking_close.strftime("%H:%M")
+        print(f"{venue.name}仅在北京时间{opens}–{closes}巡检，本轮不查询场地")
+    else:
+        print(f"{venue.name}每天{opens}开放预定，{opens}前不巡检")
+    if scope is not None:
+        publish_venue_observation(
+            venue.venue_id, venue.name, [], healthy=True, observation_scope=scope
+        )
+    else:
+        publish_venue_observation(venue.venue_id, venue.name, [], healthy=True)
+
+
+def _log_account_diagnostics(venue: YdmapVenue, payload: object) -> None:
+    if not isinstance(payload, dict):
+        return
+    diagnostics = payload.get("diagnostics")
+    if not isinstance(diagnostics, dict):
+        return
+    account_id = diagnostics.get("accountId")
+    enabled = diagnostics.get("enabledAccountCount")
+    healthy = diagnostics.get("healthyAccountCount")
+    failover_count = diagnostics.get("failoverCount")
+    degraded = diagnostics.get("degradedAccounts")
+    if account_id is not None or enabled is not None:
+        print(
+            f"[FTTY_ACCOUNT] venue={venue.venue_id} account={account_id or 'none'} "
+            f"failover={failover_count or 0} healthy={healthy}/{enabled}"
+        )
+    degraded_list = [str(item) for item in degraded] if isinstance(degraded, list) else []
+    if degraded_list or (
+        isinstance(healthy, int) and isinstance(enabled, int) and healthy < enabled
+    ):
+        print(
+            f"[FTTY_ACCOUNT_DEGRADED] venue={venue.venue_id} account={account_id or 'none'} "
+            f"healthy={healthy}/{enabled} degraded={','.join(degraded_list) or 'unknown'}"
+        )
+
+
 def run_check(venue: YdmapVenue) -> None:
     now = _local_now()
     product = product_for(venue, _run_slot() or now)
     # Each product replaces only its own scope; None keeps a single-product venue's default.
     scope = product.observation_scope if product else None
     scraper_venue = product.scraper_venue if product else venue.venue_id
-    if now.time() < venue.booking_open:
-        opens = venue.booking_open.strftime("%H:%M")
-        print(f"{venue.name}每天{opens}开放预定，{opens}前不巡检")
-        if scope is not None:
-            publish_venue_observation(
-                venue.venue_id, venue.name, [], healthy=True, observation_scope=scope
-            )
-        else:
-            publish_venue_observation(venue.venue_id, venue.name, [], healthy=True)
+    if not inspection_window_open(venue, now):
+        _publish_idle_observation(venue, scope)
         return
     delay = _late_start()
     if delay is not None and delay > venue.max_start_delay:
-        # Keep the previous observation; the next natural tick is two minutes away.
+        # Keep the previous observation; the next natural tick will refresh it.
         print(
             f"{venue.name}本轮晚于计划 {int(delay.total_seconds())} 秒启动（补跑或重试），跳过以免同站连抓"
         )
         return
+
+    jitter = compute_jitter_seconds(
+        venue,
+        now,
+        delay=delay,
+        manual_run=_is_manual_run(_current_dag_run()),
+    )
+    if jitter > 0:
+        print(f"{venue.name}槽内随机延迟 {jitter} 秒后开始巡检（防规律且不跨槽并发）")
+        _sleep(jitter)
+        now = _local_now()
+        if not inspection_window_open(venue, now):
+            _publish_idle_observation(venue, scope)
+            return
 
     run_start_time = time.time()
     print_with_timestamp(f"start to check {venue.name} ({scraper_venue})...")
@@ -217,9 +344,16 @@ def run_check(venue: YdmapVenue) -> None:
             payload = fetch_inspect_payload(
                 _load_device_config(), days=LOOKAHEAD_DAYS, venue=scraper_venue
             )
+        _log_account_diagnostics(venue, payload)
         availability = parse_inspect_payload(payload)
+        after_fetch = _local_now()
+        if not inspection_window_open(venue, after_fetch):
+            # A scrape already in flight crossed the closing boundary; discard it
+            # and publish the intentional-idle empty observation instead.
+            _publish_idle_observation(venue, scope)
+            return
         for offset in range(LOOKAHEAD_DAYS):
-            input_date = (now.date() + datetime.timedelta(days=offset)).isoformat()
+            input_date = (after_fetch.date() + datetime.timedelta(days=offset)).isoformat()
             court_data = canonicalize_court_availability(
                 exclude_courts(venue, availability.get(input_date, {}))
             )

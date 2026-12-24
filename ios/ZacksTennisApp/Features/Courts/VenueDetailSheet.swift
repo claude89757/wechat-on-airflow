@@ -382,7 +382,7 @@ struct VenueDetailSheet: View {
 
     private func emptyTimelineCard(palette: ThemePalette) -> some View {
         let isOffHours = store.bootstrap?.inspectionWindow.isOffHours == true
-        let resumeTime = (currentVenue.id == "xmty" || currentVenue.id == "hmg" || currentVenue.id == "lhty") ? "09:00" : "08:00"
+        let resumeTime = (currentVenue.id == "xmty" || currentVenue.id == "hmg" || currentVenue.id == "lhty") ? "10:00" : "08:00"
 
         return VStack(spacing: 10) {
             Image(systemName: isOffHours ? "moon.stars.fill" : "calendar.badge.clock")

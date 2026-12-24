@@ -59,7 +59,13 @@ SSH = {
 def harness(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     FakeVariable.values = {"PI_DEVICE_SSH": dict(SSH), "SZ_TENNIS_CHATROOMS": "Zacks_网球场"}
     monkeypatch.setattr(ftty, "Variable", FakeVariable)
-    state: dict[str, Any] = {"published": [], "sent": [], "fetches": [], "payload": None}
+    state: dict[str, Any] = {
+        "published": [],
+        "sent": [],
+        "fetches": [],
+        "sleeps": [],
+        "payload": None,
+    }
 
     def fake_fetch(config: object, *, days: int, venue: str) -> object:
         state["fetches"].append({"days": days, "venue": venue})
@@ -78,6 +84,8 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(ftty, "fetch_inspect_payload", fake_fetch)
     monkeypatch.setattr(ftty, "publish_venue_observation", fake_publish)
     monkeypatch.setattr(ftty, "send_wechat_text_to_chatrooms_best_effort", fake_send)
+    monkeypatch.setattr(ftty, "_sleep", lambda seconds: state["sleeps"].append(seconds))
+    monkeypatch.setattr(ftty, "_sample_jitter_seconds", lambda upper: min(upper, 17))
     return state
 
 
@@ -100,9 +108,9 @@ def test_catalog_supplies_names_dags_and_dedupe_keys() -> None:
 @pytest.mark.parametrize(
     "file,callable_name,venue,cron",
     [
-        ("xmty_ydmap_watcher.py", "run_check_xmty", "xmty", "0-59/3 * * * *"),
-        ("hmg_ydmap_watcher.py", "run_check_hmg", "hmg", "1-59/3 * * * *"),
-        ("lhty_ydmap_watcher.py", "run_check_lhty", "lhty", "2-59/3 * * * *"),
+        ("xmty_ydmap_watcher.py", "run_check_xmty", "xmty", "0-59/15 * * * *"),
+        ("hmg_ydmap_watcher.py", "run_check_hmg", "hmg", "5-59/15 * * * *"),
+        ("lhty_ydmap_watcher.py", "run_check_lhty", "lhty", "10-59/15 * * * *"),
     ],
 )
 def test_dag_files_wire_their_venue_into_the_isolated_ftty_browser_pool(
@@ -126,7 +134,7 @@ def test_dag_files_wire_their_venue_into_the_isolated_ftty_browser_pool(
     assert isinstance(python_callable, ast.Name) and python_callable.id == callable_name
 
 
-def test_ftty_dags_space_host_loads_one_minute_apart() -> None:
+def test_ftty_dags_space_host_loads_five_minutes_apart() -> None:
     minutes = []
     for file in ("xmty_ydmap_watcher.py", "hmg_ydmap_watcher.py", "lhty_ydmap_watcher.py"):
         tree = ast.parse((ROOT / "dags/tennis_dags/sz_tennis" / file).read_text(encoding="utf-8"))
@@ -142,15 +150,17 @@ def test_ftty_dags_space_host_loads_one_minute_apart() -> None:
         minutes.extend(range(int(first.split("-")[0]), 60, int(step)))
     minutes.sort()
     gaps = [b - a for a, b in zip(minutes, [*minutes[1:], minutes[0] + 60], strict=True)]
-    # The shared ftty.ydmap.cn host sees one page load every minute on its isolated port/pool.
-    assert set(gaps) == {1}
+    # The three ftty.ydmap.cn venues get non-overlapping 5-minute slots (150s max jitter + 135s scrape < 300s).
+    assert set(gaps) == {5}
 
 
-def test_before_booking_opens_publishes_empty_without_scraping(
-    harness: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("hour,minute", [(9, 59), (22, 0), (23, 30), (2, 15)])
+def test_outside_1000_to_2200_publishes_empty_without_sleeping_or_scraping(
+    harness: dict[str, Any], monkeypatch: pytest.MonkeyPatch, hour: int, minute: int
 ) -> None:
-    _at(monkeypatch, 8, 59)
+    _at(monkeypatch, hour, minute)
     ftty.run_check(ftty.XMTY)
+    assert harness["sleeps"] == []
     assert harness["fetches"] == []
     assert harness["published"] == [(("xmty", "香蜜体育中心", []), {"healthy": True})]
     assert harness["sent"] == []
@@ -159,7 +169,7 @@ def test_before_booking_opens_publishes_empty_without_scraping(
 def test_inspects_two_days_and_drops_training_walls(
     harness: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _at(monkeypatch, 9, 0)
+    _at(monkeypatch, 10, 0)
     harness["payload"] = {
         "ok": True,
         "captcha": False,
@@ -176,6 +186,7 @@ def test_inspects_two_days_and_drops_training_walls(
     }
     ftty.run_check(ftty.HMG)
 
+    assert harness["sleeps"] == [17]
     assert harness["fetches"] == [{"days": 2, "venue": "hmg"}]
     args, kwargs = harness["published"][0]
     assert args[:2] == ("hmg", "黄木岗网球中心") and kwargs == {"healthy": True}
@@ -255,8 +266,15 @@ def test_client_selects_the_venue_and_keeps_the_dashah_request(monkeypatch) -> N
         _shell_words(commands[2])[-1]
         == "http://127.0.0.1:8788/inspect?venue=baoti_outdoor&days=2&proxies=36.147.78.166:443"
     )
+    client.fetch_inspect_payload(config, days=2, venue="xmty", account="ftty-acct-2")
+    assert (
+        _shell_words(commands[3])[-1]
+        == "http://127.0.0.1:8788/inspect?venue=xmty&days=2&account=ftty-acct-2"
+    )
     with pytest.raises(ValueError):
         client.fetch_inspect_payload(config, days=2, venue="xmty;id")
+    with pytest.raises(ValueError):
+        client.fetch_inspect_payload(config, days=2, venue="xmty", account="../bad")
 
 
 def test_failed_scrape_reports_the_scraper_error_code(monkeypatch) -> None:
@@ -296,6 +314,73 @@ def test_late_catch_up_runs_skip_without_loading_the_page(
     monkeypatch.setattr(ftty, "_late_start", lambda: real_datetime.timedelta(seconds=3))
     ftty.run_check(ftty.LHTY)
     assert harness["fetches"] == [{"days": 2, "venue": "lhty"}]
+
+
+def test_jitter_respects_slot_delay_manual_runs_and_close_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ftty, "_sample_jitter_seconds", lambda upper: upper)
+    midday = real_datetime.datetime(2026, 11, 27, 14, 0, tzinfo=ftty.LOCAL_TIMEZONE)
+    assert (
+        ftty.compute_jitter_seconds(
+            ftty.XMTY, midday, delay=real_datetime.timedelta(seconds=40), manual_run=False
+        )
+        == 110
+    )
+    assert (
+        ftty.compute_jitter_seconds(
+            ftty.XMTY, midday, delay=real_datetime.timedelta(seconds=10), manual_run=True
+        )
+        == 0
+    )
+    near_close = real_datetime.datetime(2026, 11, 27, 21, 59, 20, tzinfo=ftty.LOCAL_TIMEZONE)
+    assert (
+        ftty.compute_jitter_seconds(
+            ftty.LHTY, near_close, delay=real_datetime.timedelta(seconds=0), manual_run=False
+        )
+        == 39
+    )
+
+
+def test_inflight_scrape_crossing_2200_publishes_idle_without_notifying(
+    harness: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    times = iter(
+        [
+            real_datetime.datetime(2026, 11, 27, 21, 59, 0, tzinfo=ftty.LOCAL_TIMEZONE),
+            real_datetime.datetime(2026, 11, 27, 21, 59, 17, tzinfo=ftty.LOCAL_TIMEZONE),
+            real_datetime.datetime(2026, 11, 27, 22, 0, 5, tzinfo=ftty.LOCAL_TIMEZONE),
+        ]
+    )
+    monkeypatch.setattr(ftty, "_local_now", lambda: next(times))
+    harness["payload"] = {
+        "ok": True,
+        "days": [{"date": "2026-11-27", "courts": {"1号网球场": [["19:00", "21:00"]]}}],
+    }
+    ftty.run_check(ftty.LHTY)
+    assert harness["published"] == [(("lhty", "莲花体育中心", []), {"healthy": True})]
+    assert harness["sent"] == []
+
+
+def test_degraded_ftty_account_pool_logs_marker(
+    harness: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _at(monkeypatch, 15, 0)
+    harness["payload"] = {
+        "ok": True,
+        "days": [{"date": "2026-11-27", "courts": {}}],
+        "diagnostics": {
+            "accountId": "ftty-acct-2",
+            "failoverCount": 1,
+            "enabledAccountCount": 3,
+            "healthyAccountCount": 2,
+            "degradedAccounts": ["ftty-main"],
+        },
+    }
+    ftty.run_check(ftty.XMTY)
+    output = capsys.readouterr().out
+    assert "[FTTY_ACCOUNT_DEGRADED]" in output
+    assert "degraded=ftty-main" in output
 
 
 def _load(name: str, path: str) -> Any:

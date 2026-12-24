@@ -270,7 +270,7 @@ struct CourtsTabView: View {
                 HStack {
                     Text(
                         isOvernightPaused
-                            ? "现可先设好盯场规则，08:00 放场秒推（福田三馆 09:00）"
+                            ? "现可先设好盯场规则，08:00 放场秒推（福田三馆 10:00）"
                             : "全天合并 \(totalBlocks) 段可订 · \(venuesOpen)/\(totalVenues) 馆有空"
                     )
                         .font(.caption2.weight(.medium).monospacedDigit())
@@ -586,7 +586,7 @@ struct CourtsTabView: View {
             HStack(alignment: .bottom, spacing: 10) {
                 if snap.previewBlocks.isEmpty {
                     let isOffHours = store.bootstrap?.inspectionWindow.isOffHours == true
-                    let resumeTime = (venue.id == "xmty" || venue.id == "hmg" || venue.id == "lhty") ? "09:00" : "08:00"
+                    let resumeTime = (venue.id == "xmty" || venue.id == "hmg" || venue.id == "lhty") ? "10:00" : "08:00"
                     Text(
                         isOffHours
                             ? "\(resumeTime) 恢复巡检 · 点右侧铃铛提前盯场"

@@ -215,12 +215,12 @@ def _attempt_email(rows: list[dict[str, Any]], worker: str, *, system: bool) -> 
                       AND o.venue_id = ANY(:active_venues)
                       AND s.active AND s.active_until > :now
                       AND (NOT s.auto_renew OR (tier.tier = 'priority' AND tier.revoked_at IS NULL))
-                      AND COALESCE(o.eligible_at, o.created_at) > :now - interval '15 minutes'
+                      AND COALESCE(o.eligible_at, o.created_at) > :now - interval '20 minutes'
                       AND NOT EXISTS (SELECT 1 FROM zacks.notification_date_pauses pause
                           WHERE pause.email = o.email AND pause.booking_date = slot.booking_date AND pause.paused)
                       AND (slot.booking_date + CAST(slot.start_time AS time)) AT TIME ZONE 'Asia/Shanghai' > :now
                       AND EXISTS(SELECT 1 FROM zacks.current_availability c
-                          WHERE c.event_key = o.event_key AND c.last_seen_at > :now - interval '15 minutes')
+                          WHERE c.event_key = o.event_key AND c.last_seen_at > :now - interval '20 minutes')
                 """),
                         {
                             "ids": ids,
@@ -987,7 +987,7 @@ def _expire_unusable() -> None:
             UPDATE zacks.notification_outbox o SET status = 'expired', updated_at = now(),
                 last_error = 'reminder_expired_or_cancelled'
             WHERE status IN ('pending','retry','processing') AND (
-                COALESCE(o.eligible_at, o.created_at) < now() - interval '15 minutes' OR NOT EXISTS (
+                COALESCE(o.eligible_at, o.created_at) < now() - interval '20 minutes' OR NOT EXISTS (
                     SELECT 1 FROM zacks.subscriptions s JOIN zacks.observed_slots slot ON slot.event_key = o.event_key
                     LEFT JOIN zacks.user_delivery_tiers t ON t.email = s.email
                     WHERE s.id = o.subscription_id AND s.active AND s.active_until > now()

@@ -67,6 +67,7 @@ def test_inspection_window_handles_shenzhen_off_hours_evening_and_daytime() -> N
     late_evening = resolve_inspection_window(datetime(2026, 12, 11, 22, 5, tzinfo=SHANGHAI))
     assert late_evening.is_off_hours is False
     assert late_evening.next_resume_label == "明日 08:00"
+    assert "福田三馆" in late_evening.message and "22:00–10:00" in late_evening.message
 
 
 def test_lulu_status_covers_all_six_states() -> None:

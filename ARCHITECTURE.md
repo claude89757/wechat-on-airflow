@@ -117,8 +117,16 @@ attempting reminders. Both venues share three CRLand accounts and rotate
 independently by their own scheduled round; every date and booking-area query
 in a venue round keeps the selected account. Actual local time is checked
 before each upstream attempt and final publication, so closing the window
-discards partial results and publishes the idle observation. The one-minute
-default and other explicit exceptions remain in force.
+discards partial results and publishes the idle observation. Similarly, following
+the 2026-12-25 update, the three Futian `ftty.ydmap.cn` venues (`xmty`, `hmg`,
+`lhty`) run on staggered 15-minute slots (0/5/10) with 0–150s in-slot random
+jitter (guaranteed zero cross-slot concurrency) only from 10:00 inclusive to
+22:00 exclusive in Asia/Shanghai, publishing intentional-idle healthy empty
+observations outside that window and rotating across isolated Pi Chromium
+account profiles with automatic failover. Host Core freshness thresholds derive
+per-venue limits from `config/venue-schedule-policy.yaml`, and notification
+availability freshness allows 20 minutes to cover the 15-minute jittered cycle.
+The one-minute default and other explicit exceptions remain in force.
 
 Business acceptance retains the retired `szw:check_and_notify_day_3` scope
 (approved 2026-10-20) and `baoti:check_tennis_courts` scope (approved 2026-11-01)

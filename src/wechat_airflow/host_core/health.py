@@ -12,6 +12,8 @@ from typing import Any
 import yaml
 from sqlalchemy import text
 
+from wechat_airflow.venue_catalog import VENUE_CATALOG
+
 from .control import runtime_state
 from .database import transaction
 from .domain import RETIRED_VENUES, VENUES, active_venue_status, utc_now
@@ -29,10 +31,45 @@ ROOT = Path(
     )
 )
 COMPONENT_MAX_AGE = {"zacks-notification-worker": 120, "zacks-wechat-worker": 300}
+DEFAULT_OBSERVATION_MAX_AGE = timedelta(minutes=10)
+OBSERVATION_FRESHNESS_BUFFER = timedelta(minutes=2)
 RETIRED_OBSERVATION_SCOPE = "szw:check_and_notify_day_3"
 # Baoan's combined scope from the withdrawn integration. The restored producer
 # reads one product per run and publishes baoti:outdoor/indoor/covered instead.
 RETIRED_BAOTI_SCOPE = "baoti:check_tennis_courts"
+
+
+def _venue_observation_max_ages(
+    schedule_policy: dict[str, Any] | None = None,
+) -> dict[str, timedelta]:
+    """Derive per-venue observation freshness limits from venue-schedule-policy.yaml.
+
+    Standard 1-6 minute venues keep the strict 10-minute cutoff; slower approved
+    cadences (such as 15-minute Futian YDMap inspections with in-slot jitter)
+    scale to ``2 * interval + 2 minutes`` so healthy runs never false-fail.
+    """
+    policy = schedule_policy
+    if policy is None:
+        policy_path = ROOT / "config/venue-schedule-policy.yaml"
+        policy = yaml.safe_load(policy_path.read_text()) if policy_path.is_file() else {}
+    exceptions = policy.get("exceptions") if isinstance(policy, dict) else None
+    if not isinstance(exceptions, dict):
+        return {}
+    dag_to_venue = {entry["dagId"]: entry["id"] for entry in VENUE_CATALOG}
+    limits: dict[str, timedelta] = {}
+    for dag_id, entry in exceptions.items():
+        venue_id = dag_to_venue.get(str(dag_id))
+        if not venue_id or not isinstance(entry, dict):
+            continue
+        interval = entry.get("interval_seconds")
+        if type(interval) is int and interval > 0:
+            computed = timedelta(seconds=interval * 2) + OBSERVATION_FRESHNESS_BUFFER
+            limits[venue_id] = max(DEFAULT_OBSERVATION_MAX_AGE, computed)
+    return limits
+
+
+def _observation_max_age(venue_id: str, limits: dict[str, timedelta]) -> timedelta:
+    return limits.get(venue_id, DEFAULT_OBSERVATION_MAX_AGE)
 
 
 def _venue_retirement_policy(
@@ -63,9 +100,11 @@ def venue_observation_health(
     contract: dict[str, Any],
     now: datetime,
     since: datetime,
+    schedule_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Check the exact active catalog while preserving withdrawn venue evidence."""
     retirements = _venue_retirement_policy(manifest, contract)
+    max_ages = _venue_observation_max_ages(schedule_policy)
     retired = [row for row in venues if row["venue_id"] in RETIRED_VENUES]
     active = [row for row in venues if row["venue_id"] not in RETIRED_VENUES]
     try:
@@ -79,7 +118,8 @@ def venue_observation_health(
             row["healthy"]
             and row["last_inspection_at"]
             and row["last_inspection_at"] >= since
-            and row["last_inspection_at"] > now - timedelta(minutes=10)
+            and row["last_inspection_at"]
+            > now - _observation_max_age(str(row["venue_id"]), max_ages)
             for row in active
         ),
         "catalogMatches": catalog_matches,
@@ -99,12 +139,14 @@ def observation_scope_health(
     manifest: dict[str, Any],
     contract: dict[str, Any],
     now: datetime,
+    schedule_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Keep retired history visible without treating it as an active producer."""
     retirements = contract.get("retired_observation_scopes", {})
     retirement = retirements.get(RETIRED_OBSERVATION_SCOPE, {})
     baoti_retirement = retirements.get(RETIRED_BAOTI_SCOPE, {})
     _venue_retirement_policy(manifest, contract)
+    max_ages = _venue_observation_max_ages(schedule_policy)
     component = next(
         (entry for entry in manifest["active_dags"] if entry["dag_id"] == "深圳湾网球场巡检"),
         None,
@@ -128,7 +170,10 @@ def observation_scope_health(
     return {
         "ok": bool(active)
         and all(
-            row["healthy"] and row["last_seen_at"] > now - timedelta(minutes=10) for row in active
+            row["healthy"]
+            and row["last_seen_at"]
+            > now - _observation_max_age(str(row["observation_key"]).split(":", 1)[0], max_ages)
+            for row in active
         ),
         "storedScopeCount": len(scopes),
         "checkedScopeCount": len(active),

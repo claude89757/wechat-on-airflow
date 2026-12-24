@@ -205,6 +205,15 @@ def resolve_inspection_window(now: datetime) -> InspectionWindow:
             message="当前为深圳凌晨休馆时段（00:00–08:00），大部分场馆暂无可订空场，将于今日 08:00 自动恢复密集巡检。",
             next_resume_label="今日 08:00",
         )
+    if hour >= 22:
+        return InspectionWindow(
+            is_off_hours=False,
+            timezone="Asia/Shanghai",
+            local_time_label=local_time_label,
+            title="晚间部分场馆休馆",
+            message="深圳湾、大湾区在 21:00–08:00 停止巡检，福田三馆在 22:00–10:00 停止巡检，其余场馆仍按计划监测实时空位。",
+            next_resume_label="明日 08:00",
+        )
     if hour >= 21:
         return InspectionWindow(
             is_off_hours=False,

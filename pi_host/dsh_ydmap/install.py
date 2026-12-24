@@ -163,6 +163,8 @@ SOURCE_FAILURES = {
     "captcha",
     "rate_limited",
     "login_required",
+    "all_ftty_accounts_unavailable",
+    "invalid_account",
     "busy",
     "schedule_not_ready",
     "venue_host_mismatch",
@@ -223,6 +225,13 @@ SOURCE_FIELDS = {
     "dataVersion",
     "courtNames",
     "cellCount",
+    "accountId",
+    "attemptedAccounts",
+    "failoverCount",
+    "enabledAccountCount",
+    "healthyAccountCount",
+    "degradedAccounts",
+    "failoverStoppedReason",
 }
 PRODUCTS = {
     "dsh": {"": ("100000", "")},
@@ -247,11 +256,12 @@ SOURCES = {
 SUPPORTED_VENUES = sorted(PRODUCTS)
 # The live service may still be a release from before the Futian or Bao'an venues.
 LIVE_VENUE_SETS = (["dsh"], ["dsh", "hmg", "lhty", "xmty"], SUPPORTED_VENUES)
-# Futian venues release the next day at 09:00 and show only two dates. They share
-# ftty.ydmap.cn, which challenged three back-to-back loads, so one inspection reads
-# only one of them, rotating by hour; the DAGs cover the others.
+# Futian venues inspect only between 10:00 (inclusive) and 22:00 (exclusive)
+# Asia/Shanghai and show two dates. They share ftty.ydmap.cn with multi-account
+# rotation, so one installer inspection reads only one of them, rotating by hour.
 FTTY_VENUES = ("xmty", "hmg", "lhty")
-FTTY_OPEN_HOUR = 9
+FTTY_OPEN_HOUR = 10
+FTTY_CLOSE_HOUR = 22
 # Bao'an releases the next day at 08:00 and also shows two dates; one product
 # per inspection, rotating by hour, via the proxy pool.
 BAOTI_VENUES = ("baoti_outdoor", "baoti_indoor", "baoti_covered")
@@ -537,12 +547,42 @@ def safe_source_diagnostic(value: object, *, nested: bool = False) -> dict:
         "access_verification",
     }:
         result["failurePhase"] = phase
-    for key in ("loadingCounter", "loadGeneration", "cellCount", "completedCandidateCycles"):
+    for key in (
+        "loadingCounter",
+        "loadGeneration",
+        "cellCount",
+        "completedCandidateCycles",
+        "failoverCount",
+        "enabledAccountCount",
+        "healthyAccountCount",
+    ):
         candidate = value.get(key)
         if type(candidate) is int and 0 <= candidate <= 1_000_000:
             result[key] = candidate
-    if value.get("pageHost") in {"wxsports.ydmap.cn", "bawtt.ydmap.cn"}:
+    if value.get("pageHost") in {"wxsports.ydmap.cn", "ftty.ydmap.cn", "bawtt.ydmap.cn"}:
         result["pageHost"] = value["pageHost"]
+    account_id = value.get("accountId")
+    if isinstance(account_id, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", account_id):
+        result["accountId"] = account_id
+    for key in ("attemptedAccounts", "degradedAccounts"):
+        account_list = value.get(key)
+        if (
+            isinstance(account_list, list)
+            and len(account_list) <= 32
+            and all(
+                isinstance(item, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", item)
+                for item in account_list
+            )
+        ):
+            result[key] = list(account_list)
+    stopped_reason = value.get("failoverStoppedReason")
+    if isinstance(stopped_reason, str) and stopped_reason in {
+        "budget_exhausted",
+        "non_account_error",
+        "suspected_ip_challenge",
+        "transient_limit_reached",
+    }:
+        result["failoverStoppedReason"] = stopped_reason
     if value.get("productNameField") in {"salesItemName", "itemName", "name"}:
         result["productNameField"] = value["productNameField"]
     for key in (
@@ -1324,8 +1364,8 @@ def inspect_venues(
     failures = []
     local = at or datetime.now(ZoneInfo("Asia/Shanghai"))
     targets = [("dsh", 5 if local.hour >= 12 else 4, 150)]
-    if local.hour >= FTTY_OPEN_HOUR:
-        # Before 09:00 the second date is unreleased; the DAGs do not inspect then.
+    if FTTY_OPEN_HOUR <= local.hour < FTTY_CLOSE_HOUR:
+        # Futian venues inspect only between 10:00 and 22:00 Asia/Shanghai.
         targets.append((FTTY_VENUES[local.hour % len(FTTY_VENUES)], 2, 150))
     if local.hour >= BAOTI_OPEN_HOUR:
         targets.append((BAOTI_VENUES[local.hour % len(BAOTI_VENUES)], 2, 150))
