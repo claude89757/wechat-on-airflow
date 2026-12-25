@@ -58,7 +58,12 @@ FTTY_ACCOUNTS_CONFIG_MAX_BYTES = 65536
 FTTY_ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 FTTY_LOGIN_DEBUG_PORT = int(os.environ.get("YDMAP_FTTY_LOGIN_DEBUG_PORT", "9236"))
 FTTY_TOTAL_BUDGET_SECONDS = 135.0
-FTTY_ATTEMPT_BUDGET_SECONDS = 70.0
+# Non-final attempts previously capped at 70s. `_scrape_available_slots` reserves
+# 30s for Chromium cleanup, so that left only ~40s of usable work — below a
+# normal 2-day ftty scrape — and with 3+ healthy accounts the first two both
+# timed out, tripped FTTY_MAX_TRANSIENT_ATTEMPTS_PER_REQUEST, and never reached
+# the third account. Failover is for *quick* account faults (login/captcha);
+# each attempt must keep a full success-sized budget from what remains.
 FTTY_MIN_FAILOVER_REMAINING_SECONDS = 50.0
 FTTY_TRANSIENT_COOLDOWN_SECONDS = 300.0
 FTTY_TRANSIENT_STREAK_THRESHOLD = 3
@@ -2349,12 +2354,11 @@ def _scrape_ftty_with_failover(
         if index > 0 and remaining < FTTY_MIN_FAILOVER_REMAINING_SECONDS:
             stopped_reason = "budget_exhausted"
             break
-        has_more = index < len(candidates) - 1
-        attempt_budget = (
-            min(remaining, FTTY_ATTEMPT_BUDGET_SECONDS)
-            if has_more
-            else max(FTTY_MIN_FAILOVER_REMAINING_SECONDS, min(FTTY_TOTAL_BUDGET_SECONDS, remaining))
-        )
+        # Use the full remaining request budget so a healthy primary account can
+        # finish (usable window ≈ remaining - 30s cleanup). A hard per-attempt
+        # cap below that window makes multi-account pools fail closed on success
+        # paths that single-account still passes.
+        attempt_budget = min(FTTY_TOTAL_BUDGET_SECONDS, remaining)
         runtime = {}
         result = _scrape_available_slots(
             venue,

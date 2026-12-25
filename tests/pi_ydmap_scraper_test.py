@@ -1827,6 +1827,88 @@ class PiFttyMultiAccountFailoverTest(unittest.TestCase):
             self.assertEqual(summary["healthyCount"], 3)
             self.assertEqual(summary["degradedAccounts"], [])
 
+    def test_three_healthy_accounts_keep_full_success_budget_on_primary(self) -> None:
+        """Enabling a third account must not truncate the primary below a viable scrape.
+
+        `_scrape_available_slots` reserves 30s for cleanup, so a 70s non-final cap
+        left only ~40s of work. Real 2-day ftty scrapes need more than that; the
+        first two accounts then timed out, hit the transient limit, and never
+        reached the third — making multi-account worse than single-account.
+        """
+        self.write_accounts(
+            [
+                {"id": "ftty-main", "enabled": True},
+                {"id": "ftty-acct-2", "enabled": True},
+                {"id": "ftty-acct-3", "enabled": True},
+            ]
+        )
+        budgets: list[float] = []
+        attempts: list[str] = []
+
+        def fake_scrape(
+            venue, days, *, source_evidence, runtime=None, budget_seconds=135, account_id=None
+        ):
+            assert account_id is not None
+            attempts.append(account_id)
+            budgets.append(float(budget_seconds))
+            # Mimic a scrape that needs more than the old 40s usable window
+            # (70s attempt − 30s cleanup) but fits the single-account budget.
+            if budget_seconds < server.FTTY_TOTAL_BUDGET_SECONDS - 1:
+                return server._stop_with_error(error="TimeoutError", venue=venue)
+            return {
+                "schema_version": 2,
+                "ok": True,
+                "captcha": False,
+                "venue": venue,
+                "days": [{"date": "2026-12-25", "courts": {"1号场": [["18:00", "19:00"]]}}],
+            }
+
+        with (
+            patch.object(server, "_FTTY_SHUFFLE", lambda seq: None),
+            patch.object(server, "_scrape_available_slots", side_effect=fake_scrape),
+        ):
+            result = server.scrape_available_slots("xmty", 2)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(attempts, ["ftty-main"])
+        self.assertEqual(budgets, [server.FTTY_TOTAL_BUDGET_SECONDS])
+        self.assertEqual(result["diagnostics"]["accountId"], "ftty-main")
+        self.assertEqual(result["diagnostics"]["failoverCount"], 0)
+        self.assertEqual(server._ftty_accounts_summary()["healthyCount"], 3)
+
+    def test_quick_login_failure_still_fails_over_with_remaining_budget(self) -> None:
+        self.write_accounts(
+            [
+                {"id": "ftty-main", "enabled": True},
+                {"id": "ftty-acct-2", "enabled": True},
+                {"id": "ftty-acct-3", "enabled": True},
+            ]
+        )
+        budgets: list[float] = []
+
+        def fake_scrape(
+            venue, days, *, source_evidence, runtime=None, budget_seconds=135, account_id=None
+        ):
+            assert account_id is not None
+            budgets.append(float(budget_seconds))
+            if account_id == "ftty-main":
+                return server._stop_with_error(error="login_required", venue=venue)
+            if budget_seconds < server.FTTY_MIN_FAILOVER_REMAINING_SECONDS:
+                return server._stop_with_error(error="TimeoutError", venue=venue)
+            return {"schema_version": 2, "ok": True, "captcha": False, "venue": venue, "days": []}
+
+        with (
+            patch.object(server, "_FTTY_SHUFFLE", lambda seq: None),
+            patch.object(server, "_scrape_available_slots", side_effect=fake_scrape),
+        ):
+            result = server.scrape_available_slots("hmg", 2)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["diagnostics"]["accountId"], "ftty-acct-2")
+        self.assertEqual(result["diagnostics"]["failoverCount"], 1)
+        self.assertGreaterEqual(budgets[0], server.FTTY_TOTAL_BUDGET_SECONDS - 1)
+        self.assertGreaterEqual(budgets[1], server.FTTY_MIN_FAILOVER_REMAINING_SECONDS)
+
     def test_consecutive_challenges_stop_failover_to_protect_remaining_accounts(self) -> None:
         self.write_accounts(
             [
