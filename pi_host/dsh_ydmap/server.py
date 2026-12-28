@@ -67,7 +67,13 @@ FTTY_CHALLENGE_COOLDOWN_BASE_SECONDS = 1800.0
 FTTY_CHALLENGE_COOLDOWN_MAX_SECONDS = 7200.0
 FTTY_LOGIN_QUARANTINE_PROBE_SECONDS = 21600.0
 FTTY_MAX_CHALLENGE_ATTEMPTS_PER_REQUEST = 2
-FTTY_MAX_TRANSIENT_ATTEMPTS_PER_REQUEST = 2
+# Transient account faults (schedule_timeout, TimeoutError, …) must keep failing
+# over while candidates and request budget remain. A per-request transient cap of
+# 2 used to stop before a remaining healthy account whenever the first two failed
+# quickly; with no-repeat rotation that often meant the last successful account
+# was skipped on the next venue tick → /inspect fail-closed → availability wipe.
+# Challenge attempts stay capped above (IP-level WAF). Slow site-wide hangs are
+# already bounded by FTTY_MIN_FAILOVER_REMAINING_SECONDS / budget_exhausted.
 FTTY_CHALLENGE_ERRORS = frozenset({"captcha", "rate_limited"})
 FTTY_LOGIN_ERRORS = frozenset({"login_required"})
 FTTY_NON_ACCOUNT_ERRORS = frozenset(
@@ -2338,7 +2344,6 @@ def _scrape_ftty_with_failover(
     started = time.monotonic()
     attempted: list[str] = []
     challenge_failures = 0
-    transient_failures = 0
     last_result: dict[str, Any] | None = None
     last_account: str | None = None
     stopped_reason: str | None = None
@@ -2388,11 +2393,9 @@ def _scrape_ftty_with_failover(
                 stopped_reason = "suspected_ip_challenge"
                 break
             continue
+        # Account-local transient fault: cool this profile down and keep trying
+        # remaining candidates while budget allows (no per-request transient cap).
         _mark_ftty_account_transient_failure(account_id, error=err or "scrape_failed")
-        transient_failures += 1
-        if transient_failures >= FTTY_MAX_TRANSIENT_ATTEMPTS_PER_REQUEST:
-            stopped_reason = "transient_limit_reached"
-            break
 
     assert last_result is not None
     return _attach_ftty_diagnostics(

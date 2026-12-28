@@ -1827,6 +1827,109 @@ class PiFttyMultiAccountFailoverTest(unittest.TestCase):
             self.assertEqual(summary["healthyCount"], 3)
             self.assertEqual(summary["degradedAccounts"], [])
 
+    def test_quick_transient_failures_still_reach_third_healthy_account(self) -> None:
+        """Two fast schedule_timeouts must not skip a remaining healthy account.
+
+        Distinct from the 70s non-final attempt-budget truncation: failures here
+        finish in well under FTTY_MIN_FAILOVER_REMAINING_SECONDS, so budget is
+        not the limiter — only the old per-request transient cap of 2 was.
+        """
+        self.write_accounts(
+            [
+                {"id": "ftty-main", "enabled": True},
+                {"id": "ftty-acct-2", "enabled": True},
+                {"id": "ftty-acct-3", "enabled": True},
+            ]
+        )
+        attempts: list[str] = []
+
+        def fake_scrape(
+            venue, days, *, source_evidence, runtime=None, budget_seconds=135, account_id=None
+        ):
+            assert account_id is not None
+            attempts.append(account_id)
+            if account_id in {"ftty-main", "ftty-acct-2"}:
+                return server._stop_with_error(error="schedule_timeout", venue=venue)
+            return {
+                "schema_version": 2,
+                "ok": True,
+                "captcha": False,
+                "venue": venue,
+                "days": [{"date": "2026-12-28", "courts": {"1号场": [["18:00", "19:00"]]}}],
+            }
+
+        with (
+            patch.object(server, "_FTTY_SHUFFLE", lambda seq: None),
+            patch.object(server, "_scrape_available_slots", side_effect=fake_scrape),
+        ):
+            result = server.scrape_available_slots("xmty", 2)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(attempts, ["ftty-main", "ftty-acct-2", "ftty-acct-3"])
+        self.assertEqual(result["diagnostics"]["accountId"], "ftty-acct-3")
+        self.assertEqual(result["diagnostics"]["failoverCount"], 2)
+        self.assertNotIn("failoverStoppedReason", result["diagnostics"])
+        summary = server._ftty_accounts_summary()
+        by_id = {item["id"]: item for item in summary["accounts"]}
+        self.assertEqual(by_id["ftty-main"]["status"], "cooldown")
+        self.assertEqual(by_id["ftty-acct-2"]["status"], "cooldown")
+        self.assertEqual(by_id["ftty-acct-3"]["status"], "healthy")
+
+    def test_rotation_after_success_still_fails_over_past_two_transient_accounts(self) -> None:
+        """No-repeat rotation must not leave the healthy account unreachable.
+
+        After acct-3 succeeds, the next tick prefers other accounts first. If
+        those two fail quickly, failover must still reach acct-3 in-request
+        instead of stopping at transient_limit_reached and wiping availability.
+        """
+        self.write_accounts(
+            [
+                {"id": "ftty-main", "enabled": True},
+                {"id": "ftty-acct-2", "enabled": True},
+                {"id": "ftty-acct-3", "enabled": True},
+            ]
+        )
+        # Seed rotation memory as if acct-3 just won the previous venue tick.
+        server._mark_ftty_account_success("ftty-acct-3", venue="xmty")
+        with server._FTTY_ACCOUNT_LOCK:
+            server._FTTY_ROTATION_BAG[:] = ["ftty-main", "ftty-acct-2", "ftty-acct-3"]
+            server._FTTY_ROTATION_CYCLE_MEMBERS = {
+                "ftty-main",
+                "ftty-acct-2",
+                "ftty-acct-3",
+            }
+
+        attempts: list[str] = []
+
+        def two_bad_one_good(
+            venue, days, *, source_evidence, runtime=None, budget_seconds=135, account_id=None
+        ):
+            assert account_id is not None
+            attempts.append(account_id)
+            if account_id == "ftty-acct-3":
+                return {
+                    "schema_version": 2,
+                    "ok": True,
+                    "captcha": False,
+                    "venue": venue,
+                    "days": [],
+                }
+            return server._stop_with_error(error="schedule_timeout", venue=venue)
+
+        with (
+            patch.object(server, "_FTTY_SHUFFLE", lambda seq: None),
+            patch.object(server, "_scrape_available_slots", side_effect=two_bad_one_good),
+        ):
+            result = server.scrape_available_slots("hmg", 2)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(attempts[0], "ftty-main")
+        self.assertIn("ftty-acct-2", attempts)
+        self.assertEqual(attempts[-1], "ftty-acct-3")
+        self.assertEqual(result["diagnostics"]["accountId"], "ftty-acct-3")
+        self.assertGreaterEqual(result["diagnostics"]["failoverCount"], 2)
+        self.assertNotIn("failoverStoppedReason", result["diagnostics"])
+
     def test_consecutive_challenges_stop_failover_to_protect_remaining_accounts(self) -> None:
         self.write_accounts(
             [
