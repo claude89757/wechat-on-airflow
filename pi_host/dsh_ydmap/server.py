@@ -301,13 +301,21 @@ function visible(el) {
   return true;
 }
 // Slider is the ordinary product/date strip, not a verification challenge.
-const challengeText = /Access\s+Verification|slide\s+to\s+verify|访问\s*验证|安全\s*验证|人机\s*验证|验证码|滑动\s*验证/i.test(bodyText);
+// Bare 验证码 is the SMS OTP label on ydmap login pages. Matching it before the
+// login-surface check used to classify expired sessions as captcha; FTTY failover
+// then stops after two challenges and never tries a remaining healthy account
+// (suspected_ip_challenge → /inspect 503 → availability wipe). Keep WAF-specific
+// phrases and the visible waf-nc-mask as captcha on every page; only treat bare
+// 验证码 as a challenge when the page is not a login surface.
+const loginPath = /\/(?:user\/login|pages\/login\/login)(?:\/|$)/i.test(location.pathname || '');
+const loginHint = loginPath || /请先登录|您好，?请登录|登录后查看|请登录后再操作|手机短信验证登录|请选择快捷登录方式|sign in to continue/i.test(bodyText);
+const wafChallengeText = /Access\s+Verification|slide\s+to\s+verify|访问\s*验证|安全\s*验证|人机\s*验证|滑动\s*验证/i.test(bodyText);
+const challengeText = wafChallengeText || (!loginHint && /验证码/i.test(bodyText));
 const challengeMaskVisible = [...document.querySelectorAll('.waf-nc-mask')].some(visible);
 const captcha = challengeText || challengeMaskVisible;
-const loginPath = /\/(?:user\/login|pages\/login\/login)(?:\/|$)/i.test(location.pathname || '');
 const accessError = captcha ? 'captcha' :
   /访问的?频次过快|请求过于频繁|too many requests|rate limit/i.test(bodyText) ? 'rate_limited' :
-  (loginPath || /请先登录|您好，?请登录|登录后查看|请登录后再操作|手机短信验证登录|请选择快捷登录方式|sign in to continue/i.test(bodyText)) ? 'login_required' : null;
+  loginHint ? 'login_required' : null;
 function findByName(vm, name, seen) {
   if (!vm || seen.has(vm)) return null;
   seen.add(vm);

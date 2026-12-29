@@ -1858,6 +1858,40 @@ class PiFttyMultiAccountFailoverTest(unittest.TestCase):
         self.assertEqual(by_id["ftty-acct-2"]["status"], "cooldown")
         self.assertEqual(by_id["ftty-acct-3"]["status"], "healthy")
 
+    def test_two_expired_sms_logins_still_fail_over_to_healthy_third_account(self) -> None:
+        """SMS OTP pages must classify as login_required so the captcha stop does not fire."""
+        self.write_accounts(
+            [
+                {"id": "ftty-main", "enabled": True},
+                {"id": "ftty-acct-2", "enabled": True},
+                {"id": "ftty-acct-3", "enabled": True},
+            ]
+        )
+        attempts: list[str] = []
+
+        def fake_scrape(
+            venue, days, *, source_evidence, runtime=None, budget_seconds=135, account_id=None
+        ):
+            assert account_id is not None
+            attempts.append(account_id)
+            if account_id in {"ftty-main", "ftty-acct-2"}:
+                # Extractor outcome after the SMS-OTP vs WAF fix (not captcha=True).
+                return server._stop_with_error(error="login_required", venue=venue)
+            return {"schema_version": 2, "ok": True, "captcha": False, "venue": venue, "days": []}
+
+        with (
+            patch.object(server, "_FTTY_SHUFFLE", lambda seq: None),
+            patch.object(server, "_scrape_available_slots", side_effect=fake_scrape),
+        ):
+            result = server.scrape_available_slots("xmty", 2)
+        self.assertTrue(result["ok"])
+        self.assertEqual(attempts, ["ftty-main", "ftty-acct-2", "ftty-acct-3"])
+        self.assertEqual(result["diagnostics"]["accountId"], "ftty-acct-3")
+        self.assertIsNone(result["diagnostics"].get("failoverStoppedReason"))
+        self.assertEqual(
+            result["diagnostics"]["degradedAccounts"], ["ftty-main", "ftty-acct-2"]
+        )
+
     def test_structural_error_does_not_penalize_account_or_fail_over(self) -> None:
         self.write_accounts(
             [

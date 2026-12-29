@@ -113,7 +113,10 @@ globalThis.getComputedStyle = el => ({
   display: 'block', visibility: 'visible', opacity: '1', contentVisibility: 'visible', ...el.style,
 });
 globalThis.window = {};
-globalThis.location = {hostname: 'wxsports.ydmap.cn'};
+globalThis.location = {
+  hostname: 'wxsports.ydmap.cn',
+  pathname: input.pathname || '/booking/schedule',
+};
 globalThis.document = {
   readyState: 'complete',
   body: {innerText: input.body || ''},
@@ -258,6 +261,29 @@ class PiYdmapIdentityTest(unittest.TestCase):
                 data = self.extract(body=text)[0]
                 self.assertTrue(data["captcha"])
                 self.assertEqual(data["accessError"], "captcha")
+
+    def test_sms_login_otp_label_is_login_required_not_captcha(self) -> None:
+        """Expired FTTY sessions land on SMS login; bare 验证码 must not trip WAF stop."""
+        for body in (
+            "手机短信验证登录\n请输入验证码\n获取验证码",
+            "请输入验证码",
+            "获取验证码",
+        ):
+            with self.subTest(body=body):
+                data = self.extract(pathname="/user/login", body=body)[0]
+                self.assertFalse(data["captcha"])
+                self.assertFalse(data["challengeText"])
+                self.assertEqual(data["accessError"], "login_required")
+
+    def test_bare_otp_label_off_login_surface_is_still_captcha(self) -> None:
+        data = self.extract(pathname="/booking/schedule", body="请完成验证码")[0]
+        self.assertTrue(data["captcha"])
+        self.assertEqual(data["accessError"], "captcha")
+
+    def test_waf_mask_on_login_path_remains_captcha(self) -> None:
+        data = self.extract(pathname="/user/login", body="手机短信验证登录", mask="visible")[0]
+        self.assertTrue(data["captcha"])
+        self.assertEqual(data["accessError"], "captcha")
 
     def test_visible_waf_mask_is_a_challenge_even_without_text(self) -> None:
         data = self.extract(mask="visible")[0]
