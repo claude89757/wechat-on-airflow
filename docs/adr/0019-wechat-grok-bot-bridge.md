@@ -33,3 +33,11 @@ Google Drive inboxes use an OAuth user refresh token; service-account upload
 remains available for Shared Drives. Drive JSON is exposed to the
 `wechat-sender` service user through systemd `LoadCredential`. Outbound Google
 and Grok Bot HTTP uses the Pi proxy; loopback Appium and Sender stay direct.
+
+GPT video results return through authenticated `POST /v1/wechat/video-callback`
+instead of Drive polling. The bridge downloads the Drive file, sends it as a
+native WeChat album video, and deletes local and phone temp files. Per-user
+quota defaults to one free analysis; extra videos get a brief Chinese notice.
+Text-only chats without an active video session can be answered by the optional
+companion agent. Session titles, Drive filenames, and webhook metadata use
+`私聊-<用户名>` / `群聊-<用户名>` and `WECHAT_BRIDGE_GPT_PROJECT_NAME`.

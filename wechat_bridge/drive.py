@@ -21,7 +21,10 @@ from wechat_bridge.http import outbound_session
 LOGGER = logging.getLogger(__name__)
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
-DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
+DRIVE_SCOPE = f"{DRIVE_FILE_SCOPE} {DRIVE_READONLY_SCOPE}"
+DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
 AUTH_MODES = frozenset({"auto", "oauth", "service_account"})
 ALLOWED_TOKEN_URIS = frozenset(
     {
@@ -33,6 +36,12 @@ ALLOWED_TOKEN_URIS = frozenset(
 
 
 class DriveUploadError(RuntimeError):
+    def __init__(self, message: str, *, retryable: bool):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class DriveDownloadError(RuntimeError):
     def __init__(self, message: str, *, retryable: bool):
         super().__init__(message)
         self.retryable = retryable
@@ -202,9 +211,15 @@ class DriveClient:
             return self._service_account_token(credentials)
         raise DriveUploadError("drive_auth_mode_invalid", retryable=False)
 
-    def upload(self, local_path: Path, *, mime_type: str = "video/mp4") -> dict[str, str]:
+    def upload(
+        self,
+        local_path: Path,
+        *,
+        mime_type: str = "video/mp4",
+        remote_name: str | None = None,
+    ) -> dict[str, str]:
         token = self.access_token()
-        metadata = {"name": local_path.name, "parents": [self.folder_id]}
+        metadata = {"name": remote_name or local_path.name, "parents": [self.folder_id]}
         headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json; charset=UTF-8",
@@ -254,6 +269,77 @@ class DriveClient:
         LOGGER.info("uploaded video to Google Drive")
         return {"file_id": file_id, "web_view_link": link}
 
+    def download(
+        self,
+        file_id: str,
+        destination: Path,
+        *,
+        max_bytes: int,
+    ) -> Path:
+        cleaned_id = file_id.strip()
+        if not cleaned_id:
+            raise DriveDownloadError("drive_file_id_missing", retryable=False)
+        try:
+            token = self.access_token()
+        except DriveUploadError as exc:
+            raise DriveDownloadError(str(exc), retryable=exc.retryable) from exc
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            metadata = self.session.get(
+                f"{DRIVE_FILES_URL}/{cleaned_id}",
+                headers=headers,
+                params={"fields": "id,name,size,mimeType", "supportsAllDrives": "true"},
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise DriveDownloadError(type(exc).__name__, retryable=True) from exc
+        if metadata.status_code >= 500 or metadata.status_code == 429:
+            raise DriveDownloadError("drive_download_unavailable", retryable=True)
+        if metadata.status_code != 200:
+            raise DriveDownloadError("drive_download_rejected", retryable=False)
+        body = metadata.json()
+        if not isinstance(body, dict):
+            raise DriveDownloadError("drive_download_rejected", retryable=False)
+        declared = int(body.get("size") or 0)
+        if declared > max_bytes:
+            raise DriveDownloadError("drive_file_too_large", retryable=False)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            response = self.session.get(
+                f"{DRIVE_FILES_URL}/{cleaned_id}",
+                headers=headers,
+                params={"alt": "media", "supportsAllDrives": "true"},
+                timeout=max(self.timeout, 120.0),
+                stream=True,
+            )
+        except requests.RequestException as exc:
+            raise DriveDownloadError(type(exc).__name__, retryable=True) from exc
+        if response.status_code >= 500 or response.status_code == 429:
+            raise DriveDownloadError("drive_download_unavailable", retryable=True)
+        if response.status_code != 200:
+            raise DriveDownloadError("drive_download_rejected", retryable=False)
+        written = 0
+        try:
+            with destination.open("wb") as handle:
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise DriveDownloadError("drive_file_too_large", retryable=False)
+                    handle.write(chunk)
+        except DriveDownloadError:
+            destination.unlink(missing_ok=True)
+            raise
+        except OSError as exc:
+            destination.unlink(missing_ok=True)
+            raise DriveDownloadError("drive_download_write_failed", retryable=True) from exc
+        if written <= 0:
+            destination.unlink(missing_ok=True)
+            raise DriveDownloadError("drive_file_empty", retryable=False)
+        LOGGER.info("downloaded Drive video bytes=%s", written)
+        return destination
+
 
 def upload_with_retry(
     client: DriveClient,
@@ -261,11 +347,14 @@ def upload_with_retry(
     *,
     attempts: int,
     sleeper: Callable[[float], None] = time.sleep,
+    remote_name: str | None = None,
 ) -> dict[str, str]:
     delay = 1.0
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
         try:
+            if remote_name:
+                return client.upload(local_path, remote_name=remote_name)
             return client.upload(local_path)
         except DriveUploadError as exc:
             last_error = exc

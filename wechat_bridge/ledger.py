@@ -12,15 +12,28 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from wechat_bridge.naming import naming_metadata
+
 INBOUND_STATUSES = {
     "pending_pair",
     "pending_export",
     "pending_upload",
     "pending_webhook",
+    "pending_companion",
     "delivering",
     "delivered",
     "failed",
     "ignored",
+    "quota_blocked",
+}
+CALLBACK_STATUSES = {
+    "queued",
+    "downloading",
+    "sending",
+    "sent",
+    "not_submitted",
+    "submission_unknown",
+    "failed",
 }
 REPLY_STATUSES = {
     "queued",
@@ -78,8 +91,14 @@ def _row_value(row: dict[str, Any], key: str, default: Any = None) -> Any:
     return default if value is None else value
 
 
-def event_payload(row: dict[str, Any]) -> dict[str, Any]:
-    return {
+def event_payload(
+    row: dict[str, Any],
+    *,
+    gpt_project_name: str = "Zacks-on-Astra",
+) -> dict[str, Any]:
+    is_group = bool(_row_value(row, "is_group"))
+    task = _row_value(row, "paired_text") or row.get("text")
+    payload = {
         "event_id": row["event_id"],
         "chat_name": row["chat_name"],
         "sender": row["sender"],
@@ -90,10 +109,21 @@ def event_payload(row: dict[str, Any]) -> dict[str, Any]:
         "google_drive_file_id": row["google_drive_file_id"],
         "google_drive_web_view_link": row["google_drive_web_view_link"],
         "delivery_status": row["delivery_status"],
-        "is_group": bool(_row_value(row, "is_group")),
+        "is_group": is_group,
         "mentioned_bot": bool(_row_value(row, "mentioned_bot")),
         "paired_text": _row_value(row, "paired_text"),
     }
+    payload.update(
+        naming_metadata(
+            chat_name=str(row["chat_name"]),
+            sender=str(row["sender"]),
+            is_group=is_group,
+            event_id=str(row["event_id"]),
+            task=str(task) if task else None,
+            gpt_project_name=gpt_project_name,
+        )
+    )
+    return payload
 
 
 class BridgeLedger:
@@ -145,6 +175,61 @@ class BridgeLedger:
                 );
                 CREATE INDEX IF NOT EXISTS replies_status_idx
                     ON replies(status, next_attempt_at, created_at);
+                CREATE TABLE IF NOT EXISTS video_callbacks (
+                    idempotency_key TEXT PRIMARY KEY,
+                    payload_hash TEXT NOT NULL,
+                    receiver TEXT NOT NULL,
+                    file_id TEXT NOT NULL,
+                    caption TEXT,
+                    filename TEXT,
+                    status TEXT NOT NULL,
+                    local_file_path TEXT,
+                    remote_file_path TEXT,
+                    result_json TEXT,
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at TEXT,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS video_callbacks_status_idx
+                    ON video_callbacks(status, next_attempt_at, created_at);
+                CREATE TABLE IF NOT EXISTS user_video_quota (
+                    user_key TEXT PRIMARY KEY,
+                    free_limit INTEGER NOT NULL,
+                    free_used_count INTEGER NOT NULL DEFAULT 0,
+                    paid_credits INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS quota_events (
+                    event_id TEXT PRIMARY KEY,
+                    user_key TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS video_sessions (
+                    session_key TEXT PRIMARY KEY,
+                    chat_name TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    event_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS companion_state (
+                    chat_name TEXT PRIMARY KEY,
+                    last_reply_at TEXT,
+                    last_reply_text TEXT,
+                    hour_window_start TEXT,
+                    hour_count INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS chat_visual_snapshots (
+                    chat_name TEXT PRIMARY KEY,
+                    bubbles_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             self._ensure_inbound_columns(database)
@@ -538,3 +623,466 @@ class BridgeLedger:
                 database.execute("ROLLBACK")
                 raise
         return self.get_reply(idempotency_key)
+
+    def claim_video_callback(
+        self,
+        *,
+        idempotency_key: str,
+        payload_hash_value: str,
+        receiver: str,
+        file_id: str,
+        caption: str | None,
+        filename: str | None,
+    ) -> tuple[str, dict[str, Any]]:
+        now = utc_now()
+        with self.connection() as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                row = database.execute(
+                    "SELECT * FROM video_callbacks WHERE idempotency_key=?",
+                    (idempotency_key,),
+                ).fetchone()
+                if row:
+                    current = dict(row)
+                    if current["payload_hash"] != payload_hash_value:
+                        database.execute("COMMIT")
+                        return "conflict", current
+                    database.execute("COMMIT")
+                    return current["status"], current
+                database.execute(
+                    """
+                    INSERT INTO video_callbacks(
+                        idempotency_key, payload_hash, receiver, file_id, caption, filename,
+                        status, created_at, updated_at
+                    ) VALUES (?,?,?,?,?,?,'queued',?,?)
+                    """,
+                    (
+                        idempotency_key,
+                        payload_hash_value,
+                        receiver,
+                        file_id,
+                        caption,
+                        filename,
+                        now,
+                        now,
+                    ),
+                )
+                inserted = database.execute(
+                    "SELECT * FROM video_callbacks WHERE idempotency_key=?",
+                    (idempotency_key,),
+                ).fetchone()
+                database.execute("COMMIT")
+                return "queued", dict(inserted)
+            except BaseException:
+                database.execute("ROLLBACK")
+                raise
+
+    def get_video_callback(self, idempotency_key: str) -> dict[str, Any] | None:
+        with self.connection() as database:
+            row = database.execute(
+                "SELECT * FROM video_callbacks WHERE idempotency_key=?",
+                (idempotency_key,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def due_video_callbacks(self, *, limit: int = 3) -> list[dict[str, Any]]:
+        now = utc_now()
+        with self.connection() as database:
+            rows = database.execute(
+                """
+                SELECT * FROM video_callbacks
+                WHERE status IN ('queued', 'not_submitted')
+                  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                ORDER BY created_at
+                LIMIT ?
+                """,
+                (now, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_video_callback(
+        self,
+        idempotency_key: str,
+        status: str,
+        *,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+        retry_at: str | None = None,
+        local_file_path: str | None = None,
+        remote_file_path: str | None = None,
+    ) -> dict[str, Any]:
+        if status not in CALLBACK_STATUSES:
+            raise ValueError("invalid callback status")
+        with self.connection() as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                row = database.execute(
+                    "SELECT status FROM video_callbacks WHERE idempotency_key=?",
+                    (idempotency_key,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(idempotency_key)
+                current = row["status"]
+                if current in {"sent", "submission_unknown", "failed"} and status != current:
+                    database.execute("COMMIT")
+                    stored = self.get_video_callback(idempotency_key)
+                    assert stored is not None
+                    return stored
+                database.execute(
+                    """
+                    UPDATE video_callbacks
+                    SET status=?, result_json=?, last_error=?, next_attempt_at=?,
+                        local_file_path=COALESCE(?, local_file_path),
+                        remote_file_path=COALESCE(?, remote_file_path),
+                        attempt_count=attempt_count+1, updated_at=?
+                    WHERE idempotency_key=?
+                    """,
+                    (
+                        status,
+                        json.dumps(result, ensure_ascii=False) if result is not None else None,
+                        error,
+                        retry_at,
+                        local_file_path,
+                        remote_file_path,
+                        utc_now(),
+                        idempotency_key,
+                    ),
+                )
+                database.execute("COMMIT")
+            except BaseException:
+                database.execute("ROLLBACK")
+                raise
+        stored = self.get_video_callback(idempotency_key)
+        assert stored is not None
+        return stored
+
+    def recover_interrupted_callbacks(self) -> int:
+        with self.connection() as database:
+            changed = database.execute(
+                """
+                UPDATE video_callbacks
+                SET status='submission_unknown', last_error='interrupted_dispatch',
+                    updated_at=?
+                WHERE status IN ('downloading', 'sending')
+                """,
+                (utc_now(),),
+            ).rowcount
+        return int(changed or 0)
+
+    def get_user_quota(self, user_key: str, *, free_limit: int) -> dict[str, Any]:
+        now = utc_now()
+        with self.connection() as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                row = database.execute(
+                    "SELECT * FROM user_video_quota WHERE user_key=?",
+                    (user_key,),
+                ).fetchone()
+                if row is None:
+                    database.execute(
+                        """
+                        INSERT INTO user_video_quota(
+                            user_key, free_limit, free_used_count, paid_credits, created_at, updated_at
+                        ) VALUES (?,?,0,0,?,?)
+                        """,
+                        (user_key, free_limit, now, now),
+                    )
+                    row = database.execute(
+                        "SELECT * FROM user_video_quota WHERE user_key=?",
+                        (user_key,),
+                    ).fetchone()
+                database.execute("COMMIT")
+            except BaseException:
+                database.execute("ROLLBACK")
+                raise
+        assert row is not None
+        return dict(row)
+
+    def consume_user_quota(
+        self,
+        user_key: str,
+        event_id: str,
+        *,
+        free_limit: int,
+    ) -> tuple[str, dict[str, Any], str]:
+        now = utc_now()
+        with self.connection() as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                existing = database.execute(
+                    "SELECT * FROM quota_events WHERE event_id=?",
+                    (event_id,),
+                ).fetchone()
+                row = database.execute(
+                    "SELECT * FROM user_video_quota WHERE user_key=?",
+                    (user_key,),
+                ).fetchone()
+                if row is None:
+                    database.execute(
+                        """
+                        INSERT INTO user_video_quota(
+                            user_key, free_limit, free_used_count, paid_credits, created_at, updated_at
+                        ) VALUES (?,?,0,0,?,?)
+                        """,
+                        (user_key, free_limit, now, now),
+                    )
+                    row = database.execute(
+                        "SELECT * FROM user_video_quota WHERE user_key=?",
+                        (user_key,),
+                    ).fetchone()
+                assert row is not None
+                current = dict(row)
+                if existing:
+                    database.execute("COMMIT")
+                    return "replayed", current, str(existing["source"])
+                free_used = int(current["free_used_count"])
+                paid = int(current["paid_credits"])
+                limit = int(current["free_limit"] or free_limit)
+                source = ""
+                if free_used < limit:
+                    source = "free"
+                    database.execute(
+                        """
+                        UPDATE user_video_quota
+                        SET free_used_count=free_used_count+1, updated_at=?
+                        WHERE user_key=?
+                        """,
+                        (now, user_key),
+                    )
+                elif paid > 0:
+                    source = "paid"
+                    database.execute(
+                        """
+                        UPDATE user_video_quota
+                        SET paid_credits=paid_credits-1, updated_at=?
+                        WHERE user_key=?
+                        """,
+                        (now, user_key),
+                    )
+                else:
+                    database.execute("COMMIT")
+                    return "exhausted", current, "exhausted"
+                database.execute(
+                    """
+                    INSERT INTO quota_events(event_id, user_key, source, created_at)
+                    VALUES (?,?,?,?)
+                    """,
+                    (event_id, user_key, source, now),
+                )
+                updated = database.execute(
+                    "SELECT * FROM user_video_quota WHERE user_key=?",
+                    (user_key,),
+                ).fetchone()
+                database.execute("COMMIT")
+                assert updated is not None
+                return "consumed", dict(updated), source
+            except BaseException:
+                database.execute("ROLLBACK")
+                raise
+
+    def grant_paid_credits(
+        self,
+        user_key: str,
+        credits: int,
+        *,
+        free_limit: int,
+        reason: str,
+    ) -> dict[str, Any]:
+        _ = reason
+        self.get_user_quota(user_key, free_limit=free_limit)
+        now = utc_now()
+        with self.connection() as database:
+            database.execute(
+                """
+                UPDATE user_video_quota
+                SET paid_credits=paid_credits+?, updated_at=?
+                WHERE user_key=?
+                """,
+                (max(int(credits), 0), now, user_key),
+            )
+        return self.get_user_quota(user_key, free_limit=free_limit)
+
+    def reset_user_quota(self, user_key: str, *, free_limit: int) -> dict[str, Any]:
+        now = utc_now()
+        with self.connection() as database:
+            database.execute(
+                """
+                INSERT INTO user_video_quota(
+                    user_key, free_limit, free_used_count, paid_credits, created_at, updated_at
+                ) VALUES (?,?,0,0,?,?)
+                ON CONFLICT(user_key) DO UPDATE SET
+                    free_limit=excluded.free_limit,
+                    free_used_count=0,
+                    paid_credits=0,
+                    updated_at=excluded.updated_at
+                """,
+                (user_key, free_limit, now, now),
+            )
+        return self.get_user_quota(user_key, free_limit=free_limit)
+
+    def open_video_session(
+        self,
+        *,
+        chat_name: str,
+        sender: str,
+        event_id: str,
+        ttl_seconds: int,
+    ) -> None:
+        now = datetime.now(UTC)
+        expires = (now + timedelta(seconds=max(ttl_seconds, 60))).replace(microsecond=0)
+        stamp = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        session_key = f"{chat_name}\0{sender}"
+        with self.connection() as database:
+            database.execute(
+                """
+                INSERT INTO video_sessions(
+                    session_key, chat_name, sender, event_id, status, expires_at, created_at, updated_at
+                ) VALUES (?,?,?,?, 'active', ?, ?, ?)
+                ON CONFLICT(session_key) DO UPDATE SET
+                    event_id=excluded.event_id,
+                    status='active',
+                    expires_at=excluded.expires_at,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    session_key,
+                    chat_name,
+                    sender,
+                    event_id,
+                    expires.isoformat().replace("+00:00", "Z"),
+                    stamp,
+                    stamp,
+                ),
+            )
+
+    def has_active_video_session(self, *, chat_name: str, sender: str) -> bool:
+        session_key = f"{chat_name}\0{sender}"
+        now = utc_now()
+        with self.connection() as database:
+            row = database.execute(
+                """
+                SELECT status, expires_at FROM video_sessions
+                WHERE session_key=?
+                """,
+                (session_key,),
+            ).fetchone()
+        if row is None:
+            return False
+        return str(row["status"]) == "active" and str(row["expires_at"]) > now
+
+    def close_video_sessions_for_chat(self, chat_name: str) -> None:
+        with self.connection() as database:
+            database.execute(
+                """
+                UPDATE video_sessions
+                SET status='closed', updated_at=?
+                WHERE chat_name=? AND status='active'
+                """,
+                (utc_now(), chat_name),
+            )
+
+    def companion_allowed(
+        self,
+        chat_name: str,
+        *,
+        cooldown_seconds: int,
+        hourly_limit: int,
+    ) -> bool:
+        now = datetime.now(UTC)
+        with self.connection() as database:
+            row = database.execute(
+                "SELECT * FROM companion_state WHERE chat_name=?",
+                (chat_name,),
+            ).fetchone()
+        if row is None:
+            return True
+        last_reply_at = str(row["last_reply_at"] or "")
+        if last_reply_at:
+            try:
+                last = datetime.fromisoformat(last_reply_at.replace("Z", "+00:00"))
+            except ValueError:
+                last = None
+            if last is not None and (now - last).total_seconds() < cooldown_seconds:
+                return False
+        window_start = str(row["hour_window_start"] or "")
+        hour_count = int(row["hour_count"] or 0)
+        if window_start:
+            try:
+                started = datetime.fromisoformat(window_start.replace("Z", "+00:00"))
+            except ValueError:
+                started = now
+            if (now - started).total_seconds() < 3600 and hour_count >= hourly_limit:
+                return False
+        return True
+
+    def record_companion_reply(self, chat_name: str, text: str) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        stamp = now.isoformat().replace("+00:00", "Z")
+        with self.connection() as database:
+            row = database.execute(
+                "SELECT * FROM companion_state WHERE chat_name=?",
+                (chat_name,),
+            ).fetchone()
+            hour_count = 1
+            window_start = stamp
+            if row is not None:
+                previous_start = str(row["hour_window_start"] or "")
+                try:
+                    started = datetime.fromisoformat(previous_start.replace("Z", "+00:00"))
+                except ValueError:
+                    started = now
+                if (now - started).total_seconds() < 3600:
+                    hour_count = int(row["hour_count"] or 0) + 1
+                    window_start = previous_start or stamp
+            database.execute(
+                """
+                INSERT INTO companion_state(
+                    chat_name, last_reply_at, last_reply_text, hour_window_start, hour_count
+                ) VALUES (?,?,?,?,?)
+                ON CONFLICT(chat_name) DO UPDATE SET
+                    last_reply_at=excluded.last_reply_at,
+                    last_reply_text=excluded.last_reply_text,
+                    hour_window_start=excluded.hour_window_start,
+                    hour_count=excluded.hour_count
+                """,
+                (chat_name, stamp, text, window_start, hour_count),
+            )
+
+    def last_companion_reply(self, chat_name: str) -> str:
+        with self.connection() as database:
+            row = database.execute(
+                "SELECT last_reply_text FROM companion_state WHERE chat_name=?",
+                (chat_name,),
+            ).fetchone()
+        if row is None:
+            return ""
+        return str(row["last_reply_text"] or "")
+
+    def get_visual_snapshot(self, chat_name: str) -> list[dict[str, Any]]:
+        with self.connection() as database:
+            row = database.execute(
+                "SELECT bubbles_json FROM chat_visual_snapshots WHERE chat_name=?",
+                (chat_name,),
+            ).fetchone()
+        if row is None:
+            return []
+        try:
+            payload = json.loads(row["bubbles_json"])
+        except (TypeError, json.JSONDecodeError):
+            return []
+        if not isinstance(payload, list):
+            return []
+        return [item for item in payload if isinstance(item, dict)]
+
+    def set_visual_snapshot(self, chat_name: str, bubbles: list[dict[str, Any]]) -> None:
+        with self.connection() as database:
+            database.execute(
+                """
+                INSERT INTO chat_visual_snapshots(chat_name, bubbles_json, updated_at)
+                VALUES (?,?,?)
+                ON CONFLICT(chat_name) DO UPDATE SET
+                    bubbles_json=excluded.bubbles_json,
+                    updated_at=excluded.updated_at
+                """,
+                (chat_name, json.dumps(bubbles, ensure_ascii=False), utc_now()),
+            )

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 
 from wechat_bridge.adb import AdbError, adb_ok
 from wechat_bridge.ledger import BridgeLedger, build_event_id, utc_now, video_export_retry_at
@@ -25,6 +26,8 @@ from wechat_bridge.notifications import (
     classify_message_type,
     parse_wechat_notifications,
 )
+from wechat_bridge.outbound import QUOTA_EXHAUSTED_REPLY, VIDEO_RECEIVED_ACK, brief_reply
+from wechat_bridge.quota import QuotaService, normalize_user_key
 from wechat_bridge.settings import BridgeSettings
 from wechat_bridge.video_export import export_video
 from wechat_bridge.visual_chat import (
@@ -62,6 +65,10 @@ class IncomingMessage:
     is_group: bool = False
     mentioned_bot: bool = False
     paired_text: str = ""
+    left: int = 0
+    top: int = 0
+    right: int = 0
+    bottom: int = 0
 
 
 class ChatSurface(Protocol):
@@ -564,6 +571,10 @@ def parse_chat_page_source(
                 fingerprint=f"ui:{bounds}:{text}",
                 outgoing=outgoing,
                 is_group=is_group,
+                left=_bounds_value(bounds, 0),
+                top=_bounds_value(bounds, 1),
+                right=_bounds_value(bounds, 2),
+                bottom=_bounds_value(bounds, 3),
             )
         )
     return messages[-8:]
@@ -640,6 +651,10 @@ def visual_bubbles_to_messages(
                     f"{bubble.right},{bubble.bottom}:{bubble.text[:80]}"
                 ),
                 is_group=is_group,
+                left=bubble.left,
+                top=bubble.top,
+                right=bubble.right,
+                bottom=bubble.bottom,
             )
         )
     return messages[-8:]
@@ -654,6 +669,8 @@ class InboundReader:
         notification_surface: ChatSurface | None = None,
         chat_surface_factory: Callable[[], ChatSurface] | None = None,
         clock: Callable[[], datetime] | None = None,
+        quota: QuotaService | None = None,
+        reply_enqueue: Callable[..., Any] | None = None,
     ):
         self.settings = settings
         self.ledger = ledger
@@ -662,6 +679,8 @@ class InboundReader:
         )
         self.chat_surface_factory = chat_surface_factory
         self.clock = clock or (lambda: datetime.now(UTC))
+        self.quota = quota
+        self.reply_enqueue = reply_enqueue
 
     def sweep(self, *, deadline: float) -> list[str]:
         recorded: list[str] = []
@@ -740,10 +759,17 @@ class InboundReader:
 
     def _persist(self, messages: list[IncomingMessage]) -> list[str]:
         recorded: list[str] = []
+        skipped = self._scroll_shift_duplicates(messages)
+        visual_seen: dict[str, list[IncomingMessage]] = {}
         for item in messages:
             prepared = self._prepare_inbound(item)
             if prepared is None:
                 continue
+            if id(item) in skipped or id(prepared) in skipped:
+                visual_seen.setdefault(prepared.chat_name, []).append(prepared)
+                continue
+            if _is_visual_message(prepared):
+                visual_seen.setdefault(prepared.chat_name, []).append(prepared)
             event_id = build_event_id(
                 chat_name=prepared.chat_name,
                 sender=prepared.sender,
@@ -771,11 +797,27 @@ class InboundReader:
             if outcome == "duplicate":
                 continue
             recorded.append(event_id)
+            self._after_recorded(prepared, event_id, status)
             LOGGER.info(
                 "recorded inbound event type=%s chat=%s group=%s",
                 prepared.message_type,
                 prepared.chat_name,
                 prepared.is_group,
+            )
+        for chat_name, bubbles in visual_seen.items():
+            self.ledger.set_visual_snapshot(
+                chat_name,
+                [
+                    {
+                        "text": bubble.text,
+                        "message_type": bubble.message_type,
+                        "left": bubble.left,
+                        "right": bubble.right,
+                        "top": bubble.top,
+                        "bottom": bubble.bottom,
+                    }
+                    for bubble in bubbles
+                ],
             )
         return recorded
 
@@ -830,6 +872,84 @@ class InboundReader:
             return "pending_pair"
         return "pending_export"
 
+    def _after_recorded(self, item: IncomingMessage, event_id: str, status: str) -> None:
+        if item.message_type != "video" or status != "pending_export":
+            return
+        row = self.ledger.get_inbound(event_id)
+        if row is None:
+            return
+        self._admit_video(row)
+
+    def _admit_video(self, row: dict) -> bool:
+        if self.quota is None:
+            self.ledger.open_video_session(
+                chat_name=str(row["chat_name"]),
+                sender=str(row["sender"]),
+                event_id=str(row["event_id"]),
+                ttl_seconds=self.settings.video_session_ttl_seconds,
+            )
+            return True
+        user_key = normalize_user_key(
+            chat_name=str(row["chat_name"]),
+            sender=str(row["sender"]),
+            is_group=bool(row.get("is_group")),
+        )
+        result = self.quota.consume(user_key, str(row["event_id"]))
+        if not result.allowed:
+            self.ledger.update_inbound(
+                row["event_id"],
+                delivery_status="quota_blocked",
+                last_error="quota_exhausted",
+            )
+            self._enqueue_notice(
+                receiver=str(row["chat_name"]),
+                text=QUOTA_EXHAUSTED_REPLY,
+                idempotency_key=f"quota:{row['event_id']}",
+            )
+            LOGGER.info("blocked video after quota exhaustion chat=%s", row.get("chat_name"))
+            return False
+        self.ledger.open_video_session(
+            chat_name=str(row["chat_name"]),
+            sender=str(row["sender"]),
+            event_id=str(row["event_id"]),
+            ttl_seconds=self.settings.video_session_ttl_seconds,
+        )
+        if not result.replayed:
+            self._enqueue_notice(
+                receiver=str(row["chat_name"]),
+                text=VIDEO_RECEIVED_ACK,
+                idempotency_key=f"video-ack:{row['event_id']}",
+            )
+        return True
+
+    def _enqueue_notice(self, *, receiver: str, text: str, idempotency_key: str) -> None:
+        if self.reply_enqueue is None:
+            return
+        self.reply_enqueue(
+            receiver=receiver,
+            messages=[brief_reply(text)],
+            device_name=self.settings.device_name,
+            idempotency_key=idempotency_key,
+        )
+
+    def _scroll_shift_duplicates(self, messages: list[IncomingMessage]) -> set[int]:
+        skipped: set[int] = set()
+        by_chat: dict[str, list[IncomingMessage]] = {}
+        for item in messages:
+            if not _is_visual_message(item) or item.message_type != "text":
+                continue
+            by_chat.setdefault(item.chat_name, []).append(item)
+        for chat_name, bubbles in by_chat.items():
+            previous = self.ledger.get_visual_snapshot(chat_name)
+            unmatched_previous = list(previous)
+            for bubble in sorted(bubbles, key=lambda item: (item.top, item.left)):
+                match_index = _match_shifted_bubble(bubble, unmatched_previous)
+                if match_index is None:
+                    continue
+                unmatched_previous.pop(match_index)
+                skipped.add(id(bubble))
+        return skipped
+
     def pair_group_videos(self) -> list[str]:
         paired: list[str] = []
         window = self.settings.group_video_pair_window_seconds
@@ -851,6 +971,9 @@ class InboundReader:
                 mention["event_id"],
                 paired_event_id=video["event_id"],
             )
+            if not self._admit_video(video):
+                paired.append(video["event_id"])
+                continue
             paired.append(video["event_id"])
             LOGGER.info(
                 "paired group video chat=%s sender=%s",
@@ -969,6 +1092,36 @@ class InboundReader:
             row.get("chat_name"),
             next_status,
         )
+
+
+_BOUNDS_PATTERN = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+_X_SHIFT_TOLERANCE = 36
+
+
+def _bounds_value(bounds: str, index: int) -> int:
+    match = _BOUNDS_PATTERN.search(bounds or "")
+    if match is None:
+        return 0
+    return int(match.group(index + 1))
+
+
+def _match_shifted_bubble(
+    bubble: IncomingMessage,
+    previous: list[dict],
+) -> int | None:
+    for index, item in enumerate(previous):
+        if str(item.get("message_type") or "text") != bubble.message_type:
+            continue
+        if str(item.get("text") or "") != bubble.text:
+            continue
+        left = int(item.get("left") or 0)
+        right = int(item.get("right") or 0)
+        if abs(left - bubble.left) > _X_SHIFT_TOLERANCE:
+            continue
+        if abs(right - bubble.right) > _X_SHIFT_TOLERANCE:
+            continue
+        return index
+    return None
 
 
 def _message_text_key(item: IncomingMessage) -> tuple[str, str, str, str]:

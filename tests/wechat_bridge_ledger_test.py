@@ -92,6 +92,13 @@ def test_duplicate_inbound_event_is_recorded_once(tmp_path):
         "is_group",
         "mentioned_bot",
         "paired_text",
+        "naming_prefix",
+        "session_title",
+        "task_label",
+        "drive_filename",
+        "group_name",
+        "gpt_session_group",
+        "gpt_project_name",
     }
     assert payload["message_type"] == "text"
     assert payload["google_drive_file_id"] is None
