@@ -18,6 +18,7 @@ Environment=WECHAT_BRIDGE_HOST=127.0.0.1
 Environment=WECHAT_BRIDGE_PORT=7002
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
+Environment=OMP_THREAD_LIMIT=1
 LoadCredential=google-drive.json:/etc/wechat-bridge/google-drive.json
 StateDirectory=wechat-bridge
 StateDirectoryMode=0700

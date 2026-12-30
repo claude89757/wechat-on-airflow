@@ -20,7 +20,11 @@ not change tennis-court availability alerts, `POST /v1/wechat/send`, or
 4. Takes the shared phone lock only for a short sweep. If the Sender or another
    worker owns `/run/wechat-device/device-<serial>.lock`, the sweep is skipped.
 5. Exports inbound videos over ADB from configurable Huawei WeChat media paths,
-   uploads them to Google Drive, and POSTs each event to Grok Bot.
+   uploads them to Google Drive, and POSTs each event to Grok Bot. When WeChat
+   exposes an empty accessibility tree, the reader OCRs the chat viewport with
+   `OMP_THREAD_LIMIT=1`, keeps left-side bubbles as separate events, and treats
+   a message as video only from a duration badge, `[视频]`, or a left-side media
+   thumbnail.
 6. Accepts authenticated generic text replies and sends them through the
    existing Sender with caller-supplied idempotency keys.
 
