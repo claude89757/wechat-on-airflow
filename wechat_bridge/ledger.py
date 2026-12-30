@@ -26,6 +26,7 @@ INBOUND_STATUSES = {
     "failed",
     "ignored",
     "quota_blocked",
+    "superseded",
 }
 CALLBACK_STATUSES = {
     "queued",
@@ -57,6 +58,63 @@ ACTIVE_TASK_LEASE_STATES = ("awaiting_option", "processing")
 
 def utc_now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def parse_received_at(value: str) -> datetime | None:
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        stamp = int(raw)
+        if stamp > 10**12:
+            stamp = stamp / 1000
+        return datetime.fromtimestamp(stamp, UTC)
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def received_at_sort_key(value: str) -> tuple[int, float, str]:
+    parsed = parse_received_at(value)
+    if parsed is None:
+        return (1, 0.0, value)
+    return (0, parsed.timestamp(), value)
+
+
+def received_at_strictly_before(left: str, right: str) -> bool:
+    left_parsed = parse_received_at(left)
+    right_parsed = parse_received_at(right)
+    if left_parsed is not None and right_parsed is not None:
+        return left_parsed < right_parsed
+    return (left or "") < (right or "")
+
+
+def coalesce_pending_text_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    ordered = sorted(
+        rows,
+        key=lambda row: (
+            received_at_sort_key(str(row.get("received_at") or "")),
+            str(row.get("created_at") or ""),
+            int(row.get("inbound_rowid") or 0),
+            str(row.get("event_id") or ""),
+        ),
+    )
+    lines: list[str] = []
+    seen: set[str] = set()
+    for row in ordered:
+        text = str(row.get("text") or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        lines.append(text)
+    combined = dict(ordered[0])
+    combined["text"] = "\n".join(lines)
+    combined["received_at"] = ordered[-1]["received_at"]
+    return combined
 
 
 def video_export_backoff_seconds(attempt_count: int) -> int:
@@ -396,12 +454,88 @@ class BridgeLedger:
                 WHERE chat_name=? AND sender=? AND is_group=1
                   AND message_type='text' AND mentioned_bot=1
                   AND (paired_event_id IS NULL OR paired_event_id='')
-                  AND delivery_status NOT IN ('ignored', 'failed')
+                  AND delivery_status NOT IN ('ignored', 'failed', 'superseded')
                 ORDER BY created_at
                 """,
                 (chat_name, sender),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def pending_inbound_texts(
+        self,
+        *,
+        chat_name: str | None = None,
+        sender: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = [
+            "message_type='text'",
+            "delivery_status='pending_webhook'",
+            "(next_attempt_at IS NULL OR next_attempt_at <= ?)",
+        ]
+        params: list[Any] = [utc_now()]
+        if chat_name is not None:
+            clauses.append("chat_name=?")
+            params.append(chat_name)
+        if sender is not None:
+            clauses.append("sender=?")
+            params.append(sender)
+        with self.connection() as database:
+            rows = database.execute(
+                f"""
+                SELECT rowid AS inbound_rowid, * FROM inbound_events
+                WHERE {" AND ".join(clauses)}
+                """,
+                params,
+            ).fetchall()
+        pending = [dict(row) for row in rows]
+        pending.sort(
+            key=lambda row: (
+                received_at_sort_key(str(row.get("received_at") or "")),
+                str(row.get("created_at") or ""),
+                int(row.get("inbound_rowid") or 0),
+                str(row.get("event_id") or ""),
+            )
+        )
+        return pending
+
+    def mark_inbound_events(
+        self,
+        event_ids: list[str],
+        *,
+        delivery_status: str,
+        last_error: str | None = None,
+        next_attempt_at: str | None = None,
+        attempt_count: int | None = None,
+    ) -> None:
+        for event_id in event_ids:
+            fields: dict[str, Any] = {
+                "delivery_status": delivery_status,
+                "last_error": last_error,
+            }
+            if next_attempt_at is not None or delivery_status != "pending_webhook":
+                fields["next_attempt_at"] = next_attempt_at
+            if attempt_count is not None:
+                fields["attempt_count"] = attempt_count
+            self.update_inbound(event_id, **fields)
+
+    def supersede_pending_texts_before(
+        self,
+        *,
+        chat_name: str,
+        sender: str,
+        received_at: str,
+    ) -> list[str]:
+        superseded: list[str] = []
+        for row in self.pending_inbound_texts(chat_name=chat_name, sender=sender):
+            if not received_at_strictly_before(str(row.get("received_at") or ""), received_at):
+                continue
+            self.update_inbound(
+                str(row["event_id"]),
+                delivery_status="superseded",
+                last_error="stale_before_video",
+            )
+            superseded.append(str(row["event_id"]))
+        return superseded
 
     def due_inbound(self, statuses: tuple[str, ...], *, limit: int = 10) -> list[dict[str, Any]]:
         placeholders = ",".join("?" for _ in statuses)
@@ -993,20 +1127,26 @@ class BridgeLedger:
                 ),
             )
 
-    def has_active_video_session(self, *, chat_name: str, sender: str) -> bool:
+    def get_active_video_session(self, *, chat_name: str, sender: str) -> dict[str, Any] | None:
         session_key = f"{chat_name}\0{sender}"
         now = utc_now()
         with self.connection() as database:
             row = database.execute(
                 """
-                SELECT status, expires_at FROM video_sessions
+                SELECT * FROM video_sessions
                 WHERE session_key=?
                 """,
                 (session_key,),
             ).fetchone()
         if row is None:
-            return False
-        return str(row["status"]) == "active" and str(row["expires_at"]) > now
+            return None
+        current = dict(row)
+        if str(current["status"]) != "active" or str(current["expires_at"]) <= now:
+            return None
+        return current
+
+    def has_active_video_session(self, *, chat_name: str, sender: str) -> bool:
+        return self.get_active_video_session(chat_name=chat_name, sender=sender) is not None
 
     def close_video_sessions_for_chat(self, chat_name: str) -> None:
         with self.connection() as database:

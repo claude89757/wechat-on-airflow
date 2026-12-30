@@ -101,9 +101,12 @@ When 售前客服 replies are enabled (default) and there is no active task leas
 - Replies default to one short Chinese sentence and are clipped to at most two sentences / 80 characters, with URLs and lists stripped.
 - The current desk is stateless: each request sends only the latest user message. Rate-limit and echo state are keyed by `private:<chat>` for a private user and `group:<group name>` for a group. Private users never share state, groups never share state with each other, and a group never shares state with a private chat.
 - Per-context cooldown is 20 seconds and the hourly cap is 8. Rate-limited text is marked delivered without a webhook.
+- Pending texts for the same `(chat_name, sender)` are coalesced into one chronological turn before 售前客服 or webhook delivery. Identical lines are kept once, and every coalesced row is marked `delivered` after that single turn.
 - Live Pi on 2026-12-30: 售前客服 enabled, API key unset, so fallback copy is what users currently receive.
 
 If a task lease is active (`awaiting_option` or `processing`, unexpired, turns remaining), 售前客服 is skipped and the text is posted to the Grok Bot webhook so GPT can continue the analysis thread. After `completed` or `expired`, later text returns to 售前客服 / quota. A legacy `video_sessions` row without a task lease still keeps the previous webhook routing.
+
+When a video is admitted and a task lease is issued, pending texts for that chat and sender whose `received_at` is strictly earlier than the video are marked `superseded` and never forwarded. Texts from the same sweep or at/after the video timestamp still attach to the new task.
 
 ### 2.3 Branch B: video message
 

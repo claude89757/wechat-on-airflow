@@ -39,6 +39,11 @@ and operational changes.
 
 ### Fixed
 
+- WeChat bridge now coalesces pending text bursts for the same chat and sender
+  into one 售前客服 or webhook turn, supersedes leftover texts from before a
+  newly admitted video so they cannot consume the new task's turns, and keeps
+  the 售前客服 prompt on short casual WeChat wording instead of call-center
+  openings.
 - WeChat bridge OCR now recovers isolated incoming white text bubbles that
   full-viewport Tesseract misses, using a capped and cached per-bubble fallback,
   and keeps distinct visual bubbles that share the same text.
