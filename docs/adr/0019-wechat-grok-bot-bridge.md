@@ -23,3 +23,11 @@ quarantined and are not blindly replayed.
 
 The bridge binds to loopback by default. Publishing it is an operator decision
 and does not change the public Sender contract.
+
+Production install is isolated from the live Sender checkout. Each commit is
+extracted to `/opt/wechat-bridge-releases/<commit>` and activated through
+`/opt/wechat-bridge/current`, with a dedicated Python 3.11+ virtualenv. Personal
+Google Drive inboxes use an OAuth user refresh token; service-account upload
+remains available for Shared Drives. Drive JSON is exposed to the
+`wechat-sender` service user through systemd `LoadCredential`. Outbound Google
+and Grok Bot HTTP uses the Pi proxy; loopback Appium and Sender stay direct.

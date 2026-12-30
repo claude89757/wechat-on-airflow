@@ -1248,6 +1248,9 @@ active_services:
       - wechat_bridge/reader.py
       - wechat_bridge/ledger.py
       - wechat_bridge/replies.py
+      - wechat_bridge/drive.py
+      - wechat_bridge/http.py
+      - wechat_bridge/requirements.txt
       - deploy/systemd/wechat-bridge.service
       - scripts/install_wechat_bridge.sh
     runtime_owner: android_device_host

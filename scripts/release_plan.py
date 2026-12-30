@@ -89,7 +89,10 @@ SENDER_RUNTIME_PREFIXES = (
 )
 PI_YDMAP_RUNTIME_EXACT = {"deploy/systemd/dsh-ydmap-scraper.service"}
 PI_YDMAP_RUNTIME_PREFIXES = ("pi_host/dsh_ydmap/",)
-WECHAT_BRIDGE_EXACT = {"deploy/systemd/wechat-bridge.service"}
+WECHAT_BRIDGE_EXACT = {
+    "deploy/systemd/wechat-bridge.service",
+    "scripts/install_wechat_bridge.sh",
+}
 WECHAT_BRIDGE_PREFIXES = ("wechat_bridge/",)
 IOS_CI_PREFIXES = ("ios/", ".github/workflows/ios-")
 CONTROL_EXACT = {

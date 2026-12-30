@@ -3,7 +3,8 @@
 This runbook installs the optional personal-WeChat bridge on the Raspberry Pi
 that already hosts the Huawei Android phone and `wechat-sender.service`. It does
 not change tennis-court availability alerts, `POST /v1/wechat/send`, or
-`POST /internal/wechat-enqueue`.
+`POST /internal/wechat-enqueue`. The live Sender checkout
+`/opt/wechat-on-airflow` stays untouched.
 
 ## What the service does
 
@@ -16,9 +17,66 @@ not change tennis-court availability alerts, `POST /v1/wechat/send`, or
 5. Accepts authenticated generic text replies and sends them through the
    existing Sender with caller-supplied idempotency keys.
 
+## Isolated install on the Raspberry Pi
+
+The Pi currently provides CPython 3.11. Keep the repository Python 3.12
+contract unchanged. Install the bridge into a dedicated release tree and
+virtualenv, the same way `wechat-sender` uses `/opt/wechat-sender-venv`.
+
+Default locations:
+
+| Path | Purpose |
+| --- | --- |
+| `/opt/wechat-bridge-releases/<commit>` | Exact extracted commit |
+| `/opt/wechat-bridge/current` | Symlink to the active release |
+| `/opt/wechat-bridge-venv` | Standalone Python 3.11+ virtualenv |
+| `/opt/wechat-bridge-src` | Isolated Git cache used only by the installer |
+| `/opt/wechat-on-airflow` | Live Sender checkout; never used by this installer |
+
+If the Pi reaches GitHub only through the local proxy, export it in the
+installer shell first:
+
+```bash
+export HTTP_PROXY=http://127.0.0.1:7890
+export HTTPS_PROXY=http://127.0.0.1:7890
+export NO_PROXY=127.0.0.1,localhost,::1
+```
+
+Dry-run is read-only and does not require `/etc/wechat-bridge/bridge.env`:
+
+```bash
+sudo scripts/install_wechat_bridge.sh --target-commit <full-sha>
+```
+
+Stage without starting the service:
+
+```bash
+sudo scripts/install_wechat_bridge.sh --apply --no-start --target-commit <full-sha>
+```
+
+Install and start:
+
+```bash
+sudo scripts/install_wechat_bridge.sh --apply --target-commit <full-sha>
+```
+
+`--install-dir`, `--releases-dir`, `--source-dir`, `--venv-dir`, and `--env-file`
+override the defaults. `--source-dir` is a read-only Git archive source. The
+installer refuses any path inside `/opt/wechat-on-airflow`.
+
+The unit listens on `127.0.0.1:7002`. Check:
+
+```bash
+curl -sS --noproxy '*' http://127.0.0.1:7002/healthz
+```
+
+`/healthz` reports configuration presence only. It never opens WeChat or sends
+a message.
+
 ## Environment file
 
-Create a root-owned file. Do not commit it.
+`bridge.env` is read by systemd as root, so it can stay `root:root 0600`. Do not
+commit it.
 
 ```bash
 install -d -o root -g root -m 700 /etc/wechat-bridge
@@ -36,46 +94,110 @@ Required and optional names:
 | `WECHAT_REPLY_API_TOKEN` | Bearer token for `POST /v1/wechat/reply` |
 | `GROK_BOT_WEBHOOK_URL` | Grok Bot inbound webhook |
 | `GROK_BOT_WEBHOOK_SECRET` | Optional Bearer and HMAC secret |
-| `GOOGLE_DRIVE_CREDENTIALS_PATH` | Service-account JSON path |
+| `GOOGLE_DRIVE_AUTH_MODE` | `auto` (default), `oauth`, or `service_account` |
+| `GOOGLE_DRIVE_CREDENTIALS_PATH` | Drive credential JSON path |
 | `GOOGLE_DRIVE_FOLDER_ID` | Destination Drive folder |
 | `WECHAT_VIDEO_MEDIA_PATHS` | Optional comma-separated Android media directories |
 | `WECHAT_DEVICE_LOCK_DIR` | Shared lock directory, `/run/wechat-device` |
 | `WECHAT_BRIDGE_MAX_LOCK_SECONDS` | Sweep budget; default 20 seconds |
 | `WECHAT_BRIDGE_CLEANUP_LOCAL_AFTER_DELIVERY` | Delete local video after webhook success |
+| `HTTP_PROXY` / `HTTPS_PROXY` | Local Pi proxy, usually `http://127.0.0.1:7890` |
+| `NO_PROXY` | Must include `127.0.0.1,localhost,::1` |
+
+The Pi cannot reach GitHub or Google directly. Put the proxy values in
+`bridge.env`. Drive uploads and Grok Bot webhook POSTs honor those variables.
+Loopback Appium (`127.0.0.1:6002`) and Sender (`127.0.0.1:7001`) calls bypass
+the proxy. The process also adds the loopback hosts to `NO_PROXY` at startup so
+the imported Appium client stays on the local device.
+
+Example proxy block:
+
+```bash
+HTTP_PROXY=http://127.0.0.1:7890
+HTTPS_PROXY=http://127.0.0.1:7890
+NO_PROXY=127.0.0.1,localhost,::1
+```
 
 Default Huawei video search paths include `Movies/WeiXin`, `Pictures/WeiXin`,
 `DCIM/WeiXin`, and `Android/data/com.tencent.mm/MicroMsg`.
 
 ## Google Drive credentials
 
+Personal Drive folders such as `Zacks-on-Astra/inbox` in `claudexzt@gmail.com`
+cannot be owned by a service account: consumer Google accounts give service
+accounts no storage quota. Use an OAuth user refresh token for that inbox.
+Keep service-account mode for Shared Drives or Workspace folders that can grant
+the service account writer access.
+
+### Personal Google account (OAuth refresh token)
+
+1. In Google Cloud, enable the Drive API and create a Desktop OAuth client.
+2. Download the client secrets JSON on a workstation. Do not copy it into Git.
+3. Generate the authorized-user file without printing secrets:
+
+```bash
+python -m wechat_bridge.drive_oauth authorize \
+  --client-secrets ./client_secret.json \
+  --output ./google-drive-oauth.json
+```
+
+   The helper prints an authorization URL, waits on `http://127.0.0.1:8765/`,
+   and writes `authorized_user` JSON with mode `0600`. On a headless host, add
+   `--paste` and paste the redirected URL or code. Use the Google account that
+   owns the destination folder.
+
+4. Validate the file. The command refreshes an access token and prints only
+   non-secret status fields:
+
+```bash
+python -m wechat_bridge.drive_oauth validate \
+  --credentials ./google-drive-oauth.json \
+  --folder-id <drive-folder-id>
+```
+
+5. Copy the JSON to `/etc/wechat-bridge/google-drive.json`.
+6. Set `GOOGLE_DRIVE_AUTH_MODE=oauth`, `GOOGLE_DRIVE_CREDENTIALS_PATH`, and
+   `GOOGLE_DRIVE_FOLDER_ID`.
+
+The runtime exchanges `refresh_token` at
+`https://oauth2.googleapis.com/token` and then uses the existing resumable
+Drive upload with retry.
+
+### Service account
+
 1. Create a Google Cloud service account with Drive API enabled.
-2. Download the JSON key to a root-owned path such as
-   `/etc/wechat-bridge/google-drive.json` with mode `0600`.
-3. Share the destination folder with the service-account email as Content
-   manager or equivalent writer.
-4. Set `GOOGLE_DRIVE_CREDENTIALS_PATH` and `GOOGLE_DRIVE_FOLDER_ID`.
+2. Download the JSON key to `/etc/wechat-bridge/google-drive.json`.
+3. Share a Shared Drive or Workspace folder with the service-account email as
+   Content manager or equivalent writer.
+4. Set `GOOGLE_DRIVE_AUTH_MODE=service_account` or leave the default `auto`.
 
-The bridge signs a service-account JWT and uploads with a resumable Drive
-session. Transient Drive errors retry with exponential backoff.
+`auto` selects service-account JSON when `client_email` and `private_key` are
+present, and OAuth JSON when `client_id`, `client_secret`, and `refresh_token`
+are present.
 
-## Raspberry Pi service setup
+## Credential permissions
 
-The Sender must already own `/run/wechat-device`. Install the bridge only after
-that runtime directory exists. The service user is `wechat-sender`.
+`wechat-bridge.service` runs as `wechat-sender`. A `root:root 0600` Drive JSON
+is unreadable to that user. The unit loads the file with systemd
+`LoadCredential=google-drive.json:/etc/wechat-bridge/google-drive.json`. The
+process then reads `$CREDENTIALS_DIRECTORY/google-drive.json` when that
+directory is set.
 
-```bash
-sudo scripts/install_wechat_bridge.sh --target-commit <full-sha>
-sudo scripts/install_wechat_bridge.sh --apply --target-commit <full-sha>
-```
-
-The unit listens on `127.0.0.1:7002`. Check:
+Keep this layout:
 
 ```bash
-curl -sS http://127.0.0.1:7002/healthz
+install -o root -g root -m 600 ./google-drive-oauth.json \
+  /etc/wechat-bridge/google-drive.json
 ```
 
-`/healthz` reports configuration presence only. It never opens WeChat or sends
-a message.
+`LoadCredential` requires the source file to exist before the unit starts. If
+Drive is not configured yet, the installer writes a root-owned `{}` placeholder
+with mode `0600`. Replace that placeholder with the real OAuth or
+service-account JSON before enabling video upload.
+
+If a host cannot use `LoadCredential`, use the documented fallback
+`root:wechat-sender` with directory mode `0750` and file mode `0640`, and point
+`GOOGLE_DRIVE_CREDENTIALS_PATH` at that file.
 
 ## Connect the webhook to Grok Bot
 
@@ -115,7 +237,7 @@ Video events fill the Drive fields after a successful upload.
 Grok Bot replies with:
 
 ```bash
-curl -sS http://127.0.0.1:7002/v1/wechat/reply \
+curl -sS --noproxy '*' http://127.0.0.1:7002/v1/wechat/reply \
   -H "Authorization: Bearer $WECHAT_REPLY_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -147,4 +269,6 @@ sudo systemctl disable --now wechat-bridge.service
 ```
 
 Stopping the bridge leaves `wechat-sender.service` and tennis-court delivery
-unchanged.
+unchanged. Point `/opt/wechat-bridge/current` at a previous
+`/opt/wechat-bridge-releases/<commit>` directory to roll the bridge back
+without checking out the Sender tree.

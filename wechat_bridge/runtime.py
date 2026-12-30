@@ -10,6 +10,7 @@ from pathlib import Path
 
 from wechat_bridge.device_lock import DeviceLock
 from wechat_bridge.drive import DriveClient, DriveUploadError, upload_with_retry
+from wechat_bridge.http import ensure_loopback_no_proxy
 from wechat_bridge.ledger import BridgeLedger, event_payload
 from wechat_bridge.reader import AppiumChatSurface, InboundReader
 from wechat_bridge.replies import ReplyService
@@ -31,6 +32,7 @@ class BridgeRuntime:
         drive: DriveClient | None = None,
     ):
         self.settings = settings or load_settings()
+        ensure_loopback_no_proxy()
         self.settings.media_dir.mkdir(parents=True, exist_ok=True)
         self.ledger = ledger or BridgeLedger(self.settings.ledger_path)
         recovered = self.ledger.recover_interrupted_replies()

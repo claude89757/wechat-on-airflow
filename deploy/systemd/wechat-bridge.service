@@ -7,8 +7,9 @@ Wants=network-online.target wechat-sender.service
 Type=simple
 User=wechat-sender
 Group=wechat-sender
-WorkingDirectory=/opt/wechat-on-airflow
+WorkingDirectory=/opt/wechat-bridge/current
 EnvironmentFile=/etc/wechat-bridge/bridge.env
+Environment=PYTHONPATH=/opt/wechat-bridge/current
 Environment=WECHAT_DEVICE_LOCK_DIR=/run/wechat-device
 Environment=WECHAT_BRIDGE_LEDGER_PATH=/var/lib/wechat-bridge/ledger.sqlite3
 Environment=WECHAT_BRIDGE_MEDIA_DIR=/var/lib/wechat-bridge/media
@@ -17,6 +18,7 @@ Environment=WECHAT_BRIDGE_HOST=127.0.0.1
 Environment=WECHAT_BRIDGE_PORT=7002
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
+LoadCredential=google-drive.json:/etc/wechat-bridge/google-drive.json
 StateDirectory=wechat-bridge
 StateDirectoryMode=0700
 ExecStart=/opt/wechat-bridge-venv/bin/python -m wechat_bridge
@@ -29,7 +31,7 @@ PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/var/lib/wechat-bridge /run/wechat-device
-ReadOnlyPaths=/etc/wechat-bridge
+ReadOnlyPaths=/etc/wechat-bridge /opt/wechat-bridge /opt/wechat-bridge-releases /opt/wechat-bridge-venv
 
 [Install]
 WantedBy=multi-user.target

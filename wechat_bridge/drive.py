@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import os
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -14,10 +16,20 @@ import requests
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
+from wechat_bridge.http import outbound_session
+
 LOGGER = logging.getLogger(__name__)
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+AUTH_MODES = frozenset({"auto", "oauth", "service_account"})
+ALLOWED_TOKEN_URIS = frozenset(
+    {
+        TOKEN_URL,
+        "https://www.googleapis.com/oauth2/v4/token",
+        "https://accounts.google.com/o/oauth2/token",
+    }
+)
 
 
 class DriveUploadError(RuntimeError):
@@ -27,9 +39,57 @@ class DriveUploadError(RuntimeError):
 
 
 def _b64url(data: bytes) -> str:
-    import base64
-
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def requested_auth_mode(value: str | None = None) -> str:
+    raw = (value if value is not None else os.environ.get("GOOGLE_DRIVE_AUTH_MODE", "")).strip()
+    mode = raw.lower() or "auto"
+    if mode not in AUTH_MODES:
+        raise DriveUploadError("drive_auth_mode_invalid", retryable=False)
+    return mode
+
+
+def detect_credential_mode(credentials: dict[str, Any]) -> str:
+    cred_type = str(credentials.get("type") or "").strip().lower()
+    has_service_account = bool(credentials.get("client_email") and credentials.get("private_key"))
+    has_oauth = bool(
+        credentials.get("client_id")
+        and credentials.get("client_secret")
+        and credentials.get("refresh_token")
+    )
+    if cred_type == "service_account" or (has_service_account and not has_oauth):
+        return "service_account"
+    if cred_type in {"authorized_user", "oauth"} or has_oauth:
+        return "oauth"
+    raise DriveUploadError("Google Drive credentials are incomplete", retryable=False)
+
+
+def resolve_auth_mode(credentials: dict[str, Any], requested: str | None = None) -> str:
+    detected = detect_credential_mode(credentials)
+    mode = requested_auth_mode(requested)
+    if mode == "auto":
+        return detected
+    if mode != detected:
+        raise DriveUploadError("drive_auth_mode_mismatch", retryable=False)
+    return mode
+
+
+def oauth_token_uri(credentials: dict[str, Any]) -> str:
+    token_uri = str(credentials.get("token_uri") or TOKEN_URL).strip() or TOKEN_URL
+    if token_uri not in ALLOWED_TOKEN_URIS:
+        raise DriveUploadError("drive_token_uri_rejected", retryable=False)
+    return token_uri
+
+
+def load_credentials(path: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DriveUploadError("drive_credentials_unreadable", retryable=False) from exc
+    if not isinstance(payload, dict):
+        raise DriveUploadError("Google Drive credentials are incomplete", retryable=False)
+    return payload
 
 
 def service_account_assertion(credentials: dict[str, Any], *, now: int | None = None) -> str:
@@ -64,33 +124,32 @@ class DriveClient:
         *,
         session: requests.Session | None = None,
         timeout: float = 30.0,
+        auth_mode: str | None = None,
     ):
         self.credentials_path = credentials_path
         self.folder_id = folder_id
-        self.session = session or requests.Session()
+        self.session = session or outbound_session()
         self.timeout = timeout
+        self.auth_mode = auth_mode
         self._token = ""
         self._token_expiry = 0.0
 
     def _credentials(self) -> dict[str, Any]:
-        payload = json.loads(Path(self.credentials_path).read_text(encoding="utf-8"))
-        if not payload.get("client_email") or not payload.get("private_key"):
-            raise DriveUploadError("Google Drive credentials are incomplete", retryable=False)
+        payload = load_credentials(self.credentials_path)
+        resolve_auth_mode(payload, self.auth_mode)
         return payload
 
-    def access_token(self) -> str:
-        if self._token and time.time() < self._token_expiry - 60:
-            return self._token
-        assertion = service_account_assertion(self._credentials())
+    def _store_token(self, body: dict[str, Any]) -> str:
+        token = str(body.get("access_token") or "")
+        if not token:
+            raise DriveUploadError("drive_token_missing", retryable=True)
+        self._token = token
+        self._token_expiry = time.time() + int(body.get("expires_in") or 3600)
+        return token
+
+    def _post_token(self, url: str, data: dict[str, str]) -> dict[str, Any]:
         try:
-            response = self.session.post(
-                TOKEN_URL,
-                data={
-                    "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-                    "assertion": assertion,
-                },
-                timeout=self.timeout,
-            )
+            response = self.session.post(url, data=data, timeout=self.timeout)
         except requests.RequestException as exc:
             raise DriveUploadError(type(exc).__name__, retryable=True) from exc
         if response.status_code >= 500:
@@ -98,12 +157,50 @@ class DriveClient:
         if response.status_code != 200:
             raise DriveUploadError("drive_token_rejected", retryable=False)
         body = response.json()
-        token = str(body.get("access_token") or "")
-        if not token:
+        if not isinstance(body, dict):
             raise DriveUploadError("drive_token_missing", retryable=True)
-        self._token = token
-        self._token_expiry = time.time() + int(body.get("expires_in") or 3600)
-        return token
+        return body
+
+    def _service_account_token(self, credentials: dict[str, Any]) -> str:
+        if not credentials.get("client_email") or not credentials.get("private_key"):
+            raise DriveUploadError("Google Drive credentials are incomplete", retryable=False)
+        assertion = service_account_assertion(credentials)
+        body = self._post_token(
+            TOKEN_URL,
+            {
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": assertion,
+            },
+        )
+        return self._store_token(body)
+
+    def _oauth_token(self, credentials: dict[str, Any]) -> str:
+        client_id = str(credentials.get("client_id") or "")
+        client_secret = str(credentials.get("client_secret") or "")
+        refresh_token = str(credentials.get("refresh_token") or "")
+        if not client_id or not client_secret or not refresh_token:
+            raise DriveUploadError("Google Drive credentials are incomplete", retryable=False)
+        body = self._post_token(
+            oauth_token_uri(credentials),
+            {
+                "grant_type": "refresh_token",
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+            },
+        )
+        return self._store_token(body)
+
+    def access_token(self) -> str:
+        if self._token and time.time() < self._token_expiry - 60:
+            return self._token
+        credentials = self._credentials()
+        mode = resolve_auth_mode(credentials, self.auth_mode)
+        if mode == "oauth":
+            return self._oauth_token(credentials)
+        if mode == "service_account":
+            return self._service_account_token(credentials)
+        raise DriveUploadError("drive_auth_mode_invalid", retryable=False)
 
     def upload(self, local_path: Path, *, mime_type: str = "video/mp4") -> dict[str, str]:
         token = self.access_token()
