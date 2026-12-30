@@ -12,6 +12,11 @@ from wechat_bridge.device_lock import DeviceLock
 from wechat_bridge.drive import DriveClient, DriveUploadError, upload_with_retry
 from wechat_bridge.http import ensure_loopback_no_proxy
 from wechat_bridge.ledger import BridgeLedger, event_payload
+from wechat_bridge.media_cleanup import (
+    PROTECTED_MEDIA_STATUSES,
+    cleanup_media_directory,
+    protected_media_paths,
+)
 from wechat_bridge.reader import AppiumChatSurface, InboundReader
 from wechat_bridge.replies import ReplyService
 from wechat_bridge.sender_client import SenderClient
@@ -53,6 +58,8 @@ class BridgeRuntime:
             )
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._last_media_cleanup = 0.0
+        self.cleanup_media()
 
     def _chat_surface(self) -> AppiumChatSurface:
         return AppiumChatSurface(self.settings.appium_url, self.settings.device_name)
@@ -85,6 +92,24 @@ class BridgeRuntime:
         self._upload_videos()
         self._deliver_webhooks()
         self.replies.dispatch_due()
+        self._cleanup_media_if_due()
+
+    def cleanup_media(self) -> list[Path]:
+        protected = protected_media_paths(self.ledger.inbound_file_paths(PROTECTED_MEDIA_STATUSES))
+        deleted = cleanup_media_directory(
+            self.settings.media_dir,
+            protected_paths=protected,
+            ttl_hours=self.settings.media_ttl_hours,
+            max_mb=self.settings.media_max_mb,
+        )
+        self._last_media_cleanup = time.monotonic()
+        return deleted
+
+    def _cleanup_media_if_due(self) -> None:
+        elapsed = time.monotonic() - self._last_media_cleanup
+        if elapsed < self.settings.media_cleanup_interval_seconds:
+            return
+        self.cleanup_media()
 
     def _sweep_phone(self) -> None:
         if not self.settings.device_name or not self.settings.chats_configured:

@@ -24,11 +24,14 @@ not change tennis-court availability alerts, `POST /v1/wechat/send`, or
    exposes an empty accessibility tree, the reader OCRs the chat viewport with
    `OMP_THREAD_LIMIT=1`, keeps left-side bubbles as separate events, and treats
    a message as video only from a duration badge, `[视频]`, or a left-side media
-   thumbnail. Chat screenshots are read only after the top navigation header
-   matches the requested chat name. Already pending video exports run at the
-   start of the next phone sweep so chat OCR cannot exhaust the lock budget
-   first. Failed video exports stay `pending_export` with a 30/60/120/300s
-   backoff so a stuck save cannot retry every poll interval.
+   thumbnail. Outgoing WeChat bubbles keep their light-green fill, so a wrapped
+   line whose OCR box sits on the left half of the screen is still classified
+   as the bot's own message. Fragments of a reply sent in the last 10 minutes
+   are also dropped as self-echoes. Chat screenshots are read only after the
+   top navigation header matches the requested chat name. Already pending video
+   exports run at the start of the next phone sweep so chat OCR cannot exhaust
+   the lock budget first. Failed video exports stay `pending_export` with a
+   30/60/120/300s backoff so a stuck save cannot retry every poll interval.
 6. Accepts authenticated generic text replies and sends them through the
    existing Sender with caller-supplied idempotency keys.
 
@@ -77,7 +80,14 @@ sudo scripts/install_wechat_bridge.sh --apply --target-commit <full-sha>
 
 `--install-dir`, `--releases-dir`, `--source-dir`, `--venv-dir`, and `--env-file`
 override the defaults. `--source-dir` is a read-only Git archive source. The
-installer refuses any path inside `/opt/wechat-on-airflow`.
+installer refuses any path inside `/opt/wechat-on-airflow`. After switching
+`/opt/wechat-bridge/current`, it keeps the active release and the most recent
+previous release, then deletes older `/opt/wechat-bridge-releases/<commit>`
+directories.
+
+`wechat-bridge.service` runs with `MemoryMax=384M`, `CPUQuota=60%`, `Nice=10`
+and `TasksMax=64` so OCR sweeps cannot starve `wechat-sender` or exhaust Pi
+RAM.
 
 The unit listens on `127.0.0.1:7002`. Check:
 
@@ -118,6 +128,9 @@ Required and optional names:
 | `WECHAT_VIDEO_MEDIA_PATHS` | Optional comma-separated Android media directories |
 | `WECHAT_DEVICE_LOCK_DIR` | Shared lock directory, `/run/wechat-device` |
 | `WECHAT_BRIDGE_MAX_LOCK_SECONDS` | Sweep budget; default 20 seconds |
+| `WECHAT_BRIDGE_POLL_SECONDS` | Idle sweep interval; default 15 seconds. `WECHAT_BRIDGE_POLL_INTERVAL_SECONDS` is accepted as an alias |
+| `WECHAT_BRIDGE_MEDIA_TTL_HOURS` | Delete cached media older than this many hours; default `12`. Active `pending_upload` files are kept |
+| `WECHAT_BRIDGE_MEDIA_MAX_MB` | Media cache size cap; default `256`. Oldest unprotected files are evicted first |
 | `WECHAT_BRIDGE_CLEANUP_LOCAL_AFTER_DELIVERY` | Delete local video after webhook success |
 | `HTTP_PROXY` / `HTTPS_PROXY` | Local Pi proxy, usually `http://127.0.0.1:7890` |
 | `NO_PROXY` | Must include `127.0.0.1,localhost,::1` |
@@ -318,4 +331,5 @@ sudo systemctl disable --now wechat-bridge.service
 Stopping the bridge leaves `wechat-sender.service` and tennis-court delivery
 unchanged. Point `/opt/wechat-bridge/current` at a previous
 `/opt/wechat-bridge-releases/<commit>` directory to roll the bridge back
-without checking out the Sender tree.
+without checking out the Sender tree. The installer retains that previous
+release automatically.

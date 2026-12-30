@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 from wechat_bridge.adb import AdbError, adb_ok
@@ -42,6 +44,10 @@ from wechat_bridge.visual_chat import (
 )
 
 LOGGER = logging.getLogger(__name__)
+ECHO_LOOKBACK = timedelta(minutes=10)
+ECHO_REPLY_LIMIT = 10
+ECHO_MIN_NORMALIZED_LENGTH = 2
+_ECHO_LEADING_ARTIFACTS = frozenset("@©①②③④⑤⑥⑦⑧⑨⑩")
 
 
 @dataclass(frozen=True)
@@ -777,6 +783,13 @@ class InboundReader:
             return None
         if item.chat_name in self.settings.self_display_names:
             return None
+        if item.message_type == "text" and self._is_recent_sent_echo(item):
+            LOGGER.info(
+                "skipped self-echo chat=%s text=%s",
+                item.chat_name,
+                item.text[:80],
+            )
+            return None
         if not chat_is_allowlisted(
             item.chat_name,
             self.settings.allowlisted_chats,
@@ -792,6 +805,20 @@ class InboundReader:
         if is_group and item.message_type == "text" and not mentioned:
             return None
         return replace(item, is_group=is_group, mentioned_bot=mentioned)
+
+    def _is_recent_sent_echo(self, item: IncomingMessage) -> bool:
+        since = (
+            (self.clock() - ECHO_LOOKBACK).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        )
+        rows = self.ledger.recent_sent_replies(
+            item.chat_name,
+            since=since,
+            limit=ECHO_REPLY_LIMIT,
+        )
+        sent_texts: list[str] = []
+        for row in rows:
+            sent_texts.extend(reply_texts_from_row(row))
+        return is_recent_sent_echo(item.text, sent_texts)
 
     def _initial_status(self, item: IncomingMessage) -> str:
         if item.message_type != "video":
@@ -972,6 +999,42 @@ def _parse_timestamp(value: str) -> datetime | None:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
+
+
+def normalize_echo_text(text: str) -> str:
+    value = text.strip()
+    while value and (value[0] in _ECHO_LEADING_ARTIFACTS or value[0].isspace()):
+        value = value[1:].lstrip()
+    cleaned: list[str] = []
+    for character in value:
+        if character.isspace():
+            continue
+        category = unicodedata.category(character)
+        if category.startswith("P") or category.startswith("S"):
+            continue
+        cleaned.append(character.casefold())
+    return "".join(cleaned)
+
+
+def reply_texts_from_row(row: dict) -> list[str]:
+    raw = row.get("messages_json") or "[]"
+    try:
+        payload = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, list):
+        return []
+    return [str(item) for item in payload if str(item).strip()]
+
+
+def is_recent_sent_echo(inbound_text: str, sent_replies: list[str]) -> bool:
+    inbound = normalize_echo_text(inbound_text)
+    if len(inbound) < ECHO_MIN_NORMALIZED_LENGTH:
+        return False
+    for reply in sent_replies:
+        if inbound in normalize_echo_text(reply):
+            return True
+    return False
 
 
 def minute_stamp(value: str | None = None) -> str:

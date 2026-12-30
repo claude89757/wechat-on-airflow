@@ -31,6 +31,7 @@ REPLY_STATUSES = {
     "failed",
 }
 VIDEO_EXPORT_RETRY_BACKOFF_SECONDS = (30, 60, 120, 300)
+SENT_REPLY_ECHO_STATUSES = ("sent", "dispatching", "submission_unknown")
 
 
 def utc_now() -> str:
@@ -403,6 +404,42 @@ class BridgeLedger:
                 (utc_now(),),
             ).rowcount
         return int(changed or 0)
+
+    def recent_sent_replies(
+        self,
+        chat_name: str,
+        *,
+        since: str,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        placeholders = ",".join("?" for _ in SENT_REPLY_ECHO_STATUSES)
+        with self.connection() as database:
+            rows = database.execute(
+                f"""
+                SELECT * FROM replies
+                WHERE receiver=?
+                  AND status IN ({placeholders})
+                  AND updated_at >= ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (chat_name, *SENT_REPLY_ECHO_STATUSES, since, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def inbound_file_paths(self, statuses: tuple[str, ...]) -> list[str]:
+        placeholders = ",".join("?" for _ in statuses)
+        with self.connection() as database:
+            rows = database.execute(
+                f"""
+                SELECT local_file_path FROM inbound_events
+                WHERE delivery_status IN ({placeholders})
+                  AND local_file_path IS NOT NULL
+                  AND local_file_path != ''
+                """,
+                statuses,
+            ).fetchall()
+        return [str(row["local_file_path"]) for row in rows]
 
     def due_replies(self, *, limit: int = 5) -> list[dict[str, Any]]:
         now = utc_now()
