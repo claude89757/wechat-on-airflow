@@ -24,7 +24,10 @@ not change tennis-court availability alerts, `POST /v1/wechat/send`, or
    exposes an empty accessibility tree, the reader OCRs the chat viewport with
    `OMP_THREAD_LIMIT=1`, keeps left-side bubbles as separate events, and treats
    a message as video only from a duration badge, `[视频]`, or a left-side media
-   thumbnail.
+   thumbnail. Chat screenshots are read only after the top navigation header
+   matches the requested chat name. Already pending video exports run at the
+   start of the next phone sweep so chat OCR cannot exhaust the lock budget
+   first.
 6. Accepts authenticated generic text replies and sends them through the
    existing Sender with caller-supplied idempotency keys.
 

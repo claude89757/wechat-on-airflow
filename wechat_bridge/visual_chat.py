@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from wechat_bridge.matching import canonical_chat_name
 from wechat_bridge.notifications import classify_message_type
 
 LOGGER = logging.getLogger(__name__)
@@ -21,6 +22,9 @@ LOGGER = logging.getLogger(__name__)
 VISUAL_OCR_OMP_THREAD_LIMIT = "1"
 VISUAL_OCR_TIMEOUT_SECONDS = 20
 CHAT_VIEWPORT = (0.0, 0.11, 1.0, 0.88)
+# Exclude the back arrow on the far left and the "..." menu on the far right.
+CHAT_HEADER_VIEWPORT = (0.12, 0.015, 0.88, 0.12)
+HEADER_OCR_PSM = "7"
 DURATION_PATTERN = re.compile(r"^\d{1,2}:\d{2}$")
 TIME_DIVIDER_PATTERN = re.compile(
     r"^(?:昨天|今天|星期[一二三四五六日天]|周[一二三四五六日天])?\s*"
@@ -40,6 +44,11 @@ SAVE_VIDEO_LABELS = ("保存视频", "保存到手机", "保存")
 LEFT_SIDE_RATIO = 0.48
 RIGHT_SIDE_RATIO = 0.55
 CENTER_BAND = (0.38, 0.62)
+AVATAR_STRIP_RATIO = 0.14
+MIN_VIDEO_BUBBLE_RATIO = 0.16
+NON_CHAT_MARKERS = ("订场列表", "查找场馆列表")
+_CJK_PATTERN = re.compile(r"[\u4e00-\u9fff]")
+_OCR_TOKEN_PATTERN = re.compile(r"\S+")
 
 
 @dataclass(frozen=True)
@@ -108,6 +117,92 @@ def chat_viewport_bounds(width: int, height: int) -> tuple[int, int, int, int]:
     right = round(width * CHAT_VIEWPORT[2])
     bottom = round(height * CHAT_VIEWPORT[3])
     return (left, top, max(right, left + 1), max(bottom, top + 1))
+
+
+def chat_header_bounds(width: int, height: int) -> tuple[int, int, int, int]:
+    left = round(width * CHAT_HEADER_VIEWPORT[0])
+    top = round(height * CHAT_HEADER_VIEWPORT[1])
+    right = round(width * CHAT_HEADER_VIEWPORT[2])
+    bottom = round(height * CHAT_HEADER_VIEWPORT[3])
+    return (left, top, max(right, left + 1), max(bottom, top + 1))
+
+
+def normalize_chat_header(value: str) -> str:
+    canonical = canonical_chat_name(value)
+    return "".join(character for character in canonical if not character.isspace()).casefold()
+
+
+def header_matches_chat_name(header: str, chat_name: str) -> bool:
+    observed = header.strip()
+    requested = chat_name.strip()
+    if not observed or not requested:
+        return False
+    if observed == requested:
+        return True
+    return normalize_chat_header(observed) == normalize_chat_header(requested)
+
+
+def join_ocr_header_text(lines: Sequence[OcrBox]) -> str:
+    return " ".join(item.text.strip() for item in lines if item.text.strip()).strip()
+
+
+def is_garbled_ocr_text(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or stripped == "[视频]":
+        return False
+    if any(marker in stripped for marker in NON_CHAT_MARKERS):
+        return True
+    cjk = len(_CJK_PATTERN.findall(stripped))
+    symbols = sum(
+        1
+        for character in stripped
+        if not character.isalnum()
+        and not character.isspace()
+        and _CJK_PATTERN.fullmatch(character) is None
+    )
+    tokens = _OCR_TOKEN_PATTERN.findall(stripped)
+    if symbols >= 3 and len(tokens) >= 5:
+        return True
+    if symbols >= 4 and cjk <= 2:
+        return True
+    latin_letters = sum(1 for character in stripped if character.isascii() and character.isalpha())
+    if (
+        len(tokens) >= 6
+        and latin_letters >= 6
+        and cjk <= 2
+        and all(len(token) <= 4 for token in tokens)
+    ):
+        return True
+    return False
+
+
+def min_video_bubble_size(screen_width: int) -> int:
+    return max(round(screen_width * MIN_VIDEO_BUBBLE_RATIO), 1)
+
+
+def avatar_strip_right(screen_width: int) -> int:
+    return max(round(screen_width * AVATAR_STRIP_RATIO), 1)
+
+
+def is_plausible_inbound_video_bounds(
+    left: int,
+    top: int,
+    right: int,
+    bottom: int,
+    *,
+    screen_width: int,
+    require_min_size: bool = True,
+) -> bool:
+    if screen_width <= 0:
+        return False
+    if left < avatar_strip_right(screen_width):
+        return False
+    if (left + right) / 2 > screen_width * LEFT_SIDE_RATIO:
+        return False
+    if not require_min_size:
+        return True
+    min_size = min_video_bubble_size(screen_width)
+    return (right - left) >= min_size and (bottom - top) >= min_size
 
 
 def is_duration_badge(text: str) -> bool:
@@ -195,6 +290,7 @@ def run_tesseract_tsv(
     *,
     timeout: int = VISUAL_OCR_TIMEOUT_SECONDS,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    psm: str = "6",
 ) -> str:
     try:
         result = runner(
@@ -205,7 +301,7 @@ def run_tesseract_tsv(
                 "-l",
                 "chi_sim+eng",
                 "--psm",
-                "6",
+                psm,
                 "tsv",
             ],
             capture_output=True,
@@ -246,20 +342,60 @@ def ocr_image_tsv(
     png: bytes,
     *,
     crop_chat_viewport: bool = True,
+    crop_bounds: tuple[int, int, int, int] | None = None,
     timeout: int = VISUAL_OCR_TIMEOUT_SECONDS,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    psm: str = "6",
 ) -> tuple[str, tuple[int, int, int, int], tuple[int, int]]:
     image = _load_rgb_image(png)
     if image is None:
         return "", (0, 0, 0, 0), (0, 0)
     width, height = image.size
-    bounds = chat_viewport_bounds(width, height) if crop_chat_viewport else (0, 0, width, height)
+    if crop_bounds is not None:
+        bounds = crop_bounds
+    elif crop_chat_viewport:
+        bounds = chat_viewport_bounds(width, height)
+    else:
+        bounds = (0, 0, width, height)
     cropped = image.crop(bounds)
     with tempfile.TemporaryDirectory() as tmp:
         image_path = Path(tmp) / "chat.png"
         cropped.save(image_path)
-        tsv = run_tesseract_tsv(image_path, timeout=timeout, runner=runner)
+        tsv = run_tesseract_tsv(image_path, timeout=timeout, runner=runner, psm=psm)
     return tsv, bounds, (width, height)
+
+
+def ocr_chat_header(
+    png: bytes,
+    *,
+    timeout: int = VISUAL_OCR_TIMEOUT_SECONDS,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> str:
+    image = _load_rgb_image(png)
+    if image is None:
+        return ""
+    width, height = image.size
+    bounds = chat_header_bounds(width, height)
+    tsv, origin, _size = ocr_image_tsv(
+        png,
+        crop_bounds=bounds,
+        timeout=timeout,
+        runner=runner,
+        psm=HEADER_OCR_PSM,
+    )
+    lines = parse_tesseract_tsv(tsv, origin_x=origin[0], origin_y=origin[1])
+    return join_ocr_header_text(lines)
+
+
+def verify_chat_header(
+    png: bytes,
+    chat_name: str,
+    *,
+    header_text: str | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> tuple[bool, str]:
+    observed = header_text if header_text is not None else ocr_chat_header(png, runner=runner)
+    return header_matches_chat_name(observed, chat_name), observed
 
 
 def _line_side(box: OcrBox, screen_width: int) -> str:
@@ -281,10 +417,22 @@ def cluster_ocr_bubbles(
     screen_width: int,
     media_regions: Sequence[MediaRegion] = (),
 ) -> list[ChatBubble]:
+    media_regions = [
+        region
+        for region in media_regions
+        if is_plausible_inbound_video_bounds(
+            region.left,
+            region.top,
+            region.right,
+            region.bottom,
+            screen_width=screen_width,
+            require_min_size=True,
+        )
+    ]
     usable: list[OcrBox] = []
     for line in lines:
         text = line.text.strip()
-        if not text or text in SKIP_TEXTS:
+        if not text or text in SKIP_TEXTS or is_garbled_ocr_text(text):
             continue
         side = _line_side(line, screen_width)
         ratio = line.center_x / max(screen_width, 1)
@@ -319,15 +467,34 @@ def cluster_ocr_bubbles(
             OcrBox(text=text, left=left, top=top, right=right, bottom=bottom),
             screen_width,
         )
+        if side == "left" and is_garbled_ocr_text(text):
+            continue
         message_type = "text"
-        if side == "left" and (
-            classify_visual_text(text) == "video"
-            or any(is_duration_badge(item.text) for item in cluster)
-            or _cluster_overlaps_media(left, top, right, bottom, media_regions)
-        ):
-            message_type = "video"
-            if classify_message_type(text) != "video":
-                text = "[视频]"
+        duration_hit = any(is_duration_badge(item.text) for item in cluster)
+        media_hit = _cluster_overlaps_media(left, top, right, bottom, media_regions)
+        if side == "left" and (classify_visual_text(text) == "video" or duration_hit or media_hit):
+            duration_ok = (classify_visual_text(text) == "video" or duration_hit) and (
+                is_plausible_inbound_video_bounds(
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    screen_width=screen_width,
+                    require_min_size=False,
+                )
+            )
+            media_ok = media_hit and is_plausible_inbound_video_bounds(
+                left,
+                top,
+                right,
+                bottom,
+                screen_width=screen_width,
+                require_min_size=True,
+            )
+            if duration_ok or media_ok:
+                message_type = "video"
+                if classify_message_type(text) != "video":
+                    text = "[视频]"
         bubbles.append(
             ChatBubble(
                 text=text,
@@ -341,6 +508,15 @@ def cluster_ocr_bubbles(
         )
 
     for region in media_regions:
+        if not is_plausible_inbound_video_bounds(
+            region.left,
+            region.top,
+            region.right,
+            region.bottom,
+            screen_width=screen_width,
+            require_min_size=True,
+        ):
+            continue
         if any(
             bubble.side == "left"
             and bubble.message_type == "video"
@@ -425,11 +601,13 @@ def detect_left_media_regions(
     mask_height = max((view[3] - view[1]) // step, 1)
     mask = [False] * (mask_width * mask_height)
     left_limit = view[0] + int((view[2] - view[0]) * 0.58)
+    avatar_right = avatar_strip_right(width)
+    min_size = min_video_bubble_size(width)
     for my in range(mask_height):
         y = min(view[1] + my * step, height - 1)
         for mx in range(mask_width):
             x = view[0] + mx * step
-            if x >= left_limit or x >= width:
+            if x < avatar_right or x >= left_limit or x >= width:
                 continue
             pixel = pixels[y * width + x]
             if _is_chat_background(pixel):
@@ -468,9 +646,16 @@ def detect_left_media_regions(
         top = view[1] + min(ys) * step
         right = min(view[0] + (max(xs) + 1) * step, width)
         bottom = min(view[1] + (max(ys) + 1) * step, height)
-        if right - left < 72 or bottom - top < 72:
+        if not is_plausible_inbound_video_bounds(
+            left,
+            top,
+            right,
+            bottom,
+            screen_width=width,
+            require_min_size=True,
+        ):
             continue
-        if (left + right) / 2 > width * LEFT_SIDE_RATIO:
+        if right - left < min_size or bottom - top < min_size:
             continue
         regions.append(
             MediaRegion(
@@ -538,8 +723,27 @@ def parse_visual_chat_bubbles(
     return cluster_ocr_bubbles(lines, screen_width=width, media_regions=regions), (width, height)
 
 
-def latest_inbound_video_bubble(bubbles: Iterable[ChatBubble]) -> ChatBubble | None:
-    videos = [item for item in bubbles if item.side == "left" and item.message_type == "video"]
+def latest_inbound_video_bubble(
+    bubbles: Iterable[ChatBubble],
+    *,
+    screen_width: int = 0,
+) -> ChatBubble | None:
+    videos = []
+    for item in bubbles:
+        if item.side != "left" or item.message_type != "video":
+            continue
+        if screen_width > 0 and not is_plausible_inbound_video_bounds(
+            item.left,
+            item.top,
+            item.right,
+            item.bottom,
+            screen_width=screen_width,
+            require_min_size=not is_duration_badge(item.text) and item.text != "[视频]",
+        ):
+            continue
+        if screen_width > 0 and item.left < avatar_strip_right(screen_width):
+            continue
+        videos.append(item)
     if not videos:
         return None
     return max(videos, key=lambda item: item.bottom)

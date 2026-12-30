@@ -31,6 +31,10 @@ and operational changes.
 
 ### Fixed
 
+- WeChat bridge now opens allowlisted chats with the Sender navigation flow,
+  OCRs the chat header before reading bubbles, ignores avatar-sized left-edge
+  icons, and exports already pending videos at the start of a phone sweep so a
+  20-second lock budget cannot starve `pending_export`.
 - WeChat bridge inbound reading on Huawei devices with an empty accessibility
   tree now OCRs the chat viewport with `OMP_THREAD_LIMIT=1`, splits left-side
   bubbles into separate events, and detects inbound videos from play-button /
