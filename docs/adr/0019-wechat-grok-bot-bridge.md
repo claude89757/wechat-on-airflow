@@ -1,0 +1,25 @@
+# 0019: Personal WeChat bridge for an external agent hub
+
+Date: 2026-12-30. Status: accepted design; production activation requires a
+separate operator install on the Android device host.
+
+## Decision
+
+Keep Shenzhen tennis-court WeChat alerts on the existing Host Core outbox and
+the unauthenticated `POST /v1/wechat/send` Sender contract. Add a separate
+Raspberry Pi / Android-host service, `wechat-bridge`, that:
+
+- reads allowlisted personal WeChat chats for inbound text and video;
+- shares `/run/wechat-device/device-<serial>.lock` with the Sender and yields
+  immediately when the phone is busy, so court alerts keep priority;
+- persists inbound events in a local SQLite ledger, uploads exported videos to
+  Google Drive, and POSTs JSON to `GROK_BOT_WEBHOOK_URL`;
+- exposes `POST /v1/wechat/reply` behind `WECHAT_REPLY_API_TOKEN` and a durable
+  reply ledger that calls the existing Sender.
+
+Generic replies do not enter `POST /internal/wechat-enqueue`. That queue remains
+the five-minute, venue-gated tennis-court path. Unknown Sender UI outcomes stay
+quarantined and are not blindly replayed.
+
+The bridge binds to loopback by default. Publishing it is an operator decision
+and does not change the public Sender contract.

@@ -184,6 +184,13 @@ the guide after noon, restoring the booking link when its cooldown permits.
 No separate promotional notification is scheduled, and a morning with no eligible
 court alert sends no guide.
 
+Personal WeChat chats can optionally connect to an external agent hub through
+the Android-host `wechat-bridge` service. That path uses its own SQLite inbound
+and reply ledgers, Google Drive video relay, and authenticated
+`POST /v1/wechat/reply`. It shares the Sender phone lock, yields to tennis-court
+alerts, and does not enqueue through the five-minute venue WeChat outbox. See
+ADR 0019 and `docs/runbooks/wechat-grok-bot-bridge.md`.
+
 ## Cloudflare boundary
 
 The owner-authorized [remote operations plane](docs/runbooks/remote-operations-mcp.md)

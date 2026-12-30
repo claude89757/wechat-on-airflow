@@ -89,6 +89,8 @@ SENDER_RUNTIME_PREFIXES = (
 )
 PI_YDMAP_RUNTIME_EXACT = {"deploy/systemd/dsh-ydmap-scraper.service"}
 PI_YDMAP_RUNTIME_PREFIXES = ("pi_host/dsh_ydmap/",)
+WECHAT_BRIDGE_EXACT = {"deploy/systemd/wechat-bridge.service"}
+WECHAT_BRIDGE_PREFIXES = ("wechat_bridge/",)
 IOS_CI_PREFIXES = ("ios/", ".github/workflows/ios-")
 CONTROL_EXACT = {
     "Makefile",
@@ -289,6 +291,9 @@ def classify_file(
         runtime.add("pi_ydmap")
         ci.add("airflow")
         return runtime, ci, control, metadata, unknown
+
+    if path in WECHAT_BRIDGE_EXACT or starts_with_any(path, WECHAT_BRIDGE_PREFIXES):
+        return runtime, ci, control, True, unknown
 
     if starts_with_any(path, IOS_CI_PREFIXES):
         ci.add("ios")

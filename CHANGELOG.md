@@ -7,6 +7,10 @@ and operational changes.
 
 ### Added
 
+- Optional Raspberry Pi WeChat bridge that reads allowlisted personal chats,
+  relays inbound text and Drive-hosted video to a Grok Bot webhook, and accepts
+  authenticated generic replies through the existing Sender without using the
+  five-minute tennis-court enqueue path.
 - Restored 宝安网球中心 (`baoti`, `bawtt.ydmap.cn`) via the Pi YDMap Chromium
   scraper routed through the `isz_https_proxies.txt` HTTPS proxy pool (with
   explicit HTTP/1.1 `CONNECT` + strict TLS pre-checking and automatic failover).

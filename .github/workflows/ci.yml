@@ -84,7 +84,7 @@ jobs:
           python -m pip install ruff==0.12.11
           ruff check .
           ruff format --check .
-          python -m compileall -q src dags scripts sender_agent wechat_sender
+          python -m compileall -q src dags scripts sender_agent wechat_sender wechat_bridge
           git diff --check HEAD^ HEAD
       - name: Start isolated test database only for Python checks
         if: steps.plan.outputs.ci_python == 'true'
