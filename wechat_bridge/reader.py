@@ -493,6 +493,22 @@ def parse_open_chat_title(source: str, *, chat_name: str) -> str:
     return ""
 
 
+def looks_like_group_sender_label(text: str) -> bool:
+    """WeChat member names sit left of bubbles; message bodies (incl. @mentions) do not."""
+    cleaned = text.strip()
+    if not cleaned or len(cleaned) > 32:
+        return False
+    # Display names never contain @; OCR/UI often places short inbound bubbles under
+    # the same left threshold used for names (live bubble text ≈ x=180 on 1080p).
+    if "@" in cleaned:
+        return False
+    if classify_message_type(cleaned) == "video":
+        return False
+    if is_duration_badge(cleaned):
+        return False
+    return True
+
+
 def parse_chat_page_source(
     source: str,
     *,
@@ -532,13 +548,7 @@ def parse_chat_page_source(
             outgoing = left > width * 0.55
         except (IndexError, ValueError):
             outgoing = False
-        if (
-            is_group
-            and not outgoing
-            and left < width * 0.28
-            and len(text) <= 32
-            and classify_message_type(text) != "video"
-        ):
+        if is_group and not outgoing and left < width * 0.28 and looks_like_group_sender_label(text):
             pending_sender = text
             continue
         sender = pending_sender if is_group else chat_name
@@ -613,7 +623,7 @@ def visual_bubbles_to_messages(
             is_group
             and bubble.message_type == "text"
             and bubble.left < screen_width * 0.28
-            and len(bubble.text) <= 32
+            and looks_like_group_sender_label(bubble.text)
             and classify_visual_text(bubble.text) != "video"
         ):
             pending_sender = bubble.text
@@ -664,9 +674,9 @@ class InboundReader:
                 self.settings.self_display_names,
                 self.settings.group_prefixes,
             )
-            needs_ui = (not messages) or any(
-                item.message_type == "video" and not item.is_group for item in messages
-            )
+            # Group videos also need a UI pass: dumpsys keeps only the latest line, so
+            # a following "[视频]" notification hides the earlier @mention required to pair.
+            needs_ui = (not messages) or any(item.message_type == "video" for item in messages)
             if needs_ui and self.chat_surface_factory:
                 if time.monotonic() >= deadline:
                     LOGGER.info("chat scan deferred; lock budget exhausted after video export")

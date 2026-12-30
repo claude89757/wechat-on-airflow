@@ -16,9 +16,15 @@ from wechat_bridge.matching import (
     mentions_bot,
 )
 from wechat_bridge.notifications import parse_wechat_notifications
-from wechat_bridge.reader import InboundReader, IncomingMessage
+from wechat_bridge.reader import (
+    InboundReader,
+    IncomingMessage,
+    looks_like_group_sender_label,
+    visual_bubbles_to_messages,
+)
 from wechat_bridge.runtime import BridgeRuntime
 from wechat_bridge.settings import BridgeSettings, load_settings
+from wechat_bridge.visual_chat import ChatBubble
 
 BRIDGE_ROOT = Path(__file__).resolve().parents[1] / "wechat_bridge"
 
@@ -116,6 +122,104 @@ def test_mention_detection_is_case_insensitive_and_accepts_wechat_separator():
     assert not mentions_bot("Zacks 看这个视频", names)
     assert not mentions_bot("@ZacksBot 不是单独提及", ("Zacks",))
     assert mentions_bot("@ZacksBot\u2005在吗", ("Zacks", "ZacksBot"))
+
+
+def test_at_mentions_are_not_group_sender_labels():
+    assert looks_like_group_sender_label("Alice")
+    assert looks_like_group_sender_label("张三")
+    assert not looks_like_group_sender_label("@Zacks 请分析这个动作")
+    assert not looks_like_group_sender_label("@Zacks")
+    assert not looks_like_group_sender_label("[视频]")
+
+
+def test_live_ocr_left_edge_keeps_mention_and_pairs_sender_for_video():
+    """Live Huawei OCR places inbound bubble text near x=180 on 1080p (< 0.28*width)."""
+    bubbles = [
+        ChatBubble(
+            text="Alice",
+            message_type="text",
+            side="left",
+            left=40,
+            top=380,
+            right=120,
+            bottom=410,
+        ),
+        ChatBubble(
+            text="@Zacks 请分析这个动作",
+            message_type="text",
+            side="left",
+            left=180,
+            top=420,
+            right=700,
+            bottom=460,
+        ),
+        ChatBubble(
+            text="[视频]",
+            message_type="video",
+            side="left",
+            left=180,
+            top=500,
+            right=420,
+            bottom=720,
+        ),
+    ]
+    messages = visual_bubbles_to_messages(
+        bubbles,
+        chat_name="Zacks网球交流",
+        received_at="1710000000000",
+        is_group=True,
+        screen_width=1080,
+    )
+    assert [(item.sender, item.message_type, item.text) for item in messages] == [
+        ("Alice", "text", "@Zacks 请分析这个动作"),
+        ("Alice", "video", "[视频]"),
+    ]
+
+
+def test_group_video_notification_forces_ui_scan_to_recover_mention(tmp_path):
+    video = _message(
+        message_type="video",
+        text="[视频]",
+        fingerprint="notification-video",
+    )
+    mention = _message(
+        text="@Zacks\u2005请分析这个动作",
+        fingerprint="ui-mention",
+        received_at="1710000000500",
+    )
+
+    class NotificationOnly(FakeSurface):
+        def collect(self, allowlisted_chats, self_display_names, group_prefixes=()):
+            return [video]
+
+    class ChatUi(FakeSurface):
+        def __init__(self):
+            super().__init__([mention])
+            self.calls = 0
+
+        def collect(self, allowlisted_chats, self_display_names, group_prefixes=()):
+            self.calls += 1
+            return [mention]
+
+    settings = _settings(tmp_path)
+    ledger = BridgeLedger(settings.ledger_path)
+    chat_ui = ChatUi()
+    reader = InboundReader(
+        settings,
+        ledger,
+        notification_surface=NotificationOnly([]),
+        chat_surface_factory=lambda: chat_ui,
+    )
+    recorded = reader.sweep(deadline=10**9)
+    assert chat_ui.calls == 1
+    assert len(recorded) == 2
+    statuses = {
+        ledger.get_inbound(event_id)["delivery_status"]
+        for event_id in recorded
+        if ledger.get_inbound(event_id) is not None
+    }
+    assert "pending_export" in statuses
+    assert "pending_webhook" in statuses
 
 
 def test_private_chat_still_triggers_without_mention(tmp_path):
