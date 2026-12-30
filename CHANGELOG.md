@@ -31,6 +31,10 @@ and operational changes.
 
 ### Fixed
 
+- WeChat bridge OCR now classifies WeChat outgoing green bubbles (`#95EC69` /
+  `#89D961`) as right-side even when a wrapped line sits on the left half of
+  the screen, and drops inbound fragments of a recently sent reply so a long
+  self-reply cannot echo back as duplicate webhooks.
 - WeChat bridge now taps `保存视频` from word-level OCR boxes on the WeChat
   8.0.80 bottom action sheet, instead of the merged horizontal menu-row box
   that landed on the adjacent `定位到聊天` control.
@@ -71,6 +75,10 @@ and operational changes.
 
 ### Changed
 
+- `wechat-bridge.service` now caps the Pi process at `MemoryMax=384M`,
+  `CPUQuota=60%`, `Nice=10` and `TasksMax=64`. The default idle poll interval
+  is 15 seconds, media cache files expire after 12 hours or 256 MB, and the
+  installer keeps only the active release plus one previous release.
 - The three ftty.ydmap.cn venues now run every six minutes at minute offsets 0/2/4
   instead of together every five, so their shared host sees one page load every
   two minutes; it challenged three back-to-back loads in the Pi preflight. A Pi

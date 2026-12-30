@@ -226,6 +226,10 @@ PYTHONPATH="$RELEASE_DIR" "$VENV_DIR/bin/python" -c \
   'import sys; assert sys.version_info >= (3, 11); import wechat_bridge, fastapi, requests, cryptography, PIL'
 
 ln -sfn "$RELEASE_DIR" "$CURRENT_LINK"
+PYTHONPATH="$RELEASE_DIR" "$VENV_DIR/bin/python" -m wechat_bridge.release_cleanup \
+  --releases-dir "$RELEASES_DIR" \
+  --current-link "$CURRENT_LINK" \
+  --keep 2
 install -d -o wechat-sender -g wechat-sender -m 0700 /var/lib/wechat-bridge /var/lib/wechat-bridge/media
 install -d -o root -g root -m 0700 /etc/wechat-bridge
 if [[ ! -f /etc/wechat-bridge/google-drive.json ]]; then

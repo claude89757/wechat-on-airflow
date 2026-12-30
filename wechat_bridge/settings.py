@@ -88,6 +88,9 @@ class BridgeSettings:
     bind_host: str
     bind_port: int
     http_timeout_seconds: float
+    media_ttl_hours: int = 12
+    media_max_mb: int = 256
+    media_cleanup_interval_seconds: float = 600.0
 
     @property
     def chats_configured(self) -> bool:
@@ -146,9 +149,7 @@ def load_settings() -> BridgeSettings:
         drive_credentials_path=resolve_drive_credentials_path(),
         drive_folder_id=_env("GOOGLE_DRIVE_FOLDER_ID"),
         video_media_paths=video_paths,
-        poll_interval_seconds=_env_float(
-            "WECHAT_BRIDGE_POLL_SECONDS", 4.0, minimum=1.0, maximum=60.0
-        ),
+        poll_interval_seconds=_poll_interval_seconds(),
         max_lock_seconds=_env_float(
             "WECHAT_BRIDGE_MAX_LOCK_SECONDS", 20.0, minimum=3.0, maximum=45.0
         ),
@@ -163,4 +164,18 @@ def load_settings() -> BridgeSettings:
         http_timeout_seconds=_env_float(
             "WECHAT_BRIDGE_HTTP_TIMEOUT_SECONDS", 20.0, minimum=3.0, maximum=120.0
         ),
+        media_ttl_hours=_env_int("WECHAT_BRIDGE_MEDIA_TTL_HOURS", 12, minimum=1, maximum=168),
+        media_max_mb=_env_int("WECHAT_BRIDGE_MEDIA_MAX_MB", 256, minimum=16, maximum=4096),
+        media_cleanup_interval_seconds=_env_float(
+            "WECHAT_BRIDGE_MEDIA_CLEANUP_INTERVAL_SECONDS",
+            600.0,
+            minimum=60.0,
+            maximum=3600.0,
+        ),
     )
+
+
+def _poll_interval_seconds() -> float:
+    if _env("WECHAT_BRIDGE_POLL_SECONDS"):
+        return _env_float("WECHAT_BRIDGE_POLL_SECONDS", 15.0, minimum=1.0, maximum=60.0)
+    return _env_float("WECHAT_BRIDGE_POLL_INTERVAL_SECONDS", 15.0, minimum=1.0, maximum=60.0)

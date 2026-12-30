@@ -50,6 +50,13 @@ RIGHT_SIDE_RATIO = 0.55
 CENTER_BAND = (0.38, 0.62)
 AVATAR_STRIP_RATIO = 0.14
 MIN_VIDEO_BUBBLE_RATIO = 0.16
+OUTGOING_GREEN_MIN_G = 170
+OUTGOING_GREEN_DELTA_R = 22
+OUTGOING_GREEN_DELTA_B = 35
+OUTGOING_GREEN_FRACTION = 0.15
+OUTGOING_GREEN_PAD = 8
+OUTGOING_GREEN_SAMPLE_STEP = 2
+OUTGOING_GREEN_MIN_SAMPLES = 8
 NON_CHAT_MARKERS = ("订场列表", "查找场馆列表")
 _CJK_PATTERN = re.compile(r"[\u4e00-\u9fff]")
 _OCR_TOKEN_PATTERN = re.compile(r"\S+")
@@ -612,7 +619,83 @@ def verify_chat_header(
     return False, fallback or observed
 
 
-def _line_side(box: OcrBox, screen_width: int) -> str:
+def is_wechat_outgoing_green(pixel: tuple[int, int, int]) -> bool:
+    red, green, blue = pixel
+    return (
+        green >= OUTGOING_GREEN_MIN_G
+        and (green - red) >= OUTGOING_GREEN_DELTA_R
+        and (green - blue) >= OUTGOING_GREEN_DELTA_B
+    )
+
+
+def _image_sample_source(
+    image: Any | None,
+) -> tuple[Sequence[tuple[int, int, int]], int, int] | None:
+    if image is None:
+        return None
+    size = getattr(image, "size", None)
+    if not size or len(size) != 2:
+        return None
+    width, height = int(size[0]), int(size[1])
+    if width <= 0 or height <= 0:
+        return None
+    getter = getattr(image, "get_flattened_data", None) or getattr(image, "getdata", None)
+    if getter is None:
+        return None
+    pixels = list(getter())
+    if len(pixels) < width * height:
+        return None
+    return pixels, width, height
+
+
+def box_has_outgoing_green(
+    box: OcrBox,
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+) -> bool:
+    left = max(box.left - OUTGOING_GREEN_PAD, 0)
+    top = max(box.top - OUTGOING_GREEN_PAD, 0)
+    right = min(box.right + OUTGOING_GREEN_PAD, width)
+    bottom = min(box.bottom + OUTGOING_GREEN_PAD, height)
+    if right <= left or bottom <= top:
+        return False
+    green = 0
+    sampled = 0
+    for y in range(top, bottom, OUTGOING_GREEN_SAMPLE_STEP):
+        row = y * width
+        for x in range(left, right, OUTGOING_GREEN_SAMPLE_STEP):
+            pixel = pixels[row + x]
+            red, channel_g, blue = pixel
+            if red < 90 and channel_g < 90 and blue < 90:
+                continue
+            sampled += 1
+            if is_wechat_outgoing_green(pixel):
+                green += 1
+    if sampled < OUTGOING_GREEN_MIN_SAMPLES:
+        return False
+    return (green / sampled) >= OUTGOING_GREEN_FRACTION
+
+
+def _line_side(
+    box: OcrBox,
+    screen_width: int,
+    *,
+    pixels: Sequence[tuple[int, int, int]] | None = None,
+    screen_height: int = 0,
+) -> str:
+    if (
+        pixels is not None
+        and screen_height > 0
+        and box_has_outgoing_green(
+            box,
+            pixels,
+            width=screen_width,
+            height=screen_height,
+        )
+    ):
+        return "right"
     ratio = box.center_x / max(screen_width, 1)
     if ratio <= LEFT_SIDE_RATIO:
         return "left"
@@ -630,7 +713,13 @@ def cluster_ocr_bubbles(
     *,
     screen_width: int,
     media_regions: Sequence[MediaRegion] = (),
+    image: Any | None = None,
 ) -> list[ChatBubble]:
+    sample_source = _image_sample_source(image)
+    pixels = sample_source[0] if sample_source is not None else None
+    screen_height = sample_source[2] if sample_source is not None else 0
+    if sample_source is not None:
+        screen_width = sample_source[1]
     media_regions = [
         region
         for region in media_regions
@@ -648,7 +737,12 @@ def cluster_ocr_bubbles(
         text = line.text.strip()
         if not text or text in SKIP_TEXTS or is_garbled_ocr_text(text):
             continue
-        side = _line_side(line, screen_width)
+        side = _line_side(
+            line,
+            screen_width,
+            pixels=pixels,
+            screen_height=screen_height,
+        )
         ratio = line.center_x / max(screen_width, 1)
         centered = side == "center" or CENTER_BAND[0] <= ratio <= CENTER_BAND[1]
         if is_time_divider(text, centered=centered):
@@ -658,10 +752,23 @@ def cluster_ocr_bubbles(
     clusters: list[list[OcrBox]] = []
     for line in usable:
         placed = False
-        side = _line_side(line, screen_width)
+        side = _line_side(
+            line,
+            screen_width,
+            pixels=pixels,
+            screen_height=screen_height,
+        )
         for cluster in clusters:
             last = cluster[-1]
-            same_side = _line_side(last, screen_width) == side
+            same_side = (
+                _line_side(
+                    last,
+                    screen_width,
+                    pixels=pixels,
+                    screen_height=screen_height,
+                )
+                == side
+            )
             close = line.top - last.bottom <= max(last.height, line.height) * 1.4
             if same_side and close and (_boxes_overlap_x(last, line) or side != "center"):
                 cluster.append(line)
@@ -680,6 +787,8 @@ def cluster_ocr_bubbles(
         side = _line_side(
             OcrBox(text=text, left=left, top=top, right=right, bottom=bottom),
             screen_width,
+            pixels=pixels,
+            screen_height=screen_height,
         )
         if side == "left" and is_garbled_ocr_text(text):
             continue
@@ -938,7 +1047,15 @@ def parse_visual_chat_bubbles(
         lines = parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1])
     else:
         lines = parse_tesseract_tsv(tsv)
-    return cluster_ocr_bubbles(lines, screen_width=width, media_regions=regions), (width, height)
+    return (
+        cluster_ocr_bubbles(
+            lines,
+            screen_width=width,
+            media_regions=regions,
+            image=image,
+        ),
+        (width, height),
+    )
 
 
 def latest_inbound_video_bubble(
