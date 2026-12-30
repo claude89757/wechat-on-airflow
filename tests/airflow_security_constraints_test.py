@@ -15,6 +15,7 @@ SPEC.loader.exec_module(MODULE)
 UPSTREAM = (
     "# Airflow constraints\nparamiko==3.5.1\ncryptography==48.0.1\n"
     "gcloud-aio-auth==5.4.4\npyOpenSSL==26.2.0\ncffi==2.0.0\n"
+    "apache-airflow-providers-fab==3.7.1\n"
 )
 REQUIREMENTS = (ROOT / "docker/airflow/requirements.txt").read_text()
 
@@ -24,6 +25,10 @@ def test_only_reviewed_security_constraints_change() -> None:
         UPSTREAM.replace("cryptography==48.0.1", "cryptography==50.0.1")
         .replace("gcloud-aio-auth==5.4.4", "gcloud-aio-auth==5.5.0")
         .replace("pyOpenSSL==26.2.0", "pyOpenSSL==26.4.0")
+        .replace(
+            "apache-airflow-providers-fab==3.7.1",
+            "apache-airflow-providers-fab==3.7.2",
+        )
     )
 
 

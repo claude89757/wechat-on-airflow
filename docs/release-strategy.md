@@ -28,7 +28,7 @@ immutable tags; mutable branches are never deployment identities.
 | Python | 3.12 |
 | PostgreSQL | 17 |
 | Celery provider | 3.21.0 |
-| FAB provider | 3.7.1 |
+| FAB provider | 3.7.2 |
 | Standard provider | 1.15.0 |
 
 Dependency updates must pass the relevant component checks, migration rehearsal

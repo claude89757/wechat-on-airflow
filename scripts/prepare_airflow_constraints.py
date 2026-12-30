@@ -1,4 +1,4 @@
-"""Apply the bounded cryptography compatibility exceptions to upstream Airflow constraints."""
+"""Apply the bounded security exceptions to upstream Airflow constraints."""
 
 from __future__ import annotations
 
@@ -6,7 +6,12 @@ import sys
 import urllib.request
 from pathlib import Path
 
-SECURITY_PINS = ("cryptography", "gcloud-aio-auth", "pyOpenSSL")
+SECURITY_PINS = (
+    "cryptography",
+    "gcloud-aio-auth",
+    "pyOpenSSL",
+    "apache-airflow-providers-fab",
+)
 
 
 def patch_constraints(upstream: str, requirements: str) -> str:
