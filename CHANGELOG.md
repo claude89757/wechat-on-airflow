@@ -31,6 +31,9 @@ and operational changes.
 
 ### Fixed
 
+- WeChat bridge OCR now recovers isolated incoming white text bubbles that
+  full-viewport Tesseract misses, using a capped and cached per-bubble fallback,
+  and keeps distinct visual bubbles that share the same text.
 - WeChat bridge OCR now classifies WeChat outgoing green bubbles (`#95EC69` /
   `#89D961`) as right-side even when a wrapped line sits on the left half of
   the screen, and drops inbound fragments of a recently sent reply so a long
