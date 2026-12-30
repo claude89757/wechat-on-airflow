@@ -1241,3 +1241,31 @@ active_services:
       - health_endpoint
       - systemd_active_and_enabled
       - real_send_requires_human_approval
+  - service_id: wechat_bridge
+    files:
+      - wechat_bridge/app.py
+      - wechat_bridge/runtime.py
+      - wechat_bridge/reader.py
+      - wechat_bridge/ledger.py
+      - wechat_bridge/replies.py
+      - deploy/systemd/wechat-bridge.service
+      - scripts/install_wechat_bridge.sh
+    runtime_owner: android_device_host
+    external_services:
+      - appium
+      - android_device
+      - wechat
+      - google_drive
+      - grok_bot_webhook
+    invariants:
+      - tennis_court_alerts_keep_phone_priority
+      - shared_device_flock_with_sender
+      - inbound_events_are_deduplicated
+      - unknown_reply_outcomes_are_not_replayed
+      - generic_replies_do_not_use_wechat_enqueue
+      - existing_sender_send_contract_unchanged
+      - tests_never_send_real_messages
+    verification:
+      - unit_tests
+      - health_endpoint
+      - systemd_active_and_enabled

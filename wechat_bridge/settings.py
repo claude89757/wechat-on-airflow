@@ -1,0 +1,139 @@
+"""Runtime configuration for the WeChat inbound bridge. Values come from the environment."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def _env_float(name: str, default: float, *, minimum: float, maximum: float) -> float:
+    raw = _env(name)
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return min(max(value, minimum), maximum)
+
+
+def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    raw = _env(name)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return min(max(value, minimum), maximum)
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = _env(name).lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _csv(name: str) -> tuple[str, ...]:
+    raw = _env(name)
+    if not raw:
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+DEFAULT_VIDEO_PATHS = (
+    "/storage/emulated/0/Movies/WeiXin",
+    "/storage/emulated/0/Pictures/WeiXin",
+    "/storage/emulated/0/DCIM/WeiXin",
+    "/sdcard/Movies/WeiXin",
+    "/sdcard/Pictures/WeiXin",
+    "/storage/emulated/0/Android/data/com.tencent.mm/MicroMsg",
+    "/sdcard/Android/data/com.tencent.mm/MicroMsg",
+)
+
+
+@dataclass(frozen=True)
+class BridgeSettings:
+    device_name: str
+    appium_url: str
+    allowlisted_chats: tuple[str, ...]
+    self_display_names: tuple[str, ...]
+    ledger_path: Path
+    media_dir: Path
+    lock_dir: Path
+    sender_url: str
+    reply_token: str
+    webhook_url: str
+    webhook_secret: str
+    drive_credentials_path: str
+    drive_folder_id: str
+    video_media_paths: tuple[str, ...]
+    poll_interval_seconds: float
+    max_lock_seconds: float
+    video_export_timeout_seconds: float
+    webhook_max_attempts: int
+    drive_max_attempts: int
+    cleanup_local_after_delivery: bool
+    bind_host: str
+    bind_port: int
+    http_timeout_seconds: float
+
+    @property
+    def drive_configured(self) -> bool:
+        return bool(self.drive_credentials_path and self.drive_folder_id)
+
+    @property
+    def webhook_configured(self) -> bool:
+        return bool(self.webhook_url)
+
+
+def lock_directory() -> Path:
+    configured = _env("WECHAT_DEVICE_LOCK_DIR") or _env("ZACKS_DEVICE_LOCK_DIR")
+    return Path(configured or "/run/wechat-device")
+
+
+def load_settings() -> BridgeSettings:
+    ledger = Path(_env("WECHAT_BRIDGE_LEDGER_PATH", "/var/lib/wechat-bridge/ledger.sqlite3"))
+    media = Path(_env("WECHAT_BRIDGE_MEDIA_DIR", "/var/lib/wechat-bridge/media"))
+    video_paths = _csv("WECHAT_VIDEO_MEDIA_PATHS") or DEFAULT_VIDEO_PATHS
+    sender = _env("WECHAT_SEND_API_URL", "http://127.0.0.1:7001/v1/wechat/send")
+    return BridgeSettings(
+        device_name=_env("WECHAT_ALLOWED_DEVICE_NAME") or _env("WECHAT_BRIDGE_DEVICE_NAME"),
+        appium_url=_env("WECHAT_APPIUM_URL", "http://127.0.0.1:6002"),
+        allowlisted_chats=_csv("WECHAT_BRIDGE_ALLOWLIST"),
+        self_display_names=_csv("WECHAT_BRIDGE_SELF_NAMES"),
+        ledger_path=ledger,
+        media_dir=media,
+        lock_dir=lock_directory(),
+        sender_url=sender,
+        reply_token=_env("WECHAT_REPLY_API_TOKEN"),
+        webhook_url=_env("GROK_BOT_WEBHOOK_URL"),
+        webhook_secret=_env("GROK_BOT_WEBHOOK_SECRET"),
+        drive_credentials_path=_env("GOOGLE_DRIVE_CREDENTIALS_PATH")
+        or _env("GOOGLE_APPLICATION_CREDENTIALS"),
+        drive_folder_id=_env("GOOGLE_DRIVE_FOLDER_ID"),
+        video_media_paths=video_paths,
+        poll_interval_seconds=_env_float(
+            "WECHAT_BRIDGE_POLL_SECONDS", 4.0, minimum=1.0, maximum=60.0
+        ),
+        max_lock_seconds=_env_float(
+            "WECHAT_BRIDGE_MAX_LOCK_SECONDS", 20.0, minimum=3.0, maximum=45.0
+        ),
+        video_export_timeout_seconds=_env_float(
+            "WECHAT_VIDEO_EXPORT_TIMEOUT_SECONDS", 25.0, minimum=5.0, maximum=90.0
+        ),
+        webhook_max_attempts=_env_int("GROK_BOT_WEBHOOK_MAX_ATTEMPTS", 6, minimum=1, maximum=12),
+        drive_max_attempts=_env_int("GOOGLE_DRIVE_MAX_ATTEMPTS", 5, minimum=1, maximum=10),
+        cleanup_local_after_delivery=_env_bool("WECHAT_BRIDGE_CLEANUP_LOCAL_AFTER_DELIVERY"),
+        bind_host=_env("WECHAT_BRIDGE_HOST", "127.0.0.1"),
+        bind_port=_env_int("WECHAT_BRIDGE_PORT", 7002, minimum=1, maximum=65535),
+        http_timeout_seconds=_env_float(
+            "WECHAT_BRIDGE_HTTP_TIMEOUT_SECONDS", 20.0, minimum=3.0, maximum=120.0
+        ),
+    )

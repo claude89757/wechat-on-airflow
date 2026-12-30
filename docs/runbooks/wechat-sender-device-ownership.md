@@ -4,7 +4,9 @@ The reader and HTTP Sender share `/run/wechat-device/device-<serial>.lock` using
 Linux `flock`. Every phone mutation, Appium create/reset and retained warm session
 must own that lock. The systemd Sender creates a setgid runtime directory owned
 by `wechat-sender`; a reader must have that supplementary group and set
-`ZACKS_DEVICE_LOCK_DIR=/run/wechat-device`. Never delete a held lock file.
+`WECHAT_DEVICE_LOCK_DIR=/run/wechat-device` or `ZACKS_DEVICE_LOCK_DIR=/run/wechat-device`.
+The inbound bridge acquires this lock without waiting and holds it only for a
+bounded sweep, so tennis-court alerts keep priority. Never delete a held lock file.
 
 The Sender retains a warm session for at most five idle seconds by default
 (`WECHAT_WARM_IDLE_SECONDS`, clamped to 0.1–30 seconds). Its expiry callback takes
@@ -15,7 +17,8 @@ retried as a side effect of device recovery.
 
 Deploy through the protected Sender workflow. Install the reader configuration
 only after the runtime directory exists. Observe natural sends and reader sweeps;
-never use the send endpoint for an unapproved synthetic notification.
+never use the send endpoint for an unapproved synthetic notification. Bridge
+setup is documented in [wechat-grok-bot-bridge.md](wechat-grok-bot-bridge.md).
 
 The protected deploy preserves the previously reviewed September 13 idle-session
 hotpatch under a root-only `/var/backups/wechat-sender/legacy-idle-*` directory
