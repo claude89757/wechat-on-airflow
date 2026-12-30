@@ -41,3 +41,7 @@ quota defaults to one free analysis; extra videos get a brief Chinese notice.
 Text-only chats without an active video session can be answered by the optional
 companion agent. Session titles, Drive filenames, and webhook metadata use
 `私聊-<用户名>` / `群聊-<用户名>` and `WECHAT_BRIDGE_GPT_PROJECT_NAME`.
+
+See [wechat_bridge_architecture.md](../wechat_bridge_architecture.md) for the
+component diagram, inbound/callback sequence, naming scheme, and Pi resource
+limits.

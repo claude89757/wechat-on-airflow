@@ -1,5 +1,7 @@
 # WeChat inbound bridge and Grok Bot replies
 
+Architecture and data-flow diagrams: [wechat_bridge_architecture.md](../wechat_bridge_architecture.md).
+
 This runbook installs the optional personal-WeChat bridge on the Raspberry Pi
 that already hosts the Huawei Android phone and `wechat-sender.service`. It does
 not change tennis-court availability alerts, `POST /v1/wechat/send`, or
@@ -147,7 +149,7 @@ Required and optional names:
 | `WECHAT_BRIDGE_MEDIA_TTL_HOURS` | Delete cached media older than this many hours; default `12`. Active `pending_upload` files are kept |
 | `WECHAT_BRIDGE_MEDIA_MAX_MB` | Media cache size cap; default `256`. Oldest unprotected files are evicted first |
 | `WECHAT_BRIDGE_CLEANUP_LOCAL_AFTER_DELIVERY` | Delete local video after webhook success |
-| `HTTP_PROXY` / `HTTPS_PROXY` | Local Pi proxy, usually `http://127.0.0.1:7890` |
+| `HTTP_PROXY` / `HTTPS_PROXY` | Local Pi proxy. Live host currently uses `http://127.0.0.1:7892`; installer examples may still show `7890` |
 | `NO_PROXY` | Must include `127.0.0.1,localhost,::1` |
 
 The Pi cannot reach GitHub or Google directly. Put the proxy values in

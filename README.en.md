@@ -155,6 +155,7 @@ The initial production transition must use the protected `Production Host Core` 
 | Document | Purpose |
 | --- | --- |
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | Current architecture and failure boundaries |
+| [docs/wechat_bridge_architecture.md](./docs/wechat_bridge_architecture.md) | Personal WeChat bridge boundaries, data flow, and callback path |
 | [AGENTS.md](./AGENTS.md) | Repository operating and safety invariants |
 | [config/host-core-contract.yaml](./config/host-core-contract.yaml) | Machine-readable host-core ownership contract |
 | [docs/adr/0012-airflow-host-notification-core.md](./docs/adr/0012-airflow-host-notification-core.md) | Architecture decision and migration principles |
