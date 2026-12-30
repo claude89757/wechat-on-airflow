@@ -22,8 +22,10 @@ LOGGER = logging.getLogger(__name__)
 VISUAL_OCR_OMP_THREAD_LIMIT = "1"
 VISUAL_OCR_TIMEOUT_SECONDS = 20
 CHAT_VIEWPORT = (0.0, 0.105, 1.0, 0.925)
-# Exclude the back arrow, the "..." menu, the Android status bar, and chat content.
-CHAT_HEADER_VIEWPORT = (0.15, 0.045, 0.85, 0.095)
+# Exclude the unread-count badge, back arrow, "..." menu, status bar, and chat content.
+CHAT_HEADER_VIEWPORT = (0.20, 0.045, 0.80, 0.095)
+# Drop left/right avatar columns from chat text OCR; origin_x keeps full-screen coordinates.
+CHAT_TEXT_OCR_X = (0.145, 0.855)
 HEADER_OCR_PSM = "7"
 HEADER_OCR_FALLBACK_PSM = "11"
 HEADER_OCR_FALLBACK_SCALE = 1.5
@@ -51,6 +53,7 @@ MIN_VIDEO_BUBBLE_RATIO = 0.16
 NON_CHAT_MARKERS = ("订场列表", "查找场馆列表")
 _CJK_PATTERN = re.compile(r"[\u4e00-\u9fff]")
 _OCR_TOKEN_PATTERN = re.compile(r"\S+")
+_OCR_NOISE_SYMBOLS = frozenset("|°+=＝·•")
 
 
 @dataclass(frozen=True)
@@ -129,6 +132,13 @@ def chat_header_bounds(width: int, height: int) -> tuple[int, int, int, int]:
     return (left, top, max(right, left + 1), max(bottom, top + 1))
 
 
+def chat_text_ocr_bounds(width: int, height: int) -> tuple[int, int, int, int]:
+    _left, top, _right, bottom = chat_viewport_bounds(width, height)
+    left = round(width * CHAT_TEXT_OCR_X[0])
+    right = round(width * CHAT_TEXT_OCR_X[1])
+    return (left, top, max(right, left + 1), max(bottom, top + 1))
+
+
 def normalize_chat_header(value: str) -> str:
     canonical = canonical_chat_name(value)
     return "".join(character for character in canonical if not character.isspace()).casefold()
@@ -146,6 +156,53 @@ def header_matches_chat_name(header: str, chat_name: str) -> bool:
 
 def join_ocr_header_text(lines: Sequence[OcrBox]) -> str:
     return " ".join(item.text.strip() for item in lines if item.text.strip()).strip()
+
+
+def _ascii_alnum_length(token: str) -> int:
+    return sum(1 for character in token if character.isascii() and character.isalnum())
+
+
+def _token_has_ocr_noise_symbol(token: str) -> bool:
+    return any(character in _OCR_NOISE_SYMBOLS for character in token)
+
+
+def _is_cjk_only_token(token: str) -> bool:
+    return bool(token) and all(_CJK_PATTERN.fullmatch(character) for character in token)
+
+
+def _is_short_ascii_ocr_fragment(token: str) -> bool:
+    if _is_cjk_only_token(token):
+        return False
+    core = _ascii_alnum_length(token)
+    if core == 0:
+        return _token_has_ocr_noise_symbol(token) or any(
+            not character.isalnum() and not character.isspace() for character in token
+        )
+    return core <= 2 or _token_has_ocr_noise_symbol(token)
+
+
+def _is_mixed_case_ascii_fragment(token: str) -> bool:
+    letters = [character for character in token if character.isascii() and character.isalpha()]
+    if len(letters) < 2 or len(letters) > 2:
+        return False
+    return letters[0].isupper() != letters[1].isupper()
+
+
+def _is_fragmented_ascii_ocr_noise(stripped: str, tokens: Sequence[str], cjk: int) -> bool:
+    if cjk > 1:
+        return False
+    fragments = [token for token in tokens if _is_short_ascii_ocr_fragment(token)]
+    if not fragments:
+        return False
+    has_noise_symbol = any(character in _OCR_NOISE_SYMBOLS for character in stripped)
+    if has_noise_symbol:
+        return True
+    mixed_case_fragments = [token for token in fragments if _is_mixed_case_ascii_fragment(token)]
+    if len(mixed_case_fragments) >= 2:
+        return True
+    if len(fragments) >= 3 and mixed_case_fragments:
+        return True
+    return len(fragments) >= 4
 
 
 def is_garbled_ocr_text(text: str) -> bool:
@@ -175,7 +232,7 @@ def is_garbled_ocr_text(text: str) -> bool:
         and all(len(token) <= 4 for token in tokens)
     ):
         return True
-    return False
+    return _is_fragmented_ascii_ocr_noise(stripped, tokens, cjk)
 
 
 def min_video_bubble_size(screen_width: int) -> int:
@@ -749,7 +806,11 @@ def parse_visual_chat_bubbles(
     width, height = image.size
     regions = list(media_regions) if media_regions is not None else media_regions_from_png(png)
     if tsv is None:
-        tsv, bounds, _size = ocr_image_tsv(png, crop_chat_viewport=True, runner=runner)
+        tsv, bounds, _size = ocr_image_tsv(
+            png,
+            crop_bounds=chat_text_ocr_bounds(width, height),
+            runner=runner,
+        )
         lines = parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1])
     else:
         lines = parse_tesseract_tsv(tsv)
