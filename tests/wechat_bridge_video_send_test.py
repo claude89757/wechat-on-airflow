@@ -10,6 +10,7 @@ import pytest
 
 from wechat_bridge.adb import media_scan
 from wechat_bridge.video_send import (
+    GALLERY_HEADER_LABELS,
     GALLERY_LABELS,
     POST_SCAN_SETTLE_SECONDS,
     POST_SEND_SETTLE_SECONDS,
@@ -591,6 +592,247 @@ def test_call_sheet_is_never_mistaken_for_gallery(monkeypatch):
     assert script.send_tapped is False
     assert surface._dismiss_call_sheet_if_open(driver) is True
     assert script.driver.backs == 1
+
+
+HALF_SHEET_WIDTH = 1080
+HALF_SHEET_HEIGHT = 2340
+HALF_SHEET_HEADER_TOP = 649
+HALF_SHEET_HEADER_BOTTOM = 698
+HALF_SHEET_TILE_TOP = 730
+HALF_SHEET_TILE_BOTTOM = 1000
+HALF_SHEET_TILE_RIGHT = 270
+
+
+def _half_sheet_header_tsv(*extra_rows: str) -> str:
+    return _tsv(
+        _word("×", left=48, top=HALF_SHEET_HEADER_TOP, width=36, height=49, word_num=1),
+        _word(
+            "最近项目",
+            left=420,
+            top=HALF_SHEET_HEADER_TOP,
+            width=160,
+            height=49,
+            word_num=2,
+        ),
+        *extra_rows,
+    )
+
+
+def _assert_half_sheet_tile_taps(target: tuple[int, int, int, int, str] | None) -> None:
+    assert target is not None
+    checkbox_x, checkbox_y, center_x, center_y, source = target
+    assert source == "top-left-tile"
+    for tap_x, tap_y in ((checkbox_x, checkbox_y), (center_x, center_y)):
+        assert tap_y > HALF_SHEET_HEADER_BOTTOM
+        assert HALF_SHEET_TILE_TOP <= tap_y <= HALF_SHEET_TILE_BOTTOM
+        assert 0 <= tap_x <= HALF_SHEET_TILE_RIGHT
+    assert center_x == 135
+    assert center_y == 865
+
+
+def test_gallery_header_labels_are_sheet_titles_only():
+    assert GALLERY_HEADER_LABELS == ("最近项目", "图片和视频", "所有视频")
+    assert "原图" not in GALLERY_HEADER_LABELS
+    assert "预览" not in GALLERY_HEADER_LABELS
+
+
+def test_half_sheet_top_left_tile_anchors_below_recent_header(monkeypatch):
+    script = ScriptedWeChat()
+    script.screen = "gallery"
+    script.find_elements = lambda _query: []  # type: ignore[method-assign]
+    script.page_source = lambda: (
+        "<hierarchy>"
+        '<node text="最近项目" content-desc="" bounds="[360,649][720,698]" />'
+        "</hierarchy>"
+    )
+
+    def fake_ocr(_png, crop_chat_viewport=False):
+        return _half_sheet_header_tsv(), (0, 0, 1080, 2340), (1080, 2340)
+
+    monkeypatch.setattr("wechat_bridge.video_send.ocr_image_tsv", fake_ocr)
+    surface = _surface(script)
+    target = surface._newest_gallery_target(script.driver, HALF_SHEET_WIDTH, HALF_SHEET_HEIGHT)
+    _assert_half_sheet_tile_taps(target)
+    checkbox_x, checkbox_y, center_x, center_y, _source = target
+    assert checkbox_y > HALF_SHEET_HEADER_BOTTOM
+    assert center_y > HALF_SHEET_HEADER_BOTTOM
+    assert (checkbox_x, checkbox_y) != (int(1080 * 0.16), int(2340 * 0.20))
+    assert checkbox_y != 280
+    assert center_y != 468
+
+
+def test_half_sheet_ocr_header_anchors_tile_without_accessibility(monkeypatch):
+    script = ScriptedWeChat()
+    script.screen = "gallery"
+    script.find_elements = lambda _query: []  # type: ignore[method-assign]
+    script.page_source = lambda: ""  # type: ignore[method-assign]
+
+    def fake_ocr(_png, crop_chat_viewport=False):
+        return _half_sheet_header_tsv(), (0, 0, 1080, 2340), (1080, 2340)
+
+    monkeypatch.setattr("wechat_bridge.video_send.ocr_image_tsv", fake_ocr)
+    surface = _surface(script)
+    target = surface._newest_gallery_target(script.driver, HALF_SHEET_WIDTH, HALF_SHEET_HEIGHT)
+    _assert_half_sheet_tile_taps(target)
+
+
+def test_half_sheet_ignores_dimmed_chat_duration_above_header(monkeypatch):
+    script = ScriptedWeChat()
+    script.screen = "gallery"
+    script.find_elements = lambda _query: []  # type: ignore[method-assign]
+    script.page_source = lambda: (
+        "<hierarchy>"
+        '<node text="最近项目" content-desc="" bounds="[360,649][720,698]" />'
+        '<node text="0:15" content-desc="" bounds="[80,400][170,432]" />'
+        '<node text="视频" content-desc="chat.mp4" bounds="[60,360][280,520]" />'
+        "</hierarchy>"
+    )
+
+    def fake_ocr(_png, crop_chat_viewport=False):
+        tsv = _half_sheet_header_tsv(
+            _word("0:15", left=90, top=400, width=70, height=32, line_num=2),
+        )
+        return tsv, (0, 0, 1080, 2340), (1080, 2340)
+
+    monkeypatch.setattr("wechat_bridge.video_send.ocr_image_tsv", fake_ocr)
+    surface = _surface(script)
+    target = surface._newest_gallery_target(script.driver, HALF_SHEET_WIDTH, HALF_SHEET_HEIGHT)
+    _assert_half_sheet_tile_taps(target)
+    _checkbox_x, checkbox_y, _center_x, center_y, source = target
+    assert source == "top-left-tile"
+    assert checkbox_y > HALF_SHEET_HEADER_BOTTOM
+    assert center_y > HALF_SHEET_HEADER_BOTTOM
+    assert checkbox_y >= HALF_SHEET_TILE_TOP
+    assert center_y <= HALF_SHEET_TILE_BOTTOM
+
+
+def test_half_sheet_extracts_merged_ocr_duration_below_header(monkeypatch):
+    script = ScriptedWeChat()
+    script.screen = "gallery"
+    script.find_elements = lambda _query: []  # type: ignore[method-assign]
+    script.page_source = lambda: (
+        "<hierarchy>"
+        '<node text="最近项目" content-desc="" bounds="[360,649][720,698]" />'
+        '<node text="0:18" content-desc="" bounds="[90,410][160,438]" />'
+        "</hierarchy>"
+    )
+
+    def fake_ocr(_png, crop_chat_viewport=False):
+        tsv = _half_sheet_header_tsv(
+            _word("0:18", left=90, top=410, width=64, height=28, line_num=2),
+            _word("42", left=40, top=968, width=36, height=32, line_num=3, word_num=1),
+            _word("0:32", left=180, top=968, width=70, height=32, line_num=3, word_num=2),
+            _word("ey", left=270, top=968, width=40, height=32, line_num=3, word_num=3),
+            _word("wis", left=320, top=968, width=50, height=32, line_num=3, word_num=4),
+        )
+        return tsv, (0, 0, 1080, 2340), (1080, 2340)
+
+    monkeypatch.setattr("wechat_bridge.video_send.ocr_image_tsv", fake_ocr)
+    surface = _surface(script)
+    target = surface._newest_gallery_target(script.driver, HALF_SHEET_WIDTH, HALF_SHEET_HEIGHT)
+    assert target is not None
+    checkbox_x, checkbox_y, center_x, center_y, source = target
+    assert source == "ocr-duration"
+    for tap_x, tap_y in ((checkbox_x, checkbox_y), (center_x, center_y)):
+        assert tap_y > HALF_SHEET_HEADER_BOTTOM
+        assert tap_y >= HALF_SHEET_TILE_TOP
+        assert tap_x < HALF_SHEET_TILE_RIGHT + 80
+
+
+def test_gallery_bottom_bar_without_header_keeps_legacy_tile(monkeypatch):
+    script = ScriptedWeChat()
+    script.screen = "gallery"
+    script.find_elements = lambda _query: []  # type: ignore[method-assign]
+    script.page_source = lambda: (
+        "<hierarchy>"
+        '<node text="原图" content-desc="" bounds="[470,2160][560,2200]" />'
+        '<node text="预览" content-desc="" bounds="[48,2160][128,2200]" />'
+        "</hierarchy>"
+    )
+
+    def fake_ocr(_png, crop_chat_viewport=False):
+        tsv = _tsv(
+            _word("预览", left=48, top=2160, width=80, word_num=1),
+            _word("原图", left=470, top=2160, width=80, word_num=2),
+        )
+        return tsv, (0, 0, 1080, 2340), (1080, 2340)
+
+    monkeypatch.setattr("wechat_bridge.video_send.ocr_image_tsv", fake_ocr)
+    surface = _surface(script)
+    target = surface._newest_gallery_target(script.driver, HALF_SHEET_WIDTH, HALF_SHEET_HEIGHT)
+    assert target is not None
+    _checkbox_x, checkbox_y, _center_x, center_y, source = target
+    assert source == "top-left-tile"
+    assert checkbox_y >= int(HALF_SHEET_HEIGHT * 0.12)
+    assert center_y <= int(HALF_SHEET_HEIGHT * 0.28)
+
+
+def test_half_sheet_send_taps_first_tile_not_dimmed_backdrop(monkeypatch):
+    script = ScriptedWeChat(plus_desc=False)
+    script.find_elements = lambda _query: []  # type: ignore[method-assign]
+
+    def page_source() -> str:
+        nodes = []
+        if script.screen == "gallery":
+            nodes.append('<node text="最近项目" content-desc="" bounds="[360,649][720,698]" />')
+            nodes.append('<node text="0:15" content-desc="" bounds="[80,400][170,432]" />')
+        if script.screen in {"gallery", "preview"} and script.video_selected and script.send_label:
+            nodes.append(
+                f'<node text="{script.send_label}" content-desc="" bounds="[860,2140][1040,2260]" />'
+            )
+        return "<hierarchy>" + "".join(nodes) + "</hierarchy>"
+
+    def on_tap(x: int, y: int) -> None:
+        if script.screen == "chat" and x > 900 and y > 2100:
+            script.screen = "plus"
+            return
+        if script.screen == "plus":
+            script.screen = "gallery"
+            return
+        if script.screen == "gallery":
+            if y <= HALF_SHEET_HEADER_BOTTOM:
+                script.screen = "chat"
+                script.video_selected = False
+                return
+            if (
+                HALF_SHEET_TILE_TOP <= y <= HALF_SHEET_TILE_BOTTOM
+                and 0 <= x <= HALF_SHEET_TILE_RIGHT
+            ):
+                script.video_selected = True
+                script.screen = "preview"
+            return
+        if script.screen in {"preview", "gallery"} and script.send_label and y > 1800:
+            script.send_tapped = True
+            script.screen = "chat"
+
+    script.page_source = page_source  # type: ignore[method-assign]
+    script.on_tap = on_tap  # type: ignore[method-assign]
+
+    def fake_ocr(_png, crop_chat_viewport=False):
+        if script.screen == "plus":
+            return _merged_plus_panel_row_tsv(), (0, 0, 1080, 2340), (1080, 2340)
+        if script.screen == "gallery":
+            tsv = _half_sheet_header_tsv(
+                _word("0:15", left=90, top=400, width=70, height=32, line_num=2),
+            )
+            return tsv, (0, 0, 1080, 2340), (1080, 2340)
+        if script.screen == "preview":
+            tsv = _tsv(_word("发送", left=900, top=2160, width=80))
+            return tsv, (0, 0, 1080, 2340), (1080, 2340)
+        return _tsv(), (0, 0, 1080, 2340), (1080, 2340)
+
+    monkeypatch.setattr("wechat_bridge.video_send.ocr_image_tsv", fake_ocr)
+    surface = _surface(script)
+    surface.send_album_video()
+    gallery_taps = [tap for tap in script.driver.taps if 600 <= tap[1] <= 1200]
+    assert gallery_taps
+    for tap_x, tap_y in gallery_taps:
+        assert tap_y > HALF_SHEET_HEADER_BOTTOM
+        assert HALF_SHEET_TILE_TOP <= tap_y <= HALF_SHEET_TILE_BOTTOM
+        assert 0 <= tap_x <= HALF_SHEET_TILE_RIGHT
+    assert script.video_selected is True
+    assert script.send_tapped is True
+    assert script.screen == "chat"
 
 
 def test_media_scan_broadcasts_and_calls_mediastore():

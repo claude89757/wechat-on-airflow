@@ -18,11 +18,13 @@ from wechat_bridge.visual_chat import (
     is_duration_badge,
     ocr_image_tsv,
     parse_tesseract_tsv,
+    parse_tesseract_word_lines,
 )
 
 LOGGER = logging.getLogger(__name__)
 ALBUM_LABELS = ("相册", "图片和视频", "从相册选择")
 GALLERY_LABELS = ("图片和视频", "所有视频", "最近项目", "原图", "预览")
+GALLERY_HEADER_LABELS = ("最近项目", "图片和视频", "所有视频")
 SEND_LABELS = ("发送(1)", "发送（1）", "发送")
 PLUS_LABELS = ("更多功能按钮", "更多", "+")
 CALL_SHEET_VOICE_MARKERS = ("语音通话",)
@@ -167,23 +169,43 @@ class AppiumVideoSurface:
         height: int,
     ) -> tuple[int, int, int, int, str] | None:
         nodes = self._accessibility_nodes(driver)
-        ocr_boxes = self._ocr_boxes(driver)
+        tsv, ocr_bounds = self._ocr_tsv(driver)
+        ocr_boxes = (
+            parse_tesseract_tsv(tsv, origin_x=ocr_bounds[0], origin_y=ocr_bounds[1]) if tsv else []
+        )
         if self._screen_is_call_sheet(driver, nodes=nodes, ocr_boxes=ocr_boxes):
             LOGGER.info("call sheet is not the album gallery")
             return None
+        header_bottom = _gallery_header_bottom(
+            nodes,
+            ocr_boxes,
+            tsv=tsv,
+            origin_x=ocr_bounds[0],
+            origin_y=ocr_bounds[1],
+        )
         duration_nodes = [
             node
             for node in nodes
-            if is_duration_badge(node["text"]) or is_duration_badge(node["desc"])
+            if (is_duration_badge(node["text"]) or is_duration_badge(node["desc"]))
+            and _center_below_header(node["top"], node["bottom"], header_bottom)
         ]
         if duration_nodes:
             newest = min(duration_nodes, key=lambda item: (item["top"], item["left"]))
             return _tile_taps(newest, source="accessibility-duration")
-        video_nodes = [node for node in nodes if _is_gallery_video_node(node["text"], node["desc"])]
+        video_nodes = [
+            node
+            for node in nodes
+            if _is_gallery_video_node(node["text"], node["desc"])
+            and _center_below_header(node["top"], node["bottom"], header_bottom)
+        ]
         if video_nodes:
             newest = min(video_nodes, key=lambda item: (item["top"], item["left"]))
             return _tile_taps(newest, source="accessibility-video")
-        duration_boxes = [box for box in ocr_boxes if is_duration_badge(box.text)]
+        duration_boxes = [
+            box
+            for box in _ocr_duration_boxes(ocr_boxes, tsv, ocr_bounds)
+            if _center_below_header(box.top, box.bottom, header_bottom)
+        ]
         if duration_boxes:
             newest_box = min(duration_boxes, key=lambda item: (item.top, item.left))
             fake_node = {
@@ -198,12 +220,8 @@ class AppiumVideoSurface:
         ) or any(any(label in box.text for label in GALLERY_LABELS) for box in ocr_boxes)
         if not gallery_visible:
             return None
-        left = int(width * 0.04)
-        top = int(height * 0.12)
-        right = int(width * 0.28)
-        bottom = int(height * 0.28)
         return _tile_taps(
-            {"left": left, "top": top, "right": right, "bottom": bottom},
+            _top_left_gallery_tile(width, height, header_bottom),
             source="top-left-tile",
         )
 
@@ -491,6 +509,86 @@ class _SourceElement:
 
     def click(self) -> None:
         self.driver.tap([(self.x, self.y)])
+
+
+def _gallery_header_bottom(
+    nodes: list[dict[str, Any]],
+    ocr_boxes: list[Any],
+    *,
+    tsv: str = "",
+    origin_x: int = 0,
+    origin_y: int = 0,
+) -> int | None:
+    bottoms: list[int] = []
+    for node in nodes:
+        haystack = compact_ocr_text(f"{node['text']}{node['desc']}")
+        if any(compact_ocr_text(label) in haystack for label in GALLERY_HEADER_LABELS):
+            bottoms.append(int(node["bottom"]))
+    if tsv:
+        found = find_ocr_label_from_tsv(
+            tsv,
+            GALLERY_HEADER_LABELS,
+            origin_x=origin_x,
+            origin_y=origin_y,
+        )
+        if found is not None:
+            bottoms.append(int(found.bottom))
+    for box in ocr_boxes:
+        haystack = compact_ocr_text(str(box.text))
+        if any(compact_ocr_text(label) in haystack for label in GALLERY_HEADER_LABELS):
+            bottoms.append(int(box.bottom))
+    if not bottoms:
+        return None
+    return max(bottoms)
+
+
+def _center_below_header(top: int, bottom: int, header_bottom: int | None) -> bool:
+    if header_bottom is None:
+        return True
+    return ((int(top) + int(bottom)) / 2) >= header_bottom
+
+
+def _ocr_duration_boxes(
+    ocr_boxes: list[Any],
+    tsv: str,
+    bounds: tuple[int, int, int, int],
+) -> list[Any]:
+    boxes = [box for box in ocr_boxes if is_duration_badge(str(box.text))]
+    if not tsv:
+        return boxes
+    seen = {(box.left, box.top, box.right, box.bottom, str(box.text)) for box in boxes}
+    for words in parse_tesseract_word_lines(tsv, origin_x=bounds[0], origin_y=bounds[1]):
+        for word in words:
+            if not is_duration_badge(word.text):
+                continue
+            key = (word.left, word.top, word.right, word.bottom, word.text)
+            if key in seen:
+                continue
+            boxes.append(word)
+            seen.add(key)
+    return boxes
+
+
+def _top_left_gallery_tile(
+    width: int,
+    height: int,
+    header_bottom: int | None,
+) -> dict[str, int]:
+    if header_bottom is None:
+        return {
+            "left": int(width * 0.04),
+            "top": int(height * 0.12),
+            "right": int(width * 0.28),
+            "bottom": int(height * 0.28),
+        }
+    tile_size = max(1, width // 4)
+    top = header_bottom + max(16, int(width * 0.03))
+    return {
+        "left": 0,
+        "top": top,
+        "right": tile_size,
+        "bottom": min(height - 1, top + tile_size),
+    }
 
 
 def _tile_taps(node: dict[str, Any], *, source: str) -> tuple[int, int, int, int, str]:
