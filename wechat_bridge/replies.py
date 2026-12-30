@@ -52,6 +52,9 @@ class ReplyService:
             result["replayed"] = True
             return 200, result
         if status == "submission_unknown":
+            reconciled = self.dispatch(idempotency_key)
+            if reconciled.get("success") is True:
+                return 200, reconciled
             return 409, {
                 "success": False,
                 "error": "submission_unknown",
@@ -63,6 +66,13 @@ class ReplyService:
                 "success": False,
                 "error": result.get("error") or "reply_failed",
                 "message": "previous reply failed permanently",
+            }
+        if status == "dispatching":
+            return 202, {
+                "success": False,
+                "queued": True,
+                "error": "dispatching",
+                "message": "reply send is already in flight",
             }
         dispatched = self.dispatch(idempotency_key)
         if dispatched.get("success") is True:

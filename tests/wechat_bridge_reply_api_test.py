@@ -15,19 +15,22 @@ from wechat_bridge.settings import load_settings
 class FakeSender:
     def __init__(self):
         self.calls = []
+        self.status_calls = []
         self.result = {
             "success": True,
             "sent_count": 1,
             "receiver": "Zacks",
             "device_name": "phone",
         }
+        self.status_result = {"status": "not_found"}
 
     def send(self, **kwargs):
         self.calls.append(kwargs)
         return dict(self.result)
 
     def status(self, idempotency_key, payload_hash_value):
-        return {"status": "not_found"}
+        self.status_calls.append((idempotency_key, payload_hash_value))
+        return dict(self.status_result)
 
 
 def _client(tmp_path, sender):
@@ -149,6 +152,90 @@ def test_unknown_sender_outcome_is_not_resent(tmp_path):
         assert first.json()["error"] == "submission_unknown"
         assert second.status_code == 409
         assert len(sender.calls) == 1
+        assert len(sender.status_calls) == 1
+        assert bridge_app.RUNTIME.ledger.get_reply("unknown-key")["status"] == "submission_unknown"
+    finally:
+        patcher.stop()
+        bridge_app.RUNTIME = None
+
+
+def test_unknown_outcome_reconciles_to_sent_when_sender_confirms(tmp_path):
+    sender = FakeSender()
+    sender.result = {
+        "success": False,
+        "error": "submission_unknown",
+        "safe_to_retry": False,
+        "submission_state": "submission_unknown",
+    }
+    client, patcher, sender = _client(tmp_path, sender)
+    payload = {
+        "receiver": "Zacks",
+        "messages": ["hello"],
+        "idempotency_key": "reconcile-key",
+    }
+    try:
+        first = client.post(
+            "/v1/wechat/reply",
+            headers={"Authorization": "Bearer reply-token"},
+            json=payload,
+        )
+        assert first.status_code == 409
+        sender.status_result = {"status": "sent", "confirmed": True, "sent_count": 1}
+        second = client.post(
+            "/v1/wechat/reply",
+            headers={"Authorization": "Bearer reply-token"},
+            json=payload,
+        )
+        assert second.status_code == 200
+        assert second.json()["success"] is True
+        assert second.json().get("reconciled") is True
+        assert len(sender.calls) == 1
+        assert len(sender.status_calls) >= 1
+        stored = bridge_app.RUNTIME.ledger.get_reply("reconcile-key")
+        assert stored is not None
+        assert stored["status"] == "sent"
+        third = client.post(
+            "/v1/wechat/reply",
+            headers={"Authorization": "Bearer reply-token"},
+            json=payload,
+        )
+        assert third.status_code == 200
+        assert third.json().get("replayed") is True
+        assert len(sender.calls) == 1
+    finally:
+        patcher.stop()
+        bridge_app.RUNTIME = None
+
+
+def test_in_flight_dispatch_is_not_started_again(tmp_path):
+    from wechat_bridge.replies import reply_request_hash
+
+    sender = FakeSender()
+    client, patcher, sender = _client(tmp_path, sender)
+    payload = {
+        "receiver": "Zacks",
+        "messages": ["hello"],
+        "idempotency_key": "inflight-key",
+    }
+    try:
+        digest = reply_request_hash("Zacks", ["hello"], "phone")
+        bridge_app.RUNTIME.ledger.claim_reply(
+            idempotency_key="inflight-key",
+            payload_hash_value=digest,
+            receiver="Zacks",
+            messages=["hello"],
+            device_name="phone",
+        )
+        bridge_app.RUNTIME.ledger.begin_reply_dispatch("inflight-key")
+        response = client.post(
+            "/v1/wechat/reply",
+            headers={"Authorization": "Bearer reply-token"},
+            json=payload,
+        )
+        assert response.status_code == 202
+        assert response.json()["error"] == "dispatching"
+        assert sender.calls == []
+        assert bridge_app.RUNTIME.ledger.get_reply("inflight-key")["status"] == "dispatching"
     finally:
         patcher.stop()
         bridge_app.RUNTIME = None

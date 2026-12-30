@@ -410,7 +410,7 @@ class BridgeLedger:
             rows = database.execute(
                 """
                 SELECT * FROM replies
-                WHERE status IN ('queued', 'not_submitted')
+                WHERE status IN ('queued', 'not_submitted', 'submission_unknown')
                   AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
                 ORDER BY created_at
                 LIMIT ?
@@ -440,7 +440,17 @@ class BridgeLedger:
                 if row is None:
                     raise KeyError(idempotency_key)
                 current = row["status"]
-                if current in {"sent", "submission_unknown", "failed"} and status != current:
+                # Terminal sent/failed stay frozen. submission_unknown may move to
+                # sent only when Sender evidence confirms delivery (reconcile).
+                if current in {"sent", "failed"} and status != current:
+                    database.execute("COMMIT")
+                    stored = self.get_reply(idempotency_key)
+                    assert stored is not None
+                    return stored
+                if (
+                    current == "submission_unknown"
+                    and status not in {"sent", "submission_unknown"}
+                ):
                     database.execute("COMMIT")
                     stored = self.get_reply(idempotency_key)
                     assert stored is not None
