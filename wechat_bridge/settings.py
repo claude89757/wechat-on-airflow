@@ -98,6 +98,15 @@ def lock_directory() -> Path:
     return Path(configured or "/run/wechat-device")
 
 
+def resolve_drive_credentials_path() -> str:
+    credential_directory = _env("CREDENTIALS_DIRECTORY")
+    if credential_directory:
+        candidate = Path(credential_directory) / "google-drive.json"
+        if candidate.is_file():
+            return str(candidate)
+    return _env("GOOGLE_DRIVE_CREDENTIALS_PATH") or _env("GOOGLE_APPLICATION_CREDENTIALS")
+
+
 def load_settings() -> BridgeSettings:
     ledger = Path(_env("WECHAT_BRIDGE_LEDGER_PATH", "/var/lib/wechat-bridge/ledger.sqlite3"))
     media = Path(_env("WECHAT_BRIDGE_MEDIA_DIR", "/var/lib/wechat-bridge/media"))
@@ -115,8 +124,7 @@ def load_settings() -> BridgeSettings:
         reply_token=_env("WECHAT_REPLY_API_TOKEN"),
         webhook_url=_env("GROK_BOT_WEBHOOK_URL"),
         webhook_secret=_env("GROK_BOT_WEBHOOK_SECRET"),
-        drive_credentials_path=_env("GOOGLE_DRIVE_CREDENTIALS_PATH")
-        or _env("GOOGLE_APPLICATION_CREDENTIALS"),
+        drive_credentials_path=resolve_drive_credentials_path(),
         drive_folder_id=_env("GOOGLE_DRIVE_FOLDER_ID"),
         video_media_paths=video_paths,
         poll_interval_seconds=_env_float(

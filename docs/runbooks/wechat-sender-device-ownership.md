@@ -16,7 +16,8 @@ closing, so an old timer cannot terminate a new send. Busy acquisition returns
 retried as a side effect of device recovery.
 
 Deploy through the protected Sender workflow. Install the reader configuration
-only after the runtime directory exists. Observe natural sends and reader sweeps;
+only after the runtime directory exists. The inbound bridge installer uses
+`/opt/wechat-bridge-releases` and never checks out `/opt/wechat-on-airflow`. Observe natural sends and reader sweeps;
 never use the send endpoint for an unapproved synthetic notification. Bridge
 setup is documented in [wechat-grok-bot-bridge.md](wechat-grok-bot-bridge.md).
 

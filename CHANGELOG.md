@@ -7,6 +7,9 @@ and operational changes.
 
 ### Added
 
+- WeChat bridge Google Drive uploads can use a personal-account OAuth refresh
+  token when a consumer Drive folder cannot grant a service account storage
+  quota. Service-account mode remains available.
 - Optional Raspberry Pi WeChat bridge that reads allowlisted personal chats,
   relays inbound text and Drive-hosted video to a Grok Bot webhook, and accepts
   authenticated generic replies through the existing Sender without using the
@@ -24,6 +27,15 @@ and operational changes.
 
 ### Fixed
 
+- The WeChat bridge installer now stages each commit under
+  `/opt/wechat-bridge-releases/<commit>` with a `/opt/wechat-bridge/current`
+  symlink, uses a Python 3.11+ standalone virtualenv, and never checks out the
+  live Sender tree `/opt/wechat-on-airflow`. Dry-run no longer requires
+  `bridge.env`, and `--apply --no-start` can stage without starting the unit.
+- `wechat-bridge.service` loads the Drive credential JSON through systemd
+  `LoadCredential`, honors `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` for Google
+  and Grok Bot traffic, and keeps loopback Appium and Sender calls off the
+  proxy.
 - The YDMap scraper client now shell-quotes its URL. The Pi runs the command
   through a shell, so the unquoted `&` backgrounded curl and dropped `days=2`;
   every ftty.ydmap.cn inspection asked for five days and failed with a bare 503.

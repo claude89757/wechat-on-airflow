@@ -1,0 +1,10 @@
+# Standalone Raspberry Pi runtime for wechat-bridge.
+# Compatible with CPython 3.11 and 3.12. The repository Python 3.12 contract
+# in pyproject.toml is unchanged.
+cryptography==50.0.1
+fastapi==0.139.2
+requests==2.34.2
+uvicorn==0.51.0
+pydantic==2.13.4
+Appium-Python-Client==5.3.1
+selenium==4.46.0

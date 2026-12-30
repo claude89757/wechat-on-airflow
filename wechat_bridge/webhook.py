@@ -12,6 +12,8 @@ from typing import Any
 
 import requests
 
+from wechat_bridge.http import outbound_session
+
 LOGGER = logging.getLogger(__name__)
 RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
 
@@ -52,7 +54,7 @@ def post_event(
     session: requests.Session | None = None,
 ) -> None:
     body = encode_payload(payload)
-    client = session or requests.Session()
+    client = session or outbound_session()
     try:
         response = client.post(
             url,

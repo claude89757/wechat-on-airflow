@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from wechat_bridge import APP_NAME
+from wechat_bridge.http import ensure_loopback_no_proxy
 from wechat_bridge.runtime import BridgeRuntime
 from wechat_bridge.settings import load_settings
 
@@ -125,6 +126,7 @@ def main() -> None:
     import uvicorn
 
     logging.basicConfig(level=os.environ.get("WECHAT_BRIDGE_LOG_LEVEL", "INFO"))
+    ensure_loopback_no_proxy()
     settings = load_settings()
     uvicorn.run(
         "wechat_bridge.app:app",

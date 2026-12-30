@@ -10,6 +10,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
+from wechat_bridge.http import session_for_url
+
 LOGGER = logging.getLogger(__name__)
 SAFE_RETRY_ERRORS = {
     "device_busy",
@@ -40,7 +42,7 @@ class SenderClient:
     ):
         self.send_url = send_url
         self.timeout = timeout
-        self.session = session or requests.Session()
+        self.session = session or session_for_url(send_url)
 
     def send(
         self,
