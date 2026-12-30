@@ -890,6 +890,7 @@ class InboundReader:
                 ttl_seconds=self.settings.video_session_ttl_seconds,
             )
             self._issue_task_lease(current)
+            self._supersede_stale_texts(current)
             return True
         user_key = normalize_user_key(
             chat_name=str(current["chat_name"]),
@@ -917,6 +918,7 @@ class InboundReader:
             ttl_seconds=self.settings.video_session_ttl_seconds,
         )
         self._issue_task_lease(current)
+        self._supersede_stale_texts(current)
         if not result.replayed:
             self._enqueue_notice(
                 receiver=str(current["chat_name"]),
@@ -924,6 +926,20 @@ class InboundReader:
                 idempotency_key=f"video-ack:{current['event_id']}",
             )
         return True
+
+    def _supersede_stale_texts(self, row: dict) -> None:
+        superseded = self.ledger.supersede_pending_texts_before(
+            chat_name=str(row["chat_name"]),
+            sender=str(row["sender"]),
+            received_at=str(row.get("received_at") or ""),
+        )
+        if superseded:
+            LOGGER.info(
+                "superseded %s stale text events chat=%s sender=%s",
+                len(superseded),
+                row.get("chat_name"),
+                row.get("sender"),
+            )
 
     def _issue_task_lease(self, row: dict) -> None:
         instruction = str(row.get("paired_text") or "").strip()

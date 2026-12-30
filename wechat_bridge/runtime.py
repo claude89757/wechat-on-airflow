@@ -12,7 +12,7 @@ from wechat_bridge.companion import CompanionAgent, desk_context_key
 from wechat_bridge.device_lock import DeviceLock
 from wechat_bridge.drive import DriveClient, DriveUploadError, upload_with_retry
 from wechat_bridge.http import ensure_loopback_no_proxy
-from wechat_bridge.ledger import BridgeLedger, event_payload
+from wechat_bridge.ledger import BridgeLedger, coalesce_pending_text_rows, event_payload
 from wechat_bridge.media_cleanup import (
     PROTECTED_MEDIA_STATUSES,
     cleanup_media_directory,
@@ -253,57 +253,158 @@ class BridgeRuntime:
             )
 
     def _deliver_webhooks(self) -> None:
+        self._supersede_stale_texts_for_active_videos()
+        processed: set[str] = set()
         for row in self.ledger.due_inbound(("pending_webhook",), limit=10):
+            event_id = str(row["event_id"])
+            if event_id in processed:
+                continue
             if str(row.get("message_type") or "") == "text":
-                route = self.leases.route_follow_up_text(row)
-                if route == "companion" and self._maybe_companion_reply(row):
-                    continue
-                if route == "companion" and self.settings.companion_enabled:
-                    continue
-            elif self._maybe_companion_reply(row):
-                continue
-            if not self.settings.webhook_configured:
-                continue
-            payload = event_payload(row, gpt_project_name=self.settings.gpt_project_name)
-            payload["delivery_status"] = "delivered"
-            payload.update(self.leases.webhook_fields_for_event(row))
-            try:
-                deliver_with_retry(
-                    self.settings.webhook_url,
-                    payload,
-                    secret=self.settings.webhook_secret,
-                    attempts=self.settings.webhook_max_attempts,
-                    timeout=self.settings.http_timeout_seconds,
+                batch = self.ledger.pending_inbound_texts(
+                    chat_name=str(row.get("chat_name") or ""),
+                    sender=str(row.get("sender") or ""),
                 )
-            except WebhookError as exc:
-                retry_at = None
-                status = "failed" if not exc.retryable else "pending_webhook"
-                if exc.retryable:
-                    retry_at = (
-                        (datetime.now(UTC) + timedelta(seconds=20))
-                        .replace(microsecond=0)
-                        .isoformat()
-                        .replace("+00:00", "Z")
-                    )
-                self.ledger.update_inbound(
-                    row["event_id"],
-                    delivery_status=status,
-                    last_error=str(exc),
-                    next_attempt_at=retry_at,
-                    attempt_count=int(row["attempt_count"]) + 1,
-                )
+                if not batch:
+                    processed.add(event_id)
+                    continue
+                for item in batch:
+                    processed.add(str(item["event_id"]))
+                combined = coalesce_pending_text_rows(batch)
+                self._deliver_text_turn(combined, batch)
                 continue
+            processed.add(event_id)
+            self._deliver_webhook_row(row)
+
+    def _deliver_text_turn(self, combined: dict, batch: list[dict]) -> None:
+        route = self.leases.route_follow_up_text(combined)
+        if route == "companion" and self._maybe_companion_reply(combined):
+            self._sync_text_batch_from_primary(combined, batch)
+            return
+        if route == "companion" and self.settings.companion_enabled:
+            return
+        if not self.settings.webhook_configured:
+            return
+        delivered = self._deliver_webhook_row(combined, mark_delivered=False)
+        if delivered:
+            self.ledger.mark_inbound_events(
+                [str(item["event_id"]) for item in batch],
+                delivery_status="delivered",
+                last_error=None,
+            )
+            return
+        primary = self.ledger.get_inbound(str(combined["event_id"]))
+        if primary is None:
+            return
+        siblings = [
+            str(item["event_id"])
+            for item in batch
+            if str(item["event_id"]) != str(combined["event_id"])
+        ]
+        if siblings:
+            self.ledger.mark_inbound_events(
+                siblings,
+                delivery_status=str(primary["delivery_status"]),
+                last_error=primary.get("last_error"),
+                next_attempt_at=primary.get("next_attempt_at"),
+            )
+
+    def _deliver_webhook_row(self, row: dict, *, mark_delivered: bool = True) -> bool:
+        if not self.settings.webhook_configured:
+            return False
+        payload = event_payload(row, gpt_project_name=self.settings.gpt_project_name)
+        payload["delivery_status"] = "delivered"
+        payload.update(self.leases.webhook_fields_for_event(row))
+        try:
+            deliver_with_retry(
+                self.settings.webhook_url,
+                payload,
+                secret=self.settings.webhook_secret,
+                attempts=self.settings.webhook_max_attempts,
+                timeout=self.settings.http_timeout_seconds,
+            )
+        except WebhookError as exc:
+            retry_at = None
+            status = "failed" if not exc.retryable else "pending_webhook"
+            if exc.retryable:
+                retry_at = (
+                    (datetime.now(UTC) + timedelta(seconds=20))
+                    .replace(microsecond=0)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+            self.ledger.update_inbound(
+                row["event_id"],
+                delivery_status=status,
+                last_error=str(exc),
+                next_attempt_at=retry_at,
+                attempt_count=int(row["attempt_count"]) + 1,
+            )
+            return False
+        if mark_delivered:
             self.ledger.update_inbound(
                 row["event_id"],
                 delivery_status="delivered",
                 last_error=None,
             )
-            if self.settings.cleanup_local_after_delivery and row.get("local_file_path"):
-                path = Path(row["local_file_path"])
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    LOGGER.warning("local video cleanup failed event_id=%s", row["event_id"][:12])
+        if self.settings.cleanup_local_after_delivery and row.get("local_file_path"):
+            path = Path(row["local_file_path"])
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                LOGGER.warning("local video cleanup failed event_id=%s", row["event_id"][:12])
+        return True
+
+    def _sync_text_batch_from_primary(self, combined: dict, batch: list[dict]) -> None:
+        primary = self.ledger.get_inbound(str(combined["event_id"]))
+        if primary is None:
+            return
+        status = str(primary.get("delivery_status") or "")
+        if status not in {"delivered", "ignored"}:
+            return
+        siblings = [
+            str(item["event_id"])
+            for item in batch
+            if str(item["event_id"]) != str(combined["event_id"])
+        ]
+        if siblings:
+            self.ledger.mark_inbound_events(
+                siblings,
+                delivery_status=status,
+                last_error=primary.get("last_error"),
+            )
+
+    def _supersede_stale_texts_for_active_videos(self) -> None:
+        seen: set[tuple[str, str]] = set()
+        for row in self.ledger.pending_inbound_texts():
+            chat_name = str(row.get("chat_name") or "")
+            sender = str(row.get("sender") or "")
+            key = (chat_name, sender)
+            if key in seen:
+                continue
+            seen.add(key)
+            video_received_at = self._active_video_received_at(chat_name, sender)
+            if not video_received_at:
+                continue
+            self.ledger.supersede_pending_texts_before(
+                chat_name=chat_name,
+                sender=sender,
+                received_at=video_received_at,
+            )
+
+    def _active_video_received_at(self, chat_name: str, sender: str) -> str | None:
+        lease = self.ledger.get_active_task_lease(chat_name=chat_name, sender=sender)
+        event_id = str(lease["event_id"]) if lease is not None else ""
+        if not event_id:
+            session = self.ledger.get_active_video_session(chat_name=chat_name, sender=sender)
+            if session is None:
+                return None
+            event_id = str(session.get("event_id") or "")
+        if not event_id:
+            return None
+        video = self.ledger.get_inbound(event_id)
+        if video is None:
+            return None
+        return str(video.get("received_at") or "") or None
 
     def _maybe_companion_reply(self, row: dict) -> bool:
         if not self.settings.companion_enabled:
