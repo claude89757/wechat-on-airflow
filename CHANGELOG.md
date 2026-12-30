@@ -7,6 +7,14 @@ and operational changes.
 
 ### Added
 
+- WeChat bridge issues a one-time short-TTL Task Lease when a video is admitted,
+  accepts GPT callbacks on `/v1/wechat/video-callback/{lease_token}` without a
+  static Bearer token, and caps follow-up analysis turns before returning later
+  text to 售前客服 replies.
+- WeChat bridge text-only 售前客服 now defaults to `deepseek-flash` with thinking
+  disabled, clips replies to one or two short sentences, and isolates rate-limit
+  state by `private:<chat>` versus `group:<group name>`. Env names stay
+  `WECHAT_BRIDGE_COMPANION_*`.
 - WeChat bridge now watches `Zacks*` group chats by prefix, relays group text
   only when the bot is mentioned, and pairs a nearby group video from the same
   sender with that `@Zacks` instruction before Drive upload and webhook

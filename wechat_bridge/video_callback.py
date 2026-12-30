@@ -175,6 +175,7 @@ class VideoCallbackService:
             }
             self.ledger.mark_video_callback(idempotency_key, "sent", result=result)
             self.ledger.close_video_sessions_for_chat(row["receiver"])
+            self.ledger.complete_active_task_leases_for_chat(row["receiver"])
             return result
         except DriveDownloadError as exc:
             retry_at = None

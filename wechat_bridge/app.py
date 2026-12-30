@@ -96,6 +96,50 @@ class VideoCallbackRequest(BaseModel):
         return cleaned or None
 
 
+class LeaseVideoCallbackRequest(BaseModel):
+    file_id: str = Field(min_length=1)
+    receiver: str | None = None
+    caption: str | None = None
+    filename: str | None = None
+    idempotency_key: str | None = Field(default=None, max_length=256)
+
+    @field_validator("file_id")
+    @classmethod
+    def non_blank_file_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("value must not be blank")
+        return value.strip()
+
+    @field_validator("receiver", "caption", "filename", "idempotency_key")
+    @classmethod
+    def optional_lease_strip(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class TaskLeaseMintRequest(BaseModel):
+    chat_name: str = Field(min_length=1)
+    sender: str | None = None
+    event_id: str | None = Field(default=None, max_length=256)
+
+    @field_validator("chat_name")
+    @classmethod
+    def non_blank_chat_name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("value must not be blank")
+        return value.strip()
+
+    @field_validator("sender", "event_id")
+    @classmethod
+    def optional_mint_strip(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
 class QuotaUpdateRequest(BaseModel):
     user: str = Field(min_length=1)
     action: str = Field(min_length=1)
@@ -147,6 +191,9 @@ def healthz():
         "companion": runtime.companion.status(),
         "gpt_project_name": settings.gpt_project_name,
         "free_video_limit": settings.free_video_limit,
+        "public_base_url_configured": bool(settings.public_base_url),
+        "task_lease_ttl_seconds": settings.task_lease_ttl_seconds,
+        "task_max_turns": settings.task_max_turns,
     }
 
 
@@ -182,6 +229,34 @@ def video_callback(
         idempotency_key=request.idempotency_key,
     )
     return JSONResponse(status_code=status, content=payload)
+
+
+@app.post("/v1/wechat/video-callback/{lease_token}")
+def lease_video_callback(lease_token: str, request: LeaseVideoCallbackRequest):
+    status, payload = get_runtime().leases.handle_callback(
+        lease_token,
+        file_id=request.file_id,
+        caption=request.caption,
+        filename=request.filename,
+        idempotency_key=request.idempotency_key,
+        receiver=request.receiver,
+    )
+    return JSONResponse(status_code=status, content=payload)
+
+
+@app.post("/v1/wechat/task-lease")
+def mint_task_lease(
+    request: TaskLeaseMintRequest,
+    authorization: str | None = Header(default=None),
+):
+    if not _authorized(authorization):
+        return _json_error(401, "unauthorized", "reply token is missing or invalid")
+    payload = get_runtime().leases.mint(
+        chat_name=request.chat_name,
+        sender=request.sender or request.chat_name,
+        event_id=request.event_id,
+    )
+    return payload
 
 
 def _quota_user_key(

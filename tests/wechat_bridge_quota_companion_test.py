@@ -152,7 +152,7 @@ def test_companion_replies_to_text_only_users_without_api_key(tmp_path):
             enabled=True,
             api_key="",
             base_url="https://api.deepseek.com/v1",
-            model="deepseek-chat",
+            model="deepseek-flash",
             timeout_seconds=2,
         ),
     )
@@ -175,7 +175,7 @@ def test_companion_replies_to_text_only_users_without_api_key(tmp_path):
     assert runtime.companion.status() == {
         "enabled": True,
         "configured": False,
-        "model": "deepseek-chat",
+        "model": "deepseek-flash",
     }
 
 
@@ -191,7 +191,7 @@ def test_active_video_session_routes_follow_up_text_away_from_companion(tmp_path
             enabled=True,
             api_key="",
             base_url="https://api.deepseek.com/v1",
-            model="deepseek-chat",
+            model="deepseek-flash",
             timeout_seconds=2,
         ),
     )

@@ -1,4 +1,4 @@
-"""Lightweight text-only companion replies through an OpenAI-compatible API."""
+"""Pre-sales customer-service desk replies through an OpenAI-compatible API."""
 
 from __future__ import annotations
 
@@ -8,14 +8,25 @@ from typing import Any
 import requests
 
 from wechat_bridge.http import outbound_session
+from wechat_bridge.matching import canonical_chat_name
 from wechat_bridge.outbound import COMPANION_ERROR_REPLY, COMPANION_FALLBACK_REPLY, brief_reply
 
 LOGGER = logging.getLogger(__name__)
 SYSTEM_PROMPT = (
-    "你是微信里的网球助手，说话要像朋友，简短、自然、温和。"
-    "每次只回一两句中文，不要列点，不要发链接或编号。"
-    "可以回答简单问题，并轻轻邀请对方发一段打球视频来做动作分析。"
+    "你是售前客服，负责简短接待微信里的网球咨询。"
+    "默认只回一句中文，最多两句。语气克制，像真人说话。"
+    "不要列点，不要发链接，不要客套铺垫，不要重复邀请。"
+    "可以简短回答简单问题；只有自然时才提一句可以发网球视频。"
 )
+THINKING_DISABLED = {"type": "disabled"}
+
+
+def desk_context_key(*, chat_name: str, is_group: bool) -> str:
+    """Isolate desk rate-limit state: one private user, or one shared group."""
+    identity = canonical_chat_name(chat_name)
+    if is_group:
+        return f"group:{identity}"
+    return f"private:{identity}"
 
 
 class CompanionError(RuntimeError):
@@ -63,7 +74,7 @@ class CompanionAgent:
         try:
             content = self._complete(user_text)
         except CompanionError:
-            LOGGER.warning("companion completion failed; using fallback")
+            LOGGER.warning("pre-sales desk completion failed; using fallback")
             if self.fallback_enabled:
                 return brief_reply(COMPANION_ERROR_REPLY)
             return None
@@ -84,8 +95,9 @@ class CompanionAgent:
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": user_text[:500]},
                     ],
-                    "max_tokens": 120,
-                    "temperature": 0.6,
+                    "max_tokens": 80,
+                    "temperature": 0.4,
+                    "thinking": THINKING_DISABLED,
                 },
                 timeout=self.timeout_seconds,
             )

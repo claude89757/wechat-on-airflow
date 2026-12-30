@@ -11,6 +11,11 @@ def test_short_human_messages_are_preserved():
     assert normalize_outbound_text(QUOTA_EXHAUSTED_REPLY) == QUOTA_EXHAUSTED_REPLY
 
 
+def test_desk_replies_clip_to_two_sentences():
+    cleaned = normalize_outbound_text("先热身。再练正手。最后记得拉伸放松。")
+    assert cleaned == "先热身。再练正手。"
+
+
 def test_urls_and_bullet_walls_are_collapsed():
     cleaned = normalize_outbound_text(
         "分析好了 https://drive.google.com/file/d/abc12345678901234567/view\n"
