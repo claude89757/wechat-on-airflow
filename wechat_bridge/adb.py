@@ -89,6 +89,36 @@ def media_scan(device_name: str, remote_path: str, *, timeout: int = 12) -> None
         uri,
         timeout=timeout,
     )
+    _media_store_scan_file(device_name, remote_path, timeout=timeout)
+
+
+def _media_store_scan_file(device_name: str, remote_path: str, *, timeout: int) -> None:
+    args = [remote_path]
+    if not remote_path.startswith("file://"):
+        args.append(f"file://{remote_path}")
+    for arg in args:
+        try:
+            result = run_adb(
+                device_name,
+                "shell",
+                "content",
+                "call",
+                "--uri",
+                "content://media",
+                "--method",
+                "scan_file",
+                "--arg",
+                arg,
+                timeout=timeout,
+                text=True,
+            )
+        except AdbError:
+            LOGGER.info("mediastore scan_file skipped")
+            continue
+        if result.returncode == 0:
+            LOGGER.info("mediastore scan_file accepted")
+            return
+    LOGGER.info("mediastore scan_file unavailable")
 
 
 def pull(device_name: str, remote_path: str, local_path: Path, *, timeout: int = 60) -> Path:

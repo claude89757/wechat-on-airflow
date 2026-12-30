@@ -966,14 +966,17 @@ class InboundReader:
         skipped: set[int] = set()
         by_chat: dict[str, list[IncomingMessage]] = {}
         for item in messages:
-            if not _is_visual_message(item) or item.message_type != "text":
+            if not _is_visual_message(item) or item.message_type not in {"text", "video"}:
                 continue
             by_chat.setdefault(item.chat_name, []).append(item)
         for chat_name, bubbles in by_chat.items():
             previous = self.ledger.get_visual_snapshot(chat_name)
             unmatched_previous = list(previous)
             for bubble in sorted(bubbles, key=lambda item: (item.top, item.left)):
-                match_index = _match_shifted_bubble(bubble, unmatched_previous)
+                if bubble.message_type == "video":
+                    match_index = _match_shifted_video_bubble(bubble, unmatched_previous)
+                else:
+                    match_index = _match_shifted_bubble(bubble, unmatched_previous)
                 if match_index is None:
                     continue
                 unmatched_previous.pop(match_index)
@@ -1126,6 +1129,8 @@ class InboundReader:
 
 _BOUNDS_PATTERN = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 _X_SHIFT_TOLERANCE = 36
+_Y_STAY_TOLERANCE = 24
+_VIDEO_SIZE_TOLERANCE = 64
 
 
 def _bounds_value(bounds: str, index: int) -> int:
@@ -1151,6 +1156,44 @@ def _match_shifted_bubble(
         if abs(right - bubble.right) > _X_SHIFT_TOLERANCE:
             continue
         return index
+    return None
+
+
+def _match_shifted_video_bubble(
+    bubble: IncomingMessage,
+    previous: list[dict],
+) -> int | None:
+    for index, item in enumerate(previous):
+        if str(item.get("message_type") or "") != "video":
+            continue
+        previous_text = str(item.get("text") or "")
+        if (
+            is_duration_badge(previous_text)
+            and is_duration_badge(bubble.text)
+            and previous_text != bubble.text
+        ):
+            continue
+        left = int(item.get("left") or 0)
+        right = int(item.get("right") or 0)
+        top = int(item.get("top") or 0)
+        bottom = int(item.get("bottom") or 0)
+        if abs(left - bubble.left) > _X_SHIFT_TOLERANCE:
+            continue
+        if abs(right - bubble.right) > _X_SHIFT_TOLERANCE:
+            continue
+        previous_width = max(right - left, 1)
+        previous_height = max(bottom - top, 1)
+        current_width = max(bubble.right - bubble.left, 1)
+        current_height = max(bubble.bottom - bubble.top, 1)
+        size_ok = (
+            abs(previous_width - current_width) <= _VIDEO_SIZE_TOLERANCE
+            and abs(previous_height - current_height) <= _VIDEO_SIZE_TOLERANCE
+        )
+        moved_up = bubble.top + _Y_STAY_TOLERANCE < top
+        if bubble.top > top + _Y_STAY_TOLERANCE:
+            continue
+        if size_ok or moved_up:
+            return index
     return None
 
 

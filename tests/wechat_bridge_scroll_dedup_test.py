@@ -1,5 +1,7 @@
 """Vertical scroll shifts must not re-record the same inbound text bubble."""
 
+from dataclasses import replace
+
 from wechat_bridge.ledger import BridgeLedger
 from wechat_bridge.reader import InboundReader, IncomingMessage
 from wechat_bridge.settings import BridgeSettings
@@ -47,7 +49,7 @@ class FakeSurface:
         return list(self.messages)
 
     def save_latest_video(self, chat_name):
-        raise AssertionError("no video export")
+        return None
 
     def close(self):
         return None
@@ -91,6 +93,64 @@ def test_scroll_shift_does_not_rerecord_same_text_bubble(tmp_path):
     stored = ledger.get_inbound(third[0])
     assert stored is not None
     assert stored["text"] == "再发一条新的"
+
+
+def _video(*, top: int, text: str = "0:32", left: int = 168, right: int = 430) -> IncomingMessage:
+    return IncomingMessage(
+        chat_name="Tt",
+        sender="Tt",
+        message_type="video",
+        text=text,
+        received_at="1",
+        fingerprint=f"ocr:Tt:{left},{top},{right},{top + 220}:{text}",
+        left=left,
+        top=top,
+        right=right,
+        bottom=top + 220,
+    )
+
+
+def test_scroll_shift_does_not_rerecord_same_video_bubble(tmp_path):
+    settings = replace(_settings(tmp_path), video_export_timeout_seconds=0.01)
+    ledger = BridgeLedger(settings.ledger_path)
+    reader = InboundReader(
+        settings,
+        ledger,
+        notification_surface=FakeSurface([]),
+        chat_surface_factory=lambda: FakeSurface([_video(top=420)]),
+    )
+    first = reader.sweep(deadline=10**9)
+    assert len(first) == 1
+    reader.chat_surface_factory = lambda: FakeSurface([_video(top=250)])
+    second = reader.sweep(deadline=10**9)
+    assert second == []
+    reader.chat_surface_factory = lambda: FakeSurface([_video(top=140)])
+    third = reader.sweep(deadline=10**9)
+    assert third == []
+    stored = ledger.get_inbound(first[0])
+    assert stored is not None
+    assert stored["message_type"] == "video"
+
+
+def test_new_video_at_bottom_is_recorded_after_existing_video_scrolls_up(tmp_path):
+    settings = replace(_settings(tmp_path), video_export_timeout_seconds=0.01)
+    ledger = BridgeLedger(settings.ledger_path)
+    reader = InboundReader(
+        settings,
+        ledger,
+        notification_surface=FakeSurface([]),
+        chat_surface_factory=lambda: FakeSurface([_video(top=420, text="0:32")]),
+    )
+    first = reader.sweep(deadline=10**9)
+    assert len(first) == 1
+    reader.chat_surface_factory = lambda: FakeSurface(
+        [_video(top=180, text="0:32"), _video(top=460, text="0:18")]
+    )
+    second = reader.sweep(deadline=10**9)
+    assert len(second) == 1
+    stored = ledger.get_inbound(second[0])
+    assert stored is not None
+    assert stored["text"] == "0:18"
 
 
 def test_identical_text_new_bubble_is_kept_when_previous_scrolled_away(tmp_path):
