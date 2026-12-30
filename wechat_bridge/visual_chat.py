@@ -388,6 +388,86 @@ def parse_tesseract_tsv(
     return lines
 
 
+def parse_tesseract_word_lines(
+    value: str,
+    *,
+    origin_x: int = 0,
+    origin_y: int = 0,
+) -> list[list[OcrBox]]:
+    grouped_words: dict[tuple[str, str, str], list[OcrBox]] = {}
+    for row in csv.DictReader(io.StringIO(value), delimiter="\t"):
+        if str(row.get("level") or "").strip() != "5":
+            continue
+        text = (row.get("text") or "").strip()
+        if not text:
+            continue
+        try:
+            left = int(row["left"])
+            top = int(row["top"])
+            right = left + int(row["width"])
+            bottom = top + int(row["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        key = (
+            str(row.get("block_num") or ""),
+            str(row.get("par_num") or ""),
+            str(row.get("line_num") or ""),
+        )
+        grouped_words.setdefault(key, []).append(
+            OcrBox(
+                text=text,
+                left=origin_x + left,
+                top=origin_y + top,
+                right=origin_x + right,
+                bottom=origin_y + bottom,
+            )
+        )
+
+    lines: list[list[OcrBox]] = []
+    for words in grouped_words.values():
+        words.sort(key=lambda item: (item.left, item.top))
+        lines.append(words)
+    lines.sort(
+        key=lambda items: (min(item.top for item in items), min(item.left for item in items))
+    )
+    return lines
+
+
+def _union_ocr_boxes(boxes: Sequence[OcrBox], *, text: str) -> OcrBox:
+    return OcrBox(
+        text=text,
+        left=min(item.left for item in boxes),
+        top=min(item.top for item in boxes),
+        right=max(item.right for item in boxes),
+        bottom=max(item.bottom for item in boxes),
+    )
+
+
+def find_ocr_label_in_word_lines(
+    word_lines: Sequence[Sequence[OcrBox]],
+    labels: Sequence[str] = SAVE_VIDEO_LABELS,
+) -> tuple[OcrBox, str] | None:
+    ordered_labels = sorted(
+        (label for label in labels if compact_ocr_text(label)),
+        key=lambda label: len(compact_ocr_text(label)),
+        reverse=True,
+    )
+    for label in ordered_labels:
+        compact_label = compact_ocr_text(label)
+        for words in word_lines:
+            for start in range(len(words)):
+                compact = ""
+                matched: list[OcrBox] = []
+                for word in words[start:]:
+                    compact += compact_ocr_text(word.text)
+                    matched.append(word)
+                    if compact == compact_label:
+                        return _union_ocr_boxes(matched, text=label), label
+                    if len(compact) >= len(compact_label):
+                        break
+    return None
+
+
 def run_tesseract_tsv(
     image_path: Path,
     *,

@@ -31,6 +31,9 @@ and operational changes.
 
 ### Fixed
 
+- WeChat bridge now taps `保存视频` from word-level OCR boxes on the WeChat
+  8.0.80 bottom action sheet, instead of the merged horizontal menu-row box
+  that landed on the adjacent `定位到聊天` control.
 - WeChat bridge now saves inbound videos on WeChat 8.0.80 by opening the
   `ImageGalleryUI` bottom-right `…` menu or a center long-press, matching
   space-separated OCR `保存 视频`, and backing off failed `pending_export`
