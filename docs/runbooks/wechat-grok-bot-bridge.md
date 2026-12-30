@@ -27,7 +27,8 @@ not change tennis-court availability alerts, `POST /v1/wechat/send`, or
    thumbnail. Chat screenshots are read only after the top navigation header
    matches the requested chat name. Already pending video exports run at the
    start of the next phone sweep so chat OCR cannot exhaust the lock budget
-   first.
+   first. Failed video exports stay `pending_export` with a 30/60/120/300s
+   backoff so a stuck save cannot retry every poll interval.
 6. Accepts authenticated generic text replies and sends them through the
    existing Sender with caller-supplied idempotency keys.
 

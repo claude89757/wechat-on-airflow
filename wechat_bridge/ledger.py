@@ -8,7 +8,7 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -30,10 +30,23 @@ REPLY_STATUSES = {
     "submission_unknown",
     "failed",
 }
+VIDEO_EXPORT_RETRY_BACKOFF_SECONDS = (30, 60, 120, 300)
 
 
 def utc_now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def video_export_backoff_seconds(attempt_count: int) -> int:
+    index = min(max(int(attempt_count), 1), len(VIDEO_EXPORT_RETRY_BACKOFF_SECONDS)) - 1
+    return VIDEO_EXPORT_RETRY_BACKOFF_SECONDS[index]
+
+
+def video_export_retry_at(attempt_count: int, *, now: datetime | None = None) -> str:
+    stamp = (now or datetime.now(UTC)) + timedelta(
+        seconds=video_export_backoff_seconds(attempt_count)
+    )
+    return stamp.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def payload_hash(payload: dict[str, Any]) -> str:

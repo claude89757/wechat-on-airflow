@@ -54,6 +54,10 @@ NON_CHAT_MARKERS = ("订场列表", "查找场馆列表")
 _CJK_PATTERN = re.compile(r"[\u4e00-\u9fff]")
 _OCR_TOKEN_PATTERN = re.compile(r"\S+")
 _OCR_NOISE_SYMBOLS = frozenset("|°+=＝·•")
+_OCR_WORD_LIKE_TOKEN = re.compile(r"[A-Za-z0-9]{2,}")
+_OCR_ALNUM_CORE = re.compile(r"[A-Za-z0-9]+")
+_OCR_DASH_BOX_PATTERN = re.compile(r"[—–―−‐‑‒─━═]+")
+_SHORT_USER_REPLY_WORDS = frozenset({"ok", "yes", "bgm"})
 
 
 @dataclass(frozen=True)
@@ -205,13 +209,54 @@ def _is_fragmented_ascii_ocr_noise(stripped: str, tokens: Sequence[str], cjk: in
     return len(fragments) >= 4
 
 
+def compact_ocr_text(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+def _is_genuine_short_user_reply(stripped: str) -> bool:
+    compact = compact_ocr_text(stripped)
+    if compact.isdigit():
+        return True
+    return compact.casefold() in _SHORT_USER_REPLY_WORDS
+
+
+def _ascii_alnum_core(token: str) -> str:
+    return "".join(_OCR_ALNUM_CORE.findall(token))
+
+
+def _is_short_symbol_ocr_noise(stripped: str, tokens: Sequence[str], cjk: int) -> bool:
+    if cjk > 0 or _is_genuine_short_user_reply(stripped):
+        return False
+    if not _OCR_WORD_LIKE_TOKEN.search(stripped):
+        return True
+    has_dash_or_box = bool(_OCR_DASH_BOX_PATTERN.search(stripped))
+    has_symbol_noise = any(
+        not character.isalnum()
+        and not character.isspace()
+        and _CJK_PATTERN.fullmatch(character) is None
+        for character in stripped
+    )
+    if not has_dash_or_box and not has_symbol_noise:
+        return False
+    short_ascii_fragments = [token for token in tokens if 1 <= len(_ascii_alnum_core(token)) <= 2]
+    if not short_ascii_fragments:
+        return False
+    has_long_word = any(len(_ascii_alnum_core(token)) >= 3 for token in tokens)
+    return has_dash_or_box or not has_long_word
+
+
 def is_garbled_ocr_text(text: str) -> bool:
     stripped = text.strip()
     if not stripped or stripped == "[视频]":
         return False
+    if _is_genuine_short_user_reply(stripped):
+        return False
     if any(marker in stripped for marker in NON_CHAT_MARKERS):
         return True
     cjk = len(_CJK_PATTERN.findall(stripped))
+    tokens = _OCR_TOKEN_PATTERN.findall(stripped)
+    if _is_short_symbol_ocr_noise(stripped, tokens, cjk):
+        return True
     symbols = sum(
         1
         for character in stripped
@@ -219,7 +264,6 @@ def is_garbled_ocr_text(text: str) -> bool:
         and not character.isspace()
         and _CJK_PATTERN.fullmatch(character) is None
     )
-    tokens = _OCR_TOKEN_PATTERN.findall(stripped)
     if symbols >= 3 and len(tokens) >= 5:
         return True
     if symbols >= 4 and cjk <= 2:
@@ -848,7 +892,10 @@ def find_ocr_label(
     labels: Sequence[str] = SAVE_VIDEO_LABELS,
 ) -> OcrBox | None:
     for label in labels:
+        compact_label = compact_ocr_text(label)
+        if not compact_label:
+            continue
         for line in lines:
-            if label in line.text.replace(" ", ""):
+            if compact_label in compact_ocr_text(line.text):
                 return line
     return None
