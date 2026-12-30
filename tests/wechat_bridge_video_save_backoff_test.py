@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -16,7 +17,12 @@ from wechat_bridge.ledger import (
 )
 from wechat_bridge.reader import AppiumChatSurface, InboundReader
 from wechat_bridge.settings import BridgeSettings
-from wechat_bridge.visual_chat import is_garbled_ocr_text
+from wechat_bridge.visual_chat import (
+    find_ocr_label_in_word_lines,
+    is_garbled_ocr_text,
+    parse_tesseract_tsv,
+    parse_tesseract_word_lines,
+)
 
 TSV_HEADER = (
     "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext"
@@ -70,6 +76,22 @@ def _save_label_tsv(text: str = "保存 视频") -> str:
             (
                 TSV_HEADER,
                 f"5\t1\t1\t1\t1\t1\t55\t2056\t106\t25\t92\t{text}",
+            )
+        )
+        + "\n"
+    )
+
+
+def _merged_save_menu_tsv() -> str:
+    # Live WeChat 8.0.80 bottom sheet: Tesseract splits the words, but the
+    # line-level merge spans the whole icon row from x=55 to x=739.
+    return (
+        "\n".join(
+            (
+                TSV_HEADER,
+                "5\t1\t1\t1\t1\t1\t55\t2056\t51\t25\t92\t保存",
+                "5\t1\t1\t1\t1\t2\t108\t2056\t52\t25\t92\t视频",
+                "5\t1\t1\t1\t1\t3\t220\t2056\t519\t25\t92\t定位到此聊天",
             )
         )
         + "\n"
@@ -190,9 +212,46 @@ def test_tap_save_video_label_matches_spaced_ocr_and_taps_icon(monkeypatch):
 
     assert surface._tap_save_video_label() is True
     assert captured["crop"] is False
-    expected_y = max(0, 2068 - int(2340 * 0.04))
+    expected_y = max(0, 2068 - int(2340 * 0.045))
     assert driver.taps == [(108, expected_y)]
-    assert expected_y == 1975
+    assert expected_y == 1963
+
+
+def test_tap_save_video_label_uses_word_boxes_on_merged_menu_row(monkeypatch, caplog):
+    png = _png()
+    driver = _FakeDriver(png)
+    surface = _surface(driver)
+    tsv = _merged_save_menu_tsv()
+    merged = parse_tesseract_tsv(tsv)
+    assert len(merged) == 1
+    assert merged[0].left == 55
+    assert merged[0].right == 739
+    assert int(merged[0].center_x) == 397
+    word_lines = parse_tesseract_word_lines(tsv)
+    found = find_ocr_label_in_word_lines(word_lines)
+    assert found is not None
+    match, label = found
+    assert label == "保存视频"
+    assert match.left == 55
+    assert match.right == 160
+
+    def fake_ocr(png_bytes, *, crop_chat_viewport=True, **_kwargs):
+        return tsv, (0, 0, 1080, 2340), (1080, 2340)
+
+    monkeypatch.setattr("wechat_bridge.reader.ocr_image_tsv", fake_ocr)
+    monkeypatch.setattr("wechat_bridge.reader.time.sleep", lambda _seconds: None)
+
+    with caplog.at_level(logging.INFO, logger="wechat_bridge.reader"):
+        assert surface._tap_save_video_label() is True
+    tap_x, tap_y = driver.taps[0]
+    expected_y = max(0, 2068 - int(2340 * 0.045))
+    assert 55 <= tap_x <= 160
+    assert tap_x == 108
+    assert tap_x != 397
+    assert tap_y == expected_y
+    assert expected_y == 1963
+    assert "visual save-video tap label=保存视频" in caplog.text
+    assert f"tap=({tap_x}, {tap_y})" in caplog.text
 
 
 def test_save_latest_video_taps_bottom_right_more_button(monkeypatch):
@@ -215,7 +274,7 @@ def test_save_latest_video_taps_bottom_right_more_button(monkeypatch):
     assert (972, 187) not in driver.taps
     assert driver.taps[0] == (320, 1400)
     assert more in driver.taps
-    assert driver.taps.index(more) < driver.taps.index((108, 1975))
+    assert driver.taps.index(more) < driver.taps.index((108, 1963))
     assert driver.scripts == []
     assert driver.backs == 2
     assert surface.operator.returned is True
@@ -240,7 +299,7 @@ def test_save_latest_video_falls_back_to_center_long_press(monkeypatch):
     surface.save_latest_video("Tt")
 
     assert driver.scripts == [("mobile: longClickGesture", {"x": 540, "y": 1170, "duration": 1000})]
-    assert (108, 1975) in driver.taps
+    assert (108, 1963) in driver.taps
     assert ocr_calls["n"] == 2
     assert driver.backs == 2
 
@@ -264,7 +323,7 @@ def test_save_latest_video_long_press_falls_back_to_swipe(monkeypatch):
     surface.save_latest_video("Tt")
 
     assert driver.swipes == [(540, 1170, 540, 1170, 1000)]
-    assert (108, 1975) in driver.taps
+    assert (108, 1963) in driver.taps
 
 
 def test_video_export_backoff_schedule():

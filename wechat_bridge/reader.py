@@ -30,14 +30,13 @@ from wechat_bridge.visual_chat import (
     ChatBubble,
     MediaRegion,
     classify_visual_text,
-    compact_ocr_text,
-    find_ocr_label,
+    find_ocr_label_in_word_lines,
     header_matches_chat_name,
     is_duration_badge,
     is_garbled_ocr_text,
     latest_inbound_video_bubble,
     ocr_image_tsv,
-    parse_tesseract_tsv,
+    parse_tesseract_word_lines,
     parse_visual_chat_bubbles,
     verify_chat_header,
 )
@@ -422,27 +421,19 @@ class AppiumChatSurface:
             return False
         # ocr_image_tsv -> run_tesseract_tsv keeps OMP_THREAD_LIMIT=1.
         tsv, bounds, size = ocr_image_tsv(png, crop_chat_viewport=False)
-        lines = parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1])
-        match = None
-        for label in SAVE_VIDEO_LABELS:
-            compact_label = compact_ocr_text(label)
-            for line in lines:
-                if compact_label and compact_label in compact_ocr_text(line.text):
-                    match = line
-                    break
-            if match is not None:
-                break
-        if match is None:
-            match = find_ocr_label(lines)
-        if match is None:
+        word_lines = parse_tesseract_word_lines(tsv, origin_x=bounds[0], origin_y=bounds[1])
+        found = find_ocr_label_in_word_lines(word_lines)
+        if found is None:
             return False
+        match, label = found
         height = int(size[1] or 0)
         try:
             height = int(self.operator.driver.get_window_size()["height"] or height)
         except Exception:
             pass
-        tap_x = int(match.center_x)
-        tap_y = max(0, int(match.center_y) - int(height * 0.04))
+        tap_x = round(match.center_x)
+        tap_y = max(0, int(match.center_y) - int(height * 0.045))
+        LOGGER.info("visual save-video tap label=%s tap=(%s, %s)", label, tap_x, tap_y)
         try:
             self.operator.driver.tap([(tap_x, tap_y)])
             time.sleep(1.0)
