@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import subprocess
 from pathlib import Path
 
 from PIL import Image
@@ -12,7 +13,12 @@ from wechat_bridge.ledger import BridgeLedger
 from wechat_bridge.reader import AppiumChatSurface, InboundReader, verified_visual_messages
 from wechat_bridge.settings import BridgeSettings
 from wechat_bridge.visual_chat import (
+    HEADER_OCR_FALLBACK_PSM,
+    HEADER_OCR_FALLBACK_SCALE,
+    HEADER_OCR_PSM,
     MediaRegion,
+    chat_header_bounds,
+    chat_viewport_bounds,
     cluster_ocr_bubbles,
     detect_left_media_regions,
     header_matches_chat_name,
@@ -20,6 +26,7 @@ from wechat_bridge.visual_chat import (
     is_plausible_inbound_video_bounds,
     latest_inbound_video_bubble,
     parse_visual_chat_bubbles,
+    verify_chat_header,
 )
 
 TSV_HEADER = (
@@ -123,6 +130,73 @@ def test_header_matches_private_and_group_titles():
     assert not header_matches_chat_name("订场列表", "Tt")
     assert not header_matches_chat_name("查找场馆列表", "Tt")
     assert not header_matches_chat_name("", "Tt")
+
+
+def test_chat_header_bounds_exclude_status_bar_and_chat_area():
+    left, top, right, bottom = chat_header_bounds(1080, 2340)
+    assert top >= 100
+    assert bottom <= 230
+    assert left <= 514
+    assert right >= 555
+    assert top <= 148
+    assert bottom >= 183
+
+
+def test_chat_viewport_covers_bottom_most_message():
+    _left, top, _right, bottom = chat_viewport_bounds(1080, 2340)
+    assert top <= 2076
+    assert bottom >= 2140
+    assert bottom >= 2150
+    assert bottom < 2180
+
+
+def _header_ocr_runner(texts_by_psm: dict[str, str], calls: list[tuple[str, tuple[int, int]]]):
+    def fake_run(command, **kwargs):
+        psm = command[command.index("--psm") + 1]
+        with Image.open(command[1]) as image:
+            size = image.size
+        calls.append((psm, size))
+        text = texts_by_psm[psm]
+        tsv = _chat_tsv(_tsv_line(text, left=10, top=10, width=40, height=20, line_num=1))
+        return subprocess.CompletedProcess(command, 0, tsv, "")
+
+    return fake_run
+
+
+def test_verify_chat_header_falls_back_to_upscaled_psm11_when_psm7_misses():
+    png = _png()
+    calls: list[tuple[str, tuple[int, int]]] = []
+    matched, observed = verify_chat_header(
+        png,
+        "Tt",
+        runner=_header_ocr_runner(
+            {HEADER_OCR_PSM: ":7.BER o:FL BU.", HEADER_OCR_FALLBACK_PSM: "Tt"},
+            calls,
+        ),
+    )
+    left, top, right, bottom = chat_header_bounds(1080, 2340)
+    crop_size = (right - left, bottom - top)
+    scaled_size = (
+        round(crop_size[0] * HEADER_OCR_FALLBACK_SCALE),
+        round(crop_size[1] * HEADER_OCR_FALLBACK_SCALE),
+    )
+    assert matched
+    assert observed == "Tt"
+    assert calls == [(HEADER_OCR_PSM, crop_size), (HEADER_OCR_FALLBACK_PSM, scaled_size)]
+
+
+def test_verify_chat_header_keeps_psm7_when_it_matches():
+    png = _png()
+    calls: list[tuple[str, tuple[int, int]]] = []
+    matched, observed = verify_chat_header(
+        png,
+        "Tt",
+        runner=_header_ocr_runner({HEADER_OCR_PSM: "Tt"}, calls),
+    )
+    left, top, right, bottom = chat_header_bounds(1080, 2340)
+    assert matched
+    assert observed == "Tt"
+    assert calls == [(HEADER_OCR_PSM, (right - left, bottom - top))]
 
 
 def test_unrelated_header_returns_no_messages_and_logs_warning(caplog):

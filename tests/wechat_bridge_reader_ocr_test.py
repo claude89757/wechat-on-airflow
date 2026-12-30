@@ -146,6 +146,8 @@ def test_ocr_crops_chat_viewport_before_tesseract(monkeypatch):
     assert screenshot.saved_bounds == bounds
     assert bounds[1] > 0
     assert bounds[3] < 2340
+    assert bounds[3] >= 2150
+    assert bounds[3] < 2180
     env = captured["env"]
     assert isinstance(env, dict)
     assert env["OMP_THREAD_LIMIT"] == "1"

@@ -21,10 +21,12 @@ LOGGER = logging.getLogger(__name__)
 
 VISUAL_OCR_OMP_THREAD_LIMIT = "1"
 VISUAL_OCR_TIMEOUT_SECONDS = 20
-CHAT_VIEWPORT = (0.0, 0.11, 1.0, 0.88)
-# Exclude the back arrow on the far left and the "..." menu on the far right.
-CHAT_HEADER_VIEWPORT = (0.12, 0.015, 0.88, 0.12)
+CHAT_VIEWPORT = (0.0, 0.105, 1.0, 0.925)
+# Exclude the back arrow, the "..." menu, the Android status bar, and chat content.
+CHAT_HEADER_VIEWPORT = (0.15, 0.045, 0.85, 0.095)
 HEADER_OCR_PSM = "7"
+HEADER_OCR_FALLBACK_PSM = "11"
+HEADER_OCR_FALLBACK_SCALE = 1.5
 DURATION_PATTERN = re.compile(r"^\d{1,2}:\d{2}$")
 TIME_DIVIDER_PATTERN = re.compile(
     r"^(?:昨天|今天|星期[一二三四五六日天]|周[一二三四五六日天])?\s*"
@@ -346,6 +348,7 @@ def ocr_image_tsv(
     timeout: int = VISUAL_OCR_TIMEOUT_SECONDS,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     psm: str = "6",
+    scale: float = 1.0,
 ) -> tuple[str, tuple[int, int, int, int], tuple[int, int]]:
     image = _load_rgb_image(png)
     if image is None:
@@ -358,6 +361,10 @@ def ocr_image_tsv(
     else:
         bounds = (0, 0, width, height)
     cropped = image.crop(bounds)
+    if scale != 1.0:
+        cropped = _scale_ocr_image(cropped, scale)
+        if cropped is None:
+            return "", bounds, (width, height)
     with tempfile.TemporaryDirectory() as tmp:
         image_path = Path(tmp) / "chat.png"
         cropped.save(image_path)
@@ -365,11 +372,24 @@ def ocr_image_tsv(
     return tsv, bounds, (width, height)
 
 
+def _scale_ocr_image(image: Any, scale: float) -> Any | None:
+    try:
+        from PIL import Image
+    except ImportError:
+        LOGGER.warning("Pillow is required for visual WeChat chat parsing")
+        return None
+    width = max(round(image.width * scale), 1)
+    height = max(round(image.height * scale), 1)
+    return image.resize((width, height), Image.Resampling.LANCZOS)
+
+
 def ocr_chat_header(
     png: bytes,
     *,
     timeout: int = VISUAL_OCR_TIMEOUT_SECONDS,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    psm: str = HEADER_OCR_PSM,
+    scale: float = 1.0,
 ) -> str:
     image = _load_rgb_image(png)
     if image is None:
@@ -381,7 +401,8 @@ def ocr_chat_header(
         crop_bounds=bounds,
         timeout=timeout,
         runner=runner,
-        psm=HEADER_OCR_PSM,
+        psm=psm,
+        scale=scale,
     )
     lines = parse_tesseract_tsv(tsv, origin_x=origin[0], origin_y=origin[1])
     return join_ocr_header_text(lines)
@@ -394,8 +415,20 @@ def verify_chat_header(
     header_text: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> tuple[bool, str]:
-    observed = header_text if header_text is not None else ocr_chat_header(png, runner=runner)
-    return header_matches_chat_name(observed, chat_name), observed
+    if header_text is not None:
+        return header_matches_chat_name(header_text, chat_name), header_text
+    observed = ocr_chat_header(png, runner=runner)
+    if header_matches_chat_name(observed, chat_name):
+        return True, observed
+    fallback = ocr_chat_header(
+        png,
+        runner=runner,
+        psm=HEADER_OCR_FALLBACK_PSM,
+        scale=HEADER_OCR_FALLBACK_SCALE,
+    )
+    if header_matches_chat_name(fallback, chat_name):
+        return True, fallback
+    return False, fallback or observed
 
 
 def _line_side(box: OcrBox, screen_width: int) -> str:
