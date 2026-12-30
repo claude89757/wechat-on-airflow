@@ -15,7 +15,7 @@ from wechat_bridge.replies import ReplyService
 from wechat_bridge.runtime import BridgeRuntime
 from wechat_bridge.settings import load_settings
 from wechat_bridge.video_callback import VideoCallbackService
-from wechat_bridge.video_send import NativeVideoSender
+from wechat_bridge.video_send import NativeVideoSender, VideoSendError
 
 
 class FakeSender:
@@ -47,8 +47,9 @@ class FakeVideoSurface:
         self.opened.append(chat_name)
         return True
 
-    def send_album_video(self) -> None:
+    def send_album_video(self, expected_duration_seconds=None) -> None:
         self.sent += 1
+        self.expected_duration_seconds = expected_duration_seconds
 
     def close(self) -> None:
         return None
@@ -227,6 +228,51 @@ def test_healthz_reports_companion_status(tmp_path):
         )
         assert quota.status_code == 200
         assert quota.json()["free_limit"] == 1
+    finally:
+        patcher.stop()
+        bridge_app.RUNTIME = None
+
+
+def test_video_callback_stops_after_max_attempts(tmp_path, monkeypatch):
+    monkeypatch.setenv("WECHAT_BRIDGE_VIDEO_CALLBACK_MAX_ATTEMPTS", "1")
+    drive = FakeDrive()
+
+    class FailingSurface:
+        def open_chat(self, chat_name: str) -> bool:
+            return True
+
+        def send_album_video(self, expected_duration_seconds=None) -> None:
+            raise VideoSendError("gallery_video_missing", retryable=True)
+
+        def close(self) -> None:
+            return None
+
+    native = NativeVideoSender(
+        device_name="phone",
+        phone_dir="/sdcard/DCIM/WeChatBridge",
+        surface_factory=FailingSurface,
+        pusher=lambda device, path, remote: remote,
+        scanner=lambda device, remote: None,
+        remover=lambda device, remote: None,
+        mkdir=lambda device, remote: None,
+        sleeper=lambda _delay: None,
+    )
+    runtime, patcher, client = _runtime(tmp_path, drive, native)
+    try:
+        response = client.post(
+            "/v1/wechat/video-callback",
+            headers={"Authorization": "Bearer callback-token"},
+            json={"receiver": "Tt", "file_id": "file-1", "idempotency_key": "cb-cap"},
+        )
+        assert response.status_code == 409
+        stored = runtime.ledger.get_video_callback("cb-cap")
+        assert stored is not None
+        assert stored["status"] == "failed"
+        assert stored["next_attempt_at"] is None
+        retry = runtime.callbacks.dispatch("cb-cap")
+        assert retry["success"] is False
+        leftovers = list((tmp_path / "media" / "callback").glob("*"))
+        assert leftovers == []
     finally:
         patcher.stop()
         bridge_app.RUNTIME = None

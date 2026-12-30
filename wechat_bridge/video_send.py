@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import re
+import subprocess
 import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
+
+from PIL import Image
 
 from wechat_bridge.adb import AdbError, media_scan, mkdir_p, push, remove_remote
 from wechat_bridge.visual_chat import (
@@ -25,16 +29,25 @@ LOGGER = logging.getLogger(__name__)
 ALBUM_LABELS = ("相册", "图片和视频", "从相册选择")
 GALLERY_LABELS = ("图片和视频", "所有视频", "最近项目", "原图", "预览")
 GALLERY_HEADER_LABELS = ("最近项目", "图片和视频", "所有视频")
-SEND_LABELS = ("发送(1)", "发送（1）", "发送")
+SEND_LABELS = ("发送(1)", "发送（1）", "完成(1)", "完成（1）", "发送", "完成")
 PLUS_LABELS = ("更多功能按钮", "更多", "+")
+EXIT_MODAL_MARKERS = ("退出后将不保留已选内容", "不保留", "退出")
+EXIT_MODAL_CONFIRM_LABELS = ("退出",)
 CALL_SHEET_VOICE_MARKERS = ("语音通话",)
 CALL_SHEET_VIDEO_MARKERS = ("视频通话",)
 CALL_SHEET_DISMISS_MARKERS = ("取消",)
 ALBUM_OCR_TAP_Y_OFFSET = 40
 POST_SCAN_SETTLE_SECONDS = 1.5
 POST_SEND_SETTLE_SECONDS = 5.0
+GALLERY_GRID_MARGIN = 5
+GALLERY_GRID_COLUMNS = 4
+GALLERY_TILE1_CHECKBOX_GREEN_MIN = 200
+GALLERY_OTHER_CHECKBOX_GREEN_MAX = 50
+SEND_BUTTON_GREEN_MIN = 1000
+DURATION_MATCH_TOLERANCE_SECONDS = 1
 _BOUNDS_PATTERN = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
-_SEND_COUNT_PATTERN = re.compile(r"^发送(?:[\(（]\d+[\)）])?$")
+_SEND_COUNT_PATTERN = re.compile(r"^(?:发送|完成)(?:[\(（]\d+[\)）])?$")
+_DURATION_SECONDS_PATTERN = re.compile(r"^(\d{1,2}):(\d{2})$")
 
 
 class VideoSendError(RuntimeError):
@@ -47,7 +60,7 @@ class VideoSendError(RuntimeError):
 class ChatVideoSurface(Protocol):
     def open_chat(self, chat_name: str) -> bool: ...
 
-    def send_album_video(self) -> None: ...
+    def send_album_video(self, expected_duration_seconds: int | None = None) -> None: ...
 
     def close(self) -> None: ...
 
@@ -69,12 +82,15 @@ class AppiumVideoSurface:
         self.chat = chat
         self.device_name = device_name
         self.chat_name = ""
+        self.expected_duration_seconds: int | None = None
+        self._last_header_bottom: int | None = None
 
     def open_chat(self, chat_name: str) -> bool:
         self.chat_name = chat_name
         return bool(self.chat.open_chat(chat_name))
 
-    def send_album_video(self) -> None:
+    def send_album_video(self, expected_duration_seconds: int | None = None) -> None:
+        self.expected_duration_seconds = expected_duration_seconds
         driver = self.chat.operator.driver
         size = driver.get_window_size()
         width = int(size["width"])
@@ -141,18 +157,34 @@ class AppiumVideoSurface:
             raise VideoSendError("album_button_missing", retryable=True)
 
     def _select_newest_gallery_video(self, driver: Any, width: int, height: int) -> bool:
-        target = self._newest_gallery_target(driver, width, height)
+        png = self._screenshot_png(driver)
+        target = self._newest_gallery_target(driver, width, height, png=png)
         if target is None:
             LOGGER.info("newest gallery video tile was not identified")
             return False
         checkbox_x, checkbox_y, center_x, center_y, source = target
         LOGGER.info("gallery video selected source=%s", source)
+        tile = _row1_col1_tile(width, height, self._last_header_bottom)
+        if self.expected_duration_seconds is not None and tile is not None:
+            observed = self._ocr_tile1_duration_seconds(png, tile)
+            if not _duration_matches(observed, self.expected_duration_seconds):
+                LOGGER.info(
+                    "gallery tile 1 duration mismatch expected=%s observed=%s",
+                    self.expected_duration_seconds,
+                    observed,
+                )
+                self._back_out(driver)
+                raise VideoSendError("gallery_video_mismatch", retryable=True)
         try:
             driver.tap([(checkbox_x, checkbox_y)])
         except Exception:
             LOGGER.info("gallery checkbox tap skipped")
         time.sleep(0.4)
-        if self._find_send_label(driver):
+        checked_png = self._screenshot_png(driver)
+        if tile is not None and not self._tile1_checkbox_verified(checked_png, width, tile):
+            LOGGER.info("gallery tile 1 checkbox green verification failed")
+            return False
+        if self._find_send_label(driver, png=checked_png):
             return True
         try:
             driver.tap([(center_x, center_y)])
@@ -167,13 +199,19 @@ class AppiumVideoSurface:
         driver: Any,
         width: int,
         height: int,
+        *,
+        png: bytes | None = None,
     ) -> tuple[int, int, int, int, str] | None:
+        screenshot = png if png is not None else self._screenshot_png(driver)
         nodes = self._accessibility_nodes(driver)
-        tsv, ocr_bounds = self._ocr_tsv(driver)
-        ocr_boxes = (
-            parse_tesseract_tsv(tsv, origin_x=ocr_bounds[0], origin_y=ocr_bounds[1]) if tsv else []
+        tsv, ocr_bounds, ocr_boxes = self._ocr_gallery_header(
+            driver,
+            width,
+            height,
+            png=screenshot,
+            nodes=nodes,
         )
-        if self._screen_is_call_sheet(driver, nodes=nodes, ocr_boxes=ocr_boxes):
+        if self._screen_is_call_sheet(driver, nodes=nodes, ocr_boxes=ocr_boxes, png=screenshot):
             LOGGER.info("call sheet is not the album gallery")
             return None
         header_bottom = _gallery_header_bottom(
@@ -183,47 +221,98 @@ class AppiumVideoSurface:
             origin_x=ocr_bounds[0],
             origin_y=ocr_bounds[1],
         )
-        duration_nodes = [
-            node
-            for node in nodes
-            if (is_duration_badge(node["text"]) or is_duration_badge(node["desc"]))
-            and _center_below_header(node["top"], node["bottom"], header_bottom)
-        ]
-        if duration_nodes:
-            newest = min(duration_nodes, key=lambda item: (item["top"], item["left"]))
-            return _tile_taps(newest, source="accessibility-duration")
-        video_nodes = [
-            node
-            for node in nodes
-            if _is_gallery_video_node(node["text"], node["desc"])
-            and _center_below_header(node["top"], node["bottom"], header_bottom)
-        ]
-        if video_nodes:
-            newest = min(video_nodes, key=lambda item: (item["top"], item["left"]))
-            return _tile_taps(newest, source="accessibility-video")
-        duration_boxes = [
-            box
-            for box in _ocr_duration_boxes(ocr_boxes, tsv, ocr_bounds)
-            if _center_below_header(box.top, box.bottom, header_bottom)
-        ]
-        if duration_boxes:
-            newest_box = min(duration_boxes, key=lambda item: (item.top, item.left))
-            fake_node = {
-                "left": newest_box.left,
-                "top": max(0, newest_box.top - newest_box.height * 3),
-                "right": newest_box.right + newest_box.width,
-                "bottom": newest_box.bottom,
-            }
-            return _tile_taps(fake_node, source="ocr-duration")
+        self._last_header_bottom = header_bottom
         gallery_visible = any(
             label in (node["text"] + node["desc"]) for node in nodes for label in GALLERY_LABELS
         ) or any(any(label in box.text for label in GALLERY_LABELS) for box in ocr_boxes)
+        if header_bottom is not None:
+            tile = _row1_col1_tile(width, height, header_bottom)
+            if tile is None:
+                return None
+            return _tile_taps(tile, source="row1-col1")
         if not gallery_visible:
-            return None
+            duration_boxes = [
+                box
+                for box in _ocr_duration_boxes(ocr_boxes, tsv, ocr_bounds)
+                if _center_below_header(box.top, box.bottom, header_bottom)
+            ]
+            duration_nodes = [
+                node
+                for node in nodes
+                if is_duration_badge(node["text"]) or is_duration_badge(node["desc"])
+            ]
+            if not duration_boxes and not duration_nodes:
+                return None
         return _tile_taps(
             _top_left_gallery_tile(width, height, header_bottom),
             source="top-left-tile",
         )
+
+    def _ocr_gallery_header(
+        self,
+        driver: Any,
+        width: int,
+        height: int,
+        *,
+        png: bytes,
+        nodes: list[dict[str, Any]],
+    ) -> tuple[str, tuple[int, int, int, int], list[Any]]:
+        tsv, ocr_bounds = self._ocr_tsv(
+            driver,
+            png=png,
+            crop_bounds=_gallery_header_crop(width, height),
+        )
+        ocr_boxes = (
+            parse_tesseract_tsv(tsv, origin_x=ocr_bounds[0], origin_y=ocr_bounds[1]) if tsv else []
+        )
+        if _gallery_header_bottom(
+            nodes,
+            ocr_boxes,
+            tsv=tsv,
+            origin_x=ocr_bounds[0],
+            origin_y=ocr_bounds[1],
+        ):
+            return tsv, ocr_bounds, ocr_boxes
+        tsv, ocr_bounds = self._ocr_tsv(
+            driver,
+            png=png,
+            crop_bounds=_gallery_top_crop(width, height),
+        )
+        ocr_boxes = (
+            parse_tesseract_tsv(tsv, origin_x=ocr_bounds[0], origin_y=ocr_bounds[1]) if tsv else []
+        )
+        return tsv, ocr_bounds, ocr_boxes
+
+    def _ocr_tile1_duration_seconds(self, png: bytes, tile: dict[str, int]) -> int | None:
+        crop = _tile1_duration_crop(tile)
+        tsv, bounds = self._ocr_png(png, crop_bounds=crop)
+        boxes = parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1]) if tsv else []
+        for box in _ocr_duration_boxes(boxes, tsv, bounds):
+            parsed = parse_duration_seconds(str(box.text))
+            if parsed is not None:
+                return parsed
+        return None
+
+    def _tile1_checkbox_verified(self, png: bytes, width: int, tile: dict[str, int]) -> bool:
+        image = _load_rgb_image(png)
+        if image is None:
+            return True
+        tile_size = max(tile["right"] - tile["left"], 1)
+        tile1_green = _count_wechat_green(image, _checkbox_box(tile))
+        if tile1_green <= GALLERY_TILE1_CHECKBOX_GREEN_MIN:
+            return False
+        for column in range(1, GALLERY_GRID_COLUMNS):
+            other = {
+                "left": tile["left"] + column * tile_size,
+                "top": tile["top"],
+                "right": tile["right"] + column * tile_size,
+                "bottom": tile["bottom"],
+            }
+            if other["right"] > width:
+                break
+            if _count_wechat_green(image, _checkbox_box(other)) >= GALLERY_OTHER_CHECKBOX_GREEN_MAX:
+                return False
+        return True
 
     def _wait_and_tap_send(self, driver: Any, *, attempts: int) -> str:
         for _ in range(attempts):
@@ -234,7 +323,15 @@ class AppiumVideoSurface:
         return ""
 
     def _tap_send_label(self, driver: Any) -> str:
-        found = self._find_send_label(driver)
+        png = self._screenshot_png(driver)
+        green_tap = _green_send_button_centroid(png, driver.get_window_size())
+        if green_tap is not None:
+            try:
+                driver.tap([green_tap])
+                return "发送(1)"
+            except Exception:
+                LOGGER.info("green send button tap skipped")
+        found = self._find_send_label(driver, png=png)
         if not found:
             return ""
         kind, payload = found
@@ -250,11 +347,16 @@ class AppiumVideoSurface:
         except Exception:
             return ""
 
-    def _find_send_label(self, driver: Any) -> tuple[str, Any] | None:
+    def _find_send_label(self, driver: Any, *, png: bytes | None = None) -> tuple[str, Any] | None:
         element = self._find_send_element(driver)
         if element is not None:
             return ("element", element)
-        tsv, bounds = self._ocr_tsv(driver)
+        size = driver.get_window_size()
+        tsv, bounds = self._ocr_tsv(
+            driver,
+            png=png,
+            crop_bounds=_bottom_bar_crop(int(size["width"]), int(size["height"])),
+        )
         found = find_ocr_label_from_tsv(
             tsv,
             SEND_LABELS,
@@ -272,6 +374,8 @@ class AppiumVideoSurface:
             queries = (
                 "//*[contains(@text, '发送')]",
                 "//*[contains(@content-desc, '发送')]",
+                "//*[contains(@text, '完成')]",
+                "//*[contains(@content-desc, '完成')]",
             )
             for query in queries:
                 for element in driver.find_elements(AppiumBy.XPATH, query):
@@ -337,13 +441,27 @@ class AppiumVideoSurface:
         if element_match is not None:
             element, label = element_match
             return ("element", element, label)
-        tsv, bounds = self._ocr_tsv(driver)
+        size = driver.get_window_size()
+        width = int(size["width"])
+        height = int(size["height"])
+        tsv, bounds = self._ocr_tsv(
+            driver,
+            crop_bounds=_ocr_crop_for_labels(labels, width, height),
+        )
         found = find_ocr_label_from_tsv(
             tsv,
             labels,
             origin_x=bounds[0],
             origin_y=bounds[1],
         )
+        if found is None and labels == GALLERY_LABELS:
+            tsv, bounds = self._ocr_tsv(driver, crop_bounds=_gallery_top_crop(width, height))
+            found = find_ocr_label_from_tsv(
+                tsv,
+                labels,
+                origin_x=bounds[0],
+                origin_y=bounds[1],
+            )
         if found is None:
             return None
         for label in labels:
@@ -420,16 +538,36 @@ class AppiumVideoSurface:
             )
         return nodes
 
-    def _ocr_tsv(self, driver: Any) -> tuple[str, tuple[int, int, int, int]]:
-        png = b""
+    def _screenshot_png(self, driver: Any) -> bytes:
         try:
-            png = driver.get_screenshot_as_png() or b""
+            return driver.get_screenshot_as_png() or b""
         except Exception:
-            png = b""
+            return b""
+
+    def _ocr_png(
+        self,
+        png: bytes,
+        *,
+        crop_bounds: tuple[int, int, int, int] | None = None,
+    ) -> tuple[str, tuple[int, int, int, int]]:
         if not png:
             return "", (0, 0, 0, 0)
-        tsv, bounds, _size = ocr_image_tsv(png, crop_chat_viewport=False)
+        tsv, bounds, _size = ocr_image_tsv(
+            png,
+            crop_chat_viewport=False,
+            crop_bounds=crop_bounds,
+        )
         return tsv, bounds
+
+    def _ocr_tsv(
+        self,
+        driver: Any,
+        *,
+        png: bytes | None = None,
+        crop_bounds: tuple[int, int, int, int] | None = None,
+    ) -> tuple[str, tuple[int, int, int, int]]:
+        screenshot = png if png is not None else self._screenshot_png(driver)
+        return self._ocr_png(screenshot, crop_bounds=crop_bounds)
 
     def _ocr_boxes(self, driver: Any) -> list[Any]:
         tsv, bounds = self._ocr_tsv(driver)
@@ -443,9 +581,21 @@ class AppiumVideoSurface:
         *,
         nodes: list[dict[str, Any]] | None = None,
         ocr_boxes: list[Any] | None = None,
+        png: bytes | None = None,
     ) -> str:
         visible_nodes = self._accessibility_nodes(driver) if nodes is None else nodes
-        visible_boxes = self._ocr_boxes(driver) if ocr_boxes is None else ocr_boxes
+        if ocr_boxes is None:
+            size = driver.get_window_size()
+            tsv, bounds = self._ocr_tsv(
+                driver,
+                png=png,
+                crop_bounds=_plus_panel_crop(int(size["width"]), int(size["height"])),
+            )
+            visible_boxes = (
+                parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1]) if tsv else []
+            )
+        else:
+            visible_boxes = ocr_boxes
         parts = [f"{node['text']}{node['desc']}" for node in visible_nodes]
         parts.extend(str(box.text) for box in visible_boxes)
         return compact_ocr_text("".join(parts))
@@ -456,9 +606,10 @@ class AppiumVideoSurface:
         *,
         nodes: list[dict[str, Any]] | None = None,
         ocr_boxes: list[Any] | None = None,
+        png: bytes | None = None,
     ) -> bool:
         return is_wechat_call_sheet_text(
-            self._screen_texts(driver, nodes=nodes, ocr_boxes=ocr_boxes)
+            self._screen_texts(driver, nodes=nodes, ocr_boxes=ocr_boxes, png=png)
         )
 
     def _dismiss_call_sheet_if_open(self, driver: Any) -> bool:
@@ -492,13 +643,46 @@ class AppiumVideoSurface:
         return matched
 
     def _back_out(self, driver: Any) -> None:
-        for _ in range(3):
+        size = {"width": 1080, "height": 2340}
+        try:
+            size = driver.get_window_size()
+        except Exception:
+            LOGGER.info("video send window size fallback used")
+        width = int(size["width"])
+        height = int(size["height"])
+        for _ in range(4):
             try:
                 driver.press_keycode(4)
             except Exception:
                 LOGGER.info("video send back navigation skipped")
                 return
             time.sleep(0.2)
+            if self._dismiss_exit_modal(driver, width, height):
+                LOGGER.info("gallery exit confirmation dismissed")
+
+    def _dismiss_exit_modal(self, driver: Any, width: int, height: int) -> bool:
+        nodes = self._accessibility_nodes(driver)
+        png = self._screenshot_png(driver)
+        tsv, bounds = self._ocr_tsv(
+            driver,
+            png=png,
+            crop_bounds=_modal_crop(width, height),
+        )
+        ocr_boxes = parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1]) if tsv else []
+        haystack = compact_ocr_text(
+            "".join(f"{node['text']}{node['desc']}" for node in nodes)
+            + "".join(str(box.text) for box in ocr_boxes)
+        )
+        if not any(compact_ocr_text(marker) in haystack for marker in EXIT_MODAL_MARKERS):
+            return False
+        tap = _exit_modal_tap(nodes, ocr_boxes, tsv, bounds, width, height)
+        try:
+            driver.tap([tap])
+        except Exception:
+            LOGGER.info("gallery exit confirmation tap skipped")
+            return False
+        time.sleep(0.2)
+        return True
 
 
 class _SourceElement:
@@ -509,6 +693,45 @@ class _SourceElement:
 
     def click(self) -> None:
         self.driver.tap([(self.x, self.y)])
+
+
+def gallery_tile_size(width: int) -> int:
+    return max(1, (int(width) - 20) // GALLERY_GRID_COLUMNS)
+
+
+def _row1_col1_tile(
+    width: int,
+    height: int,
+    header_bottom: int | None,
+) -> dict[str, int] | None:
+    if header_bottom is None:
+        return None
+    tile_size = gallery_tile_size(width)
+    top = int(header_bottom) + int(width * 0.06)
+    return {
+        "left": GALLERY_GRID_MARGIN,
+        "top": top,
+        "right": GALLERY_GRID_MARGIN + tile_size,
+        "bottom": min(height - 1, top + tile_size),
+    }
+
+
+def _tile1_duration_crop(tile: dict[str, int]) -> tuple[int, int, int, int]:
+    tile_size = max(tile["right"] - tile["left"], 1)
+    left = tile["left"]
+    right = tile["left"] + int(tile_size * 0.55)
+    bottom = tile["bottom"]
+    top = tile["bottom"] - int(tile_size * 0.22)
+    return (left, max(top, tile["top"]), max(right, left + 1), max(bottom, top + 1))
+
+
+def _checkbox_box(tile: dict[str, int]) -> tuple[int, int, int, int]:
+    tile_size = max(tile["right"] - tile["left"], 1)
+    left = tile["left"] + int(tile_size * 0.55)
+    top = tile["top"]
+    right = tile["right"]
+    bottom = tile["top"] + int(tile_size * 0.45)
+    return (left, top, max(right, left + 1), max(bottom, top + 1))
 
 
 def _gallery_header_bottom(
@@ -574,20 +797,14 @@ def _top_left_gallery_tile(
     height: int,
     header_bottom: int | None,
 ) -> dict[str, int]:
-    if header_bottom is None:
-        return {
-            "left": int(width * 0.04),
-            "top": int(height * 0.12),
-            "right": int(width * 0.28),
-            "bottom": int(height * 0.28),
-        }
-    tile_size = max(1, width // 4)
-    top = header_bottom + max(16, int(width * 0.03))
+    tile = _row1_col1_tile(width, height, header_bottom)
+    if tile is not None:
+        return tile
     return {
-        "left": 0,
-        "top": top,
-        "right": tile_size,
-        "bottom": min(height - 1, top + tile_size),
+        "left": int(width * 0.04),
+        "top": int(height * 0.12),
+        "right": int(width * 0.28),
+        "bottom": int(height * 0.28),
     }
 
 
@@ -596,8 +813,10 @@ def _tile_taps(node: dict[str, Any], *, source: str) -> tuple[int, int, int, int
     top = int(node["top"])
     right = int(node["right"])
     bottom = int(node["bottom"])
-    checkbox_x = max(left, right - max((right - left) // 8, 8))
-    checkbox_y = top + max((bottom - top) // 8, 8)
+    tile_width = max(right - left, 1)
+    tile_height = max(bottom - top, 1)
+    checkbox_x = left + int(tile_width * 0.80)
+    checkbox_y = top + int(tile_height * 0.20)
     center_x = (left + right) // 2
     center_y = (top + bottom) // 2
     return checkbox_x, checkbox_y, center_x, center_y, source
@@ -645,19 +864,208 @@ def is_wechat_call_sheet_text(text: str) -> bool:
     return has_video_call and has_dismiss
 
 
-def _is_gallery_video_node(text: str, desc: str) -> bool:
-    haystack = f"{text}{desc}"
-    if is_wechat_call_sheet_text(haystack) or "视频通话" in haystack or "语音通话" in haystack:
-        return False
-    return "视频" in text or "视频" in desc or desc.endswith(".mp4")
-
-
 def _ocr_tap_point(box: Any, label: str) -> tuple[int, int]:
     tap_x = round(box.center_x)
     tap_y = round(box.center_y)
     if label in ALBUM_LABELS:
         tap_y = max(0, tap_y - ALBUM_OCR_TAP_Y_OFFSET)
     return tap_x, tap_y
+
+
+def _plus_panel_crop(width: int, height: int) -> tuple[int, int, int, int]:
+    return (0, int(height * 0.65), width, height)
+
+
+def _gallery_header_crop(width: int, height: int) -> tuple[int, int, int, int]:
+    return (0, int(height * 0.22), width, int(height * 0.36))
+
+
+def _gallery_top_crop(width: int, height: int) -> tuple[int, int, int, int]:
+    return (0, 0, width, int(height * 0.22))
+
+
+def _bottom_bar_crop(width: int, height: int) -> tuple[int, int, int, int]:
+    return (0, int(height * 0.93), width, height)
+
+
+def _modal_crop(width: int, height: int) -> tuple[int, int, int, int]:
+    return (0, int(height * 0.44), width, int(height * 0.62))
+
+
+def _ocr_crop_for_labels(
+    labels: tuple[str, ...],
+    width: int,
+    height: int,
+) -> tuple[int, int, int, int]:
+    if labels == ALBUM_LABELS or labels == PLUS_LABELS:
+        return _plus_panel_crop(width, height)
+    if labels == GALLERY_LABELS or labels == GALLERY_HEADER_LABELS:
+        return _gallery_header_crop(width, height)
+    if labels == SEND_LABELS:
+        return _bottom_bar_crop(width, height)
+    return (0, 0, width, height)
+
+
+def is_wechat_gallery_green(pixel: tuple[int, int, int]) -> bool:
+    red, green, blue = pixel
+    return green > 140 and (green - red) > 60 and (green - blue) > 30
+
+
+def _load_rgb_image(png: bytes) -> Image.Image | None:
+    if not png:
+        return None
+    try:
+        return Image.open(io.BytesIO(png)).convert("RGB")
+    except Exception:
+        return None
+
+
+def _count_wechat_green(image: Image.Image, box: tuple[int, int, int, int]) -> int:
+    left, top, right, bottom = box
+    width, height = image.size
+    crop = image.crop(
+        (
+            max(left, 0),
+            max(top, 0),
+            min(right, width),
+            min(bottom, height),
+        )
+    )
+    getter = getattr(crop, "get_flattened_data", None) or crop.getdata
+    return sum(1 for pixel in getter() if is_wechat_gallery_green(pixel))
+
+
+def _green_send_button_centroid(
+    png: bytes,
+    size: dict[str, int],
+) -> tuple[int, int] | None:
+    image = _load_rgb_image(png)
+    if image is None:
+        return None
+    width = int(size["width"])
+    height = int(size["height"])
+    left = int(width * 0.70)
+    top = int(height * 0.93)
+    crop = image.crop((left, top, min(width, image.size[0]), min(height, image.size[1])))
+    getter = getattr(crop, "get_flattened_data", None) or crop.getdata
+    pixels = list(getter())
+    crop_width, crop_height = crop.size
+    xs: list[int] = []
+    ys: list[int] = []
+    for index, pixel in enumerate(pixels):
+        if not is_wechat_gallery_green(pixel):
+            continue
+        xs.append(index % crop_width)
+        ys.append(index // crop_width)
+    if len(xs) < SEND_BUTTON_GREEN_MIN:
+        return None
+    return (left + (min(xs) + max(xs)) // 2, top + (min(ys) + max(ys)) // 2)
+
+
+def parse_duration_seconds(text: str) -> int | None:
+    match = _DURATION_SECONDS_PATTERN.fullmatch((text or "").strip())
+    if match is None:
+        return None
+    return int(match.group(1)) * 60 + int(match.group(2))
+
+
+def _duration_matches(observed: int | None, expected: int) -> bool:
+    if observed is None:
+        return False
+    return abs(int(observed) - int(expected)) <= DURATION_MATCH_TOLERANCE_SECONDS
+
+
+def _exit_modal_tap(
+    nodes: list[dict[str, Any]],
+    ocr_boxes: list[Any],
+    tsv: str,
+    bounds: tuple[int, int, int, int],
+    width: int,
+    height: int,
+) -> tuple[int, int]:
+    for node in nodes:
+        haystack = compact_ocr_text(f"{node['text']}{node['desc']}")
+        if haystack == "退出" or haystack.endswith("退出"):
+            return (
+                (int(node["left"]) + int(node["right"])) // 2,
+                (int(node["top"]) + int(node["bottom"])) // 2,
+            )
+    found = find_ocr_label_from_tsv(
+        tsv,
+        EXIT_MODAL_CONFIRM_LABELS,
+        origin_x=bounds[0],
+        origin_y=bounds[1],
+    )
+    if found is not None:
+        return (round(found.center_x), round(found.center_y))
+    for box in ocr_boxes:
+        if compact_ocr_text(str(box.text)) == "退出":
+            return (round(box.center_x), round(box.center_y))
+    return (int(width * 0.70), int(height * 0.57))
+
+
+def read_local_video_duration_seconds(path: Path) -> int | None:
+    parsed = _mp4_duration_seconds(path)
+    if parsed is not None:
+        return parsed
+    return _ffprobe_duration_seconds(path)
+
+
+def _mp4_duration_seconds(path: Path) -> int | None:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    marker = data.find(b"mvhd")
+    if marker < 0 or marker + 24 > len(data):
+        return None
+    version = data[marker + 4]
+    try:
+        if version == 1:
+            if marker + 36 > len(data):
+                return None
+            timescale = int.from_bytes(data[marker + 24 : marker + 28], "big")
+            duration = int.from_bytes(data[marker + 28 : marker + 36], "big")
+        else:
+            timescale = int.from_bytes(data[marker + 16 : marker + 20], "big")
+            duration = int.from_bytes(data[marker + 20 : marker + 24], "big")
+    except Exception:
+        return None
+    if timescale <= 0 or duration <= 0:
+        return None
+    return max(1, round(duration / timescale))
+
+
+def _ffprobe_duration_seconds(path: Path) -> int | None:
+    try:
+        completed = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    raw = (completed.stdout or "").strip()
+    if completed.returncode != 0 or not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if value <= 0:
+        return None
+    return max(1, round(value))
 
 
 def unique_phone_video_path(phone_dir: str, *, suffix: str = ".mp4") -> str:
@@ -683,6 +1091,7 @@ class NativeVideoSender:
         remover: Callable[[str, str], None] = remove_remote,
         mkdir: Callable[[str, str], None] = mkdir_p,
         sleeper: Callable[[float], None] = time.sleep,
+        duration_reader: Callable[[Path], int | None] = read_local_video_duration_seconds,
     ):
         self.device_name = device_name
         self.phone_dir = phone_dir
@@ -692,10 +1101,12 @@ class NativeVideoSender:
         self.remover = remover
         self.mkdir = mkdir
         self.sleeper = sleeper
+        self.duration_reader = duration_reader
 
     def send(self, *, receiver: str, local_path: Path) -> str:
         if not local_path.is_file() or local_path.stat().st_size <= 0:
             raise VideoSendError("local_video_missing", retryable=False)
+        expected_duration_seconds = self.duration_reader(local_path)
         remote_path = unique_phone_video_path(self.phone_dir, suffix=local_path.suffix or ".mp4")
         surface: ChatVideoSurface | None = None
         submitted = False
@@ -709,7 +1120,7 @@ class NativeVideoSender:
             surface = self.surface_factory()
             if not surface.open_chat(receiver):
                 raise VideoSendError("chat_header_unverified", retryable=True)
-            surface.send_album_video()
+            surface.send_album_video(expected_duration_seconds)
             submitted = True
             self.sleeper(POST_SEND_SETTLE_SECONDS)
             return remote_path

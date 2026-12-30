@@ -7,6 +7,7 @@ import logging
 import re
 import time
 import unicodedata
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -39,6 +40,7 @@ from wechat_bridge.visual_chat import (
     header_matches_chat_name,
     is_duration_badge,
     is_garbled_ocr_text,
+    is_outgoing_video_bounds,
     latest_inbound_video_bubble,
     ocr_image_tsv,
     parse_tesseract_word_lines,
@@ -517,8 +519,6 @@ def parse_chat_page_source(
 ) -> list[IncomingMessage]:
     if not source.strip():
         return []
-    import xml.etree.ElementTree as ET
-
     try:
         root = ET.fromstring(source)
     except ET.ParseError:
@@ -543,8 +543,14 @@ def parse_chat_page_source(
         bounds = node.attrib.get("bounds") or ""
         outgoing = False
         left = 0
+        top = 0
+        right = 0
+        bottom = 0
         try:
             left = int(bounds.split("[")[1].split(",")[0])
+            top = int(bounds.split("[")[1].split(",")[1].split("]")[0])
+            right = int(bounds.split("][")[1].split(",")[0])
+            bottom = int(bounds.split("][")[1].split(",")[1].split("]")[0])
             outgoing = left > width * 0.55
         except (IndexError, ValueError):
             outgoing = False
@@ -559,8 +565,16 @@ def parse_chat_page_source(
             continue
         sender = pending_sender if is_group else chat_name
         message_type = classify_message_type(text)
-        if message_type != "video" and not outgoing and is_duration_badge(text):
+        if message_type != "video" and is_duration_badge(text):
             message_type = "video"
+        if message_type == "video" and is_outgoing_video_bounds(
+            left,
+            top,
+            right,
+            bottom,
+            screen_width=width,
+        ):
+            outgoing = True
         messages.append(
             IncomingMessage(
                 chat_name=chat_name,
@@ -628,6 +642,14 @@ def visual_bubbles_to_messages(
         if bubble.side != "left":
             continue
         if is_garbled_ocr_text(bubble.text):
+            continue
+        if bubble.message_type == "video" and is_outgoing_video_bounds(
+            bubble.left,
+            bubble.top,
+            bubble.right,
+            bubble.bottom,
+            screen_width=screen_width,
+        ):
             continue
         if (
             is_group

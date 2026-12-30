@@ -105,6 +105,7 @@ class BridgeSettings:
     callback_max_mb: int = 80
     video_send_lock_seconds: float = 90.0
     video_session_ttl_seconds: int = 7200
+    video_callback_max_attempts: int = 5
     phone_video_dir: str = "/sdcard/DCIM/WeChatBridge"
     public_base_url: str = ""
     task_lease_ttl_seconds: int = 1800
@@ -233,6 +234,12 @@ def load_settings() -> BridgeSettings:
             7200,
             minimum=300,
             maximum=86400,
+        ),
+        video_callback_max_attempts=_env_int(
+            "WECHAT_BRIDGE_VIDEO_CALLBACK_MAX_ATTEMPTS",
+            5,
+            minimum=1,
+            maximum=20,
         ),
         phone_video_dir=_env("WECHAT_BRIDGE_PHONE_VIDEO_DIR", "/sdcard/DCIM/WeChatBridge")
         or "/sdcard/DCIM/WeChatBridge",
