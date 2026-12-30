@@ -4,7 +4,7 @@
 
 This note is the at-a-glance map for later agents. Tennis-court alerts stay on Host Core and `wechat-sender.service`. The bridge is a separate personal-chat path.
 
-Inspected baseline: `main` `db682f6f` (PR #404). Live Pi facts below were read on 2026-12-30 without printing secrets.
+Inspected baseline: `main` `ca3d4443` plus the Task Lease implementation on this branch. Live Pi facts below were read on 2026-12-30 without printing secrets.
 
 ## 1. System architecture and component boundaries
 
@@ -16,12 +16,13 @@ The Android phone is a Huawei `SEA-AL10` (HarmonyOS 4.0 / Android 10) running We
 | Appium | Pi `127.0.0.1:6002` | UI automation for reader, export, native video send |
 | `wechat-sender.service` | Pi `:7001`, `/opt/wechat-on-airflow` | Production text sender. Bridge installer never touches this tree |
 | `wechat-bridge.service` | Pi `127.0.0.1:7002`, `/opt/wechat-bridge/current` → `/opt/wechat-bridge-releases/<sha>` | Inbound OCR/export, SQLite ledger, Drive relay, webhook, reply/callback APIs |
-| SQLite ledger | `/var/lib/wechat-bridge/ledger.sqlite3` | Inbound events, quota, video sessions, reply/callback idempotency |
+| SQLite ledger | `/var/lib/wechat-bridge/ledger.sqlite3` | Inbound events, quota, video sessions, task leases, reply/callback idempotency |
 | Python venv | `/opt/wechat-bridge-venv` | Standalone CPython 3.11 runtime |
 | Google Drive | Personal inbox `Zacks-on-Astra/inbox` | Media relay. Consumer Drive uses OAuth refresh token, not a service account |
-| Pi proxy | Live host `127.0.0.1:7892` | Drive, webhook, companion HTTP. Loopback Appium/Sender bypass the proxy |
+| Pi proxy | Live host `127.0.0.1:7892` | Drive, webhook, 售前客服 HTTP. Loopback Appium/Sender bypass the proxy |
 | Grok Bot `Zacks-on-Astra` | External agent hub | Thin webhook entry, gatekeeper, dispatcher to GPT |
 | ChatGPT 6.3 Astra Pro | External GPT Project | Video understanding. Future production option: `gpt-6.3-astra` API with `store: false` |
+| 售前客服 LLM | DeepSeek-compatible API | Text-only pre-sales desk; default `deepseek-flash` |
 
 ```mermaid
 flowchart TB
@@ -45,7 +46,7 @@ flowchart TB
         Drive["Google Drive<br/>Zacks-on-Astra/inbox<br/>personal OAuth"]
         Grok["Grok Bot Zacks-on-Astra<br/>webhook gatekeeper"]
         GPT["ChatGPT 6.3 Astra Pro<br/>Project Zacks-on-Astra"]
-        CompanionLLM["Companion LLM<br/>DeepSeek / OpenAI-compatible"]
+        DeskLLM["售前客服 LLM<br/>deepseek-flash"]
     end
 
     WeChat --> ADB
@@ -59,12 +60,12 @@ flowchart TB
     Bridge --> Ledger
     Bridge --> Media
     Bridge --> Venv
-    Bridge -->|"Drive upload/download, webhook, companion"| Proxy
+    Bridge -->|"Drive upload/download, webhook, 售前客服"| Proxy
     Proxy --> Drive
     Proxy --> Grok
-    Proxy --> CompanionLLM
+    Proxy --> DeskLLM
     Grok --> GPT
-    GPT -->|"POST /v1/wechat/video-callback"| Bridge
+    GPT -->|"POST /v1/wechat/video-callback/{lease_token}"| Bridge
     Grok -->|"POST /v1/wechat/reply"| Bridge
     Bridge -->|"native album video + brief caption"| WeChat
     Sender -->|"tennis-court text alerts"| WeChat
@@ -73,12 +74,13 @@ flowchart TB
 Ownership rules:
 
 - PostgreSQL Host Core remains the tennis-court business store. The bridge never writes venue outboxes and never calls `POST /internal/wechat-enqueue`.
-- Generic text replies go through `POST /v1/wechat/reply` and then the existing Sender. Native result videos go through `POST /v1/wechat/video-callback` and Appium album send. Drive URLs are never sent to the WeChat user.
+- Generic text replies go through `POST /v1/wechat/reply` and then the existing Sender. Native result videos go through the Bearer `POST /v1/wechat/video-callback` admin path or the one-time `POST /v1/wechat/video-callback/{lease_token}` capability URL, then Appium album send. Drive URLs are never sent to the WeChat user.
+- The Pi may publish only `/v1/wechat/video-callback/*` through Cloudflare Tunnel (`https://bridge.claude89757.cc`). `/v1/wechat/reply`, `/v1/wechat/quota`, and `/v1/wechat/task-lease` stay localhost-only.
 - `/opt/wechat-on-airflow` stays the live Sender checkout. Bridge releases live only under `/opt/wechat-bridge-releases/<sha>`.
 
 ## 2. End-to-end data flow
 
-Each bridge tick is: short phone sweep under the shared lock, group-video pairing, Drive upload, webhook or companion reply, text-reply dispatch, video-callback dispatch, then media cleanup. Default poll interval is 15 seconds. Lock hold budget is 20 seconds.
+Each bridge tick is: short phone sweep under the shared lock, group-video pairing, Drive upload, webhook or 售前客服 reply, text-reply dispatch, video-callback dispatch, then media cleanup. Default poll interval is 15 seconds. Lock hold budget is 20 seconds.
 
 ### 2.1 Inbound recognition
 
@@ -92,15 +94,16 @@ Each bridge tick is: short phone sweep under the shared lock, group-video pairin
 
 ### 2.2 Branch A: text only, no active video session
 
-When companion replies are enabled (default) and the `(chat_name, sender)` pair has no unexpired `video_sessions` row, a text event does **not** go to Grok Bot. The Pi companion agent answers locally:
+When 售前客服 replies are enabled (default) and there is no active task lease, a text event does **not** go to Grok Bot. The Pi 售前客服 answers locally. Existing env names stay `WECHAT_BRIDGE_COMPANION_*` so deployment does not break.
 
-- If `WECHAT_BRIDGE_COMPANION_API_KEY` is set, it calls an OpenAI-compatible `/chat/completions` endpoint. Defaults: `https://api.deepseek.com/v1`, model `deepseek-chat`, 8s timeout.
-- If the key is empty or the call fails, it uses a brief Chinese fallback that invites the user to send a playing video.
-- Replies are clipped to two sentences / 80 characters, with URLs stripped.
-- Per-chat cooldown is 20 seconds and the hourly cap is 8. Rate-limited text is marked delivered without a webhook.
-- Live Pi on 2026-12-30: companion enabled, API key unset, so fallback copy is what users currently receive.
+- If `WECHAT_BRIDGE_COMPANION_API_KEY` is set, it calls an OpenAI-compatible `/chat/completions` endpoint. Defaults: `https://api.deepseek.com/v1`, model `deepseek-flash`, `thinking: {"type": "disabled"}`, 8s timeout.
+- If the key is empty or the call fails, it uses a brief Chinese fallback.
+- Replies default to one short Chinese sentence and are clipped to at most two sentences / 80 characters, with URLs and lists stripped.
+- The current desk is stateless: each request sends only the latest user message. Rate-limit and echo state are keyed by `private:<chat>` for a private user and `group:<group name>` for a group. Private users never share state, groups never share state with each other, and a group never shares state with a private chat.
+- Per-context cooldown is 20 seconds and the hourly cap is 8. Rate-limited text is marked delivered without a webhook.
+- Live Pi on 2026-12-30: 售前客服 enabled, API key unset, so fallback copy is what users currently receive.
 
-If a video session is active, companion is skipped and the text is posted to the Grok Bot webhook so GPT can continue the analysis thread.
+If a task lease is active (`awaiting_option` or `processing`, unexpired, turns remaining), 售前客服 is skipped and the text is posted to the Grok Bot webhook so GPT can continue the analysis thread. After `completed` or `expired`, later text returns to 售前客服 / quota. A legacy `video_sessions` row without a task lease still keeps the previous webhook routing.
 
 ### 2.3 Branch B: video message
 
@@ -110,11 +113,11 @@ Private videos enter `pending_export` immediately. Group videos enter `pending_e
 2. Consume is idempotent on `event_id`. Replay of the same event does not spend a second credit.
 3. If remaining free + paid credits is 0, the event becomes `quota_blocked` and the user gets one brief notice: `你的免费视频分析已经用过啦，付费开通很快就来，先发文字问我也行。`
 4. `PaidUnlockProvider` is currently `StubPaidUnlockProvider` (`available() == False`). Admin `POST /v1/wechat/quota` with `action=grant` can still add `paid_credits`.
-5. On first successful consume the bridge opens a video session (TTL default 7200s) and sends `收到视频了，我先看一下。`
+5. On first successful consume the bridge opens a video session (TTL default 7200s), issues a one-time Task Lease (TTL default 1800s), and sends `收到视频了，我先看一下。`
 6. The phone saves the video; the Pi copies it into the media cache. Failed exports stay `pending_export` with 30/60/120/300s backoff.
 7. Drive upload uses canonical names such as `私聊-Tt_<event8>.mp4` or `群聊-<发送者>_<event8>.mp4`.
 8. After webhook success, the local Pi copy is deleted only when `WECHAT_BRIDGE_CLEANUP_LOCAL_AFTER_DELIVERY` is true. Otherwise TTL/size cleanup applies (12h / 256MB by default). Callback temp files are always deleted immediately.
-9. Webhook JSON includes `gpt_project_name`, `session_title`, `drive_filename`, Drive file id and view link.
+9. Webhook JSON includes `gpt_project_name`, `session_title`, `drive_filename`, Drive file id and view link, plus `task_id`, `task_lease_token`, `task_lease_expires_at`, `callback_path`, and `callback_url`.
 
 ### 2.4 Outbound direct callback (no Drive polling)
 
@@ -138,30 +141,30 @@ sequenceDiagram
     Bridge->>Ledger: record inbound event
 
     alt Text only and no active video session
-        Bridge->>Bridge: companion LLM or fallback copy
+        Bridge->>Bridge: 售前客服 LLM or fallback copy
         Bridge->>Sender: POST /v1/wechat/send brief Chinese reply
         Sender->>Phone: invite user to upload a video
     else Video allowed by quota
-        Bridge->>Ledger: consume 1 credit idempotently, open video session
+        Bridge->>Ledger: consume 1 credit, open session, issue hashed Task Lease
         Bridge->>Sender: ack 收到视频了，我先看一下。
         Bridge->>Phone: save/export video over Appium + ADB
         Bridge->>Drive: upload 私聊-用户 or 群聊-用户 filename
-        Bridge->>Grok: webhook with drive_filename, session_title, gpt_project_name
+        Bridge->>Grok: webhook with Drive ids and one-time callback_url
         Grok->>GPT: dispatch video task into Project Zacks-on-Astra
         GPT->>Drive: upload finished MP4
-        GPT->>Bridge: POST /v1/wechat/video-callback Bearer + idempotency key
+        GPT->>Bridge: POST /v1/wechat/video-callback/{lease_token}
         Bridge->>Drive: download original MP4
         Bridge->>Phone: adb push + media scan + native album send
         Bridge->>Sender: optional brief caption
         Bridge->>Bridge: delete Pi temp file and phone temp file
-        Bridge->>Ledger: close video sessions for that chat
+        Bridge->>Ledger: burn lease, mark task completed, close video sessions
     else Video quota exhausted
         Bridge->>Ledger: mark quota_blocked
         Bridge->>Sender: one brief friendly block reply
     end
 ```
 
-Callback contract:
+Admin callback contract (`POST /v1/wechat/video-callback`):
 
 - Auth: `Authorization: Bearer <WECHAT_VIDEO_CALLBACK_TOKEN>`, falling back to `WECHAT_REPLY_API_TOKEN`.
 - Required JSON: `receiver`, `file_id`. Optional: `caption`, `filename`, `idempotency_key`.
@@ -169,7 +172,23 @@ Callback contract:
 - Success: HTTP 200 and `native_video: true`. Busy phone: 202. Confirmed replay: 200 with `replayed: true`. Unknown UI submission: 409, never blindly resent.
 - The result is sent as a **native WeChat album video**, never as a Drive link.
 
-## 3. Naming, session lifecycle, and planned hardening
+### 2.5 One-time Task Lease callback
+
+When a video is admitted, the bridge creates a `task_leases` row:
+
+- `task_id`, bound `chat_name` / `sender` / `event_id`
+- `token_hash` = SHA-256 hex of a URL-safe random token. The raw token is kept only in process memory until the lease is burned or the process restarts; SQLite never stores the plaintext token.
+- `max_uses=1`, `uses_count=0`, `expires_at = now + WECHAT_BRIDGE_TASK_LEASE_TTL_SECONDS` (default 1800)
+- `state`: `awaiting_option` for a private video, or `processing` when paired text already contains an instruction
+- `turn_count=0`, `max_turns` from `WECHAT_BRIDGE_TASK_MAX_TURNS` (default 2)
+
+The video webhook includes the raw token once. GPT POSTs `{file_id, caption?, filename?, idempotency_key?}` to `callback_url` with **no** Bearer header. `receiver` is bound server-side to the lease `chat_name`. A mismatched `receiver` returns HTTP 403. Unknown tokens return 404. Expired or already consumed leases return 410. A busy phone returns 202 and does **not** burn the lease. HTTP 200 increments `uses_count`, marks the task `completed`, and closes the chat's video session.
+
+Follow-up text while the lease is active increments `turn_count` and moves `awaiting_option` to `processing`. The same inbound `event_id` is counted once if webhook delivery retries. When `turn_count >= max_turns` or the lease TTL has passed, the task becomes `expired`, the session closes, and later text uses 售前客服 / quota.
+
+If the process restarts before the video webhook is delivered, the bridge rotates the token hash and puts the new token on that webhook. Follow-up webhooks include the in-memory token when it is still available; otherwise they omit the raw token and GPT must reuse the `callback_url` from the video event. Operators can mint a replacement lease with localhost `POST /v1/wechat/task-lease`.
+
+## 3. Naming, session lifecycle, and Task Lease
 
 Canonical names are produced by `wechat_bridge/naming.py` and copied into Drive filenames, webhook payloads, and GPT session titles.
 
@@ -180,15 +199,9 @@ Canonical names are produced by `wechat_bridge/naming.py` and copied into Drive 
 | Session title | `私聊-Tt 视频分析` | `群聊-<发送者> 视频分析` |
 | Project | `WECHAT_BRIDGE_GPT_PROJECT_NAME` default `Zacks-on-Astra` | same, plus `group_name` metadata |
 
-Current video-session state on the Pi is small: `open` on admitted video, `active` until TTL or a successful callback closes every active session for that `chat_name`. Companion uses that flag only to decide whether later text should skip the local bot and go to Grok Bot.
+Task lifecycle is `awaiting_option -> processing -> completed/expired`. Companion uses the active lease, not a long-lived Bearer token, to decide whether later text should skip the local bot. After `completed` or `expired`, later lease callbacks return 410 and follow-up WeChat text no longer feeds the old GPT session.
 
-Current callback auth is a **fixed Bearer token**. That token can keep calling `/v1/wechat/video-callback` after a task is done.
-
-Planned hardening, not implemented in `db682f6f`:
-
-- Issue a **one-time / short-TTL Task Lease** (`max_uses=1`, `TTL=30m`) per video task.
-- Drive a task state machine: `awaiting_option -> processing -> completed/expired`.
-- After `completed` or `expired`, later callbacks and follow-up WeChat sends for that lease are rejected, so a GPT session cannot keep messaging the user.
+The localhost Bearer callback remains available for admin use and still closes sessions and active leases for that chat after a successful send.
 
 Privacy notes for operators:
 
@@ -219,8 +232,12 @@ HTTP endpoints on `127.0.0.1:7002`:
 | `GET` | `/healthz` | none | Config presence only. Does not open WeChat |
 | `POST` | `/v1/wechat/reply` | `WECHAT_REPLY_API_TOKEN` | Idempotent text reply through Sender |
 | `POST` | `/v1/wechat/video-callback` | `WECHAT_VIDEO_CALLBACK_TOKEN` or reply token | Download Drive MP4 and send native WeChat video |
+| `POST` | `/v1/wechat/video-callback/{lease_token}` | one-time lease token in the path | Public GPT callback; receiver is bound to the lease |
+| `POST` | `/v1/wechat/task-lease` | reply token | Local admin mint of a replacement one-time lease |
 | `GET` | `/v1/wechat/quota` | reply token | Inspect one user's free/paid remainder |
 | `POST` | `/v1/wechat/quota` | reply token | `reset` or admin `grant` |
+
+`/healthz` also reports `public_base_url_configured`, `task_lease_ttl_seconds`, and `task_max_turns`.
 
 Key environment variables (`/etc/wechat-bridge/bridge.env`, never commit values):
 
@@ -234,12 +251,15 @@ Key environment variables (`/etc/wechat-bridge/bridge.env`, never commit values)
 | `WECHAT_BRIDGE_MENTION_NAMES` | Group `@` names; default includes `Zacks` |
 | `WECHAT_REPLY_API_TOKEN` | Bearer for reply and quota |
 | `WECHAT_VIDEO_CALLBACK_TOKEN` | Bearer for video callback |
-| `WECHAT_BRIDGE_COMPANION_API_KEY` | Optional companion key; empty uses fallback |
+| `WECHAT_BRIDGE_COMPANION_API_KEY` | Optional 售前客服 key; empty uses fallback |
 | `WECHAT_BRIDGE_COMPANION_BASE_URL` | Default DeepSeek-compatible `/v1` |
-| `WECHAT_BRIDGE_COMPANION_MODEL` | Default `deepseek-chat` |
+| `WECHAT_BRIDGE_COMPANION_MODEL` | Default `deepseek-flash` |
 | `WECHAT_BRIDGE_FREE_VIDEO_LIMIT` | Default `1` |
 | `WECHAT_BRIDGE_GPT_PROJECT_NAME` | Default `Zacks-on-Astra` |
 | `WECHAT_BRIDGE_CALLBACK_MAX_MB` | Default `80` |
+| `WECHAT_BRIDGE_PUBLIC_BASE_URL` | Optional public origin, for example `https://bridge.claude89757.cc` |
+| `WECHAT_BRIDGE_TASK_LEASE_TTL_SECONDS` | Default `1800` |
+| `WECHAT_BRIDGE_TASK_MAX_TURNS` | Default `2` |
 | `GROK_BOT_WEBHOOK_URL` / `GROK_BOT_WEBHOOK_SECRET` | Inbound webhook and optional HMAC |
 | `GOOGLE_DRIVE_AUTH_MODE` | Live value `oauth` |
 | `GOOGLE_DRIVE_CREDENTIALS_PATH` / `GOOGLE_DRIVE_FOLDER_ID` | Drive inbox |

@@ -881,46 +881,60 @@ class InboundReader:
         self._admit_video(row)
 
     def _admit_video(self, row: dict) -> bool:
+        current = self.ledger.get_inbound(str(row["event_id"])) or row
         if self.quota is None:
             self.ledger.open_video_session(
-                chat_name=str(row["chat_name"]),
-                sender=str(row["sender"]),
-                event_id=str(row["event_id"]),
+                chat_name=str(current["chat_name"]),
+                sender=str(current["sender"]),
+                event_id=str(current["event_id"]),
                 ttl_seconds=self.settings.video_session_ttl_seconds,
             )
+            self._issue_task_lease(current)
             return True
         user_key = normalize_user_key(
-            chat_name=str(row["chat_name"]),
-            sender=str(row["sender"]),
-            is_group=bool(row.get("is_group")),
+            chat_name=str(current["chat_name"]),
+            sender=str(current["sender"]),
+            is_group=bool(current.get("is_group")),
         )
-        result = self.quota.consume(user_key, str(row["event_id"]))
+        result = self.quota.consume(user_key, str(current["event_id"]))
         if not result.allowed:
             self.ledger.update_inbound(
-                row["event_id"],
+                current["event_id"],
                 delivery_status="quota_blocked",
                 last_error="quota_exhausted",
             )
             self._enqueue_notice(
-                receiver=str(row["chat_name"]),
+                receiver=str(current["chat_name"]),
                 text=QUOTA_EXHAUSTED_REPLY,
-                idempotency_key=f"quota:{row['event_id']}",
+                idempotency_key=f"quota:{current['event_id']}",
             )
-            LOGGER.info("blocked video after quota exhaustion chat=%s", row.get("chat_name"))
+            LOGGER.info("blocked video after quota exhaustion chat=%s", current.get("chat_name"))
             return False
         self.ledger.open_video_session(
+            chat_name=str(current["chat_name"]),
+            sender=str(current["sender"]),
+            event_id=str(current["event_id"]),
+            ttl_seconds=self.settings.video_session_ttl_seconds,
+        )
+        self._issue_task_lease(current)
+        if not result.replayed:
+            self._enqueue_notice(
+                receiver=str(current["chat_name"]),
+                text=VIDEO_RECEIVED_ACK,
+                idempotency_key=f"video-ack:{current['event_id']}",
+            )
+        return True
+
+    def _issue_task_lease(self, row: dict) -> None:
+        instruction = str(row.get("paired_text") or "").strip()
+        self.ledger.issue_task_lease(
             chat_name=str(row["chat_name"]),
             sender=str(row["sender"]),
             event_id=str(row["event_id"]),
-            ttl_seconds=self.settings.video_session_ttl_seconds,
+            ttl_seconds=self.settings.task_lease_ttl_seconds,
+            max_turns=self.settings.task_max_turns,
+            state="processing" if instruction else "awaiting_option",
         )
-        if not result.replayed:
-            self._enqueue_notice(
-                receiver=str(row["chat_name"]),
-                text=VIDEO_RECEIVED_ACK,
-                idempotency_key=f"video-ack:{row['event_id']}",
-            )
-        return True
 
     def _enqueue_notice(self, *, receiver: str, text: str, idempotency_key: str) -> None:
         if self.reply_enqueue is None:

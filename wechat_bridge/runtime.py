@@ -8,7 +8,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from wechat_bridge.companion import CompanionAgent
+from wechat_bridge.companion import CompanionAgent, desk_context_key
 from wechat_bridge.device_lock import DeviceLock
 from wechat_bridge.drive import DriveClient, DriveUploadError, upload_with_retry
 from wechat_bridge.http import ensure_loopback_no_proxy
@@ -25,6 +25,7 @@ from wechat_bridge.reader import AppiumChatSurface, InboundReader, is_recent_sen
 from wechat_bridge.replies import ReplyService
 from wechat_bridge.sender_client import SenderClient
 from wechat_bridge.settings import BridgeSettings, load_settings
+from wechat_bridge.task_lease import TaskLeaseService
 from wechat_bridge.video_callback import VideoCallbackService
 from wechat_bridge.video_send import AppiumVideoSurface, NativeVideoSender
 from wechat_bridge.webhook import WebhookError, deliver_with_retry
@@ -44,6 +45,7 @@ class BridgeRuntime:
         companion: CompanionAgent | None = None,
         quota: QuotaService | None = None,
         callbacks: VideoCallbackService | None = None,
+        leases: TaskLeaseService | None = None,
     ):
         self.settings = settings or load_settings()
         ensure_loopback_no_proxy()
@@ -91,6 +93,7 @@ class BridgeRuntime:
             sender=video_sender,
             replies=self.replies,
         )
+        self.leases = leases or TaskLeaseService(self.settings, self.ledger, self.callbacks)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_media_cleanup = 0.0
@@ -128,6 +131,7 @@ class BridgeRuntime:
         self._sweep_phone()
         self.reader.pair_group_videos()
         self.reader.expire_unpaired_group_videos()
+        self.ledger.expire_stale_task_leases()
         self._upload_videos()
         self._deliver_webhooks()
         self.replies.dispatch_due()
@@ -250,12 +254,19 @@ class BridgeRuntime:
 
     def _deliver_webhooks(self) -> None:
         for row in self.ledger.due_inbound(("pending_webhook",), limit=10):
-            if self._maybe_companion_reply(row):
+            if str(row.get("message_type") or "") == "text":
+                route = self.leases.route_follow_up_text(row)
+                if route == "companion" and self._maybe_companion_reply(row):
+                    continue
+                if route == "companion" and self.settings.companion_enabled:
+                    continue
+            elif self._maybe_companion_reply(row):
                 continue
             if not self.settings.webhook_configured:
                 continue
             payload = event_payload(row, gpt_project_name=self.settings.gpt_project_name)
             payload["delivery_status"] = "delivered"
+            payload.update(self.leases.webhook_fields_for_event(row))
             try:
                 deliver_with_retry(
                     self.settings.webhook_url,
@@ -301,17 +312,25 @@ class BridgeRuntime:
             return False
         chat_name = str(row.get("chat_name") or "")
         sender = str(row.get("sender") or "")
-        if self.ledger.has_active_video_session(chat_name=chat_name, sender=sender):
+        if self.ledger.get_active_task_lease(chat_name=chat_name, sender=sender):
             return False
+        if self.ledger.has_active_video_session(chat_name=chat_name, sender=sender):
+            latest = self.ledger.get_latest_task_lease(chat_name=chat_name, sender=sender)
+            if latest is None:
+                return False
         text = str(row.get("text") or "")
-        last_reply = self.ledger.last_companion_reply(chat_name)
+        context_key = desk_context_key(
+            chat_name=chat_name,
+            is_group=bool(row.get("is_group")),
+        )
+        last_reply = self.ledger.last_companion_reply(context_key)
         if last_reply and is_recent_sent_echo(text, [last_reply]):
             self.ledger.update_inbound(
                 row["event_id"], delivery_status="ignored", last_error="echo"
             )
             return True
         if not self.ledger.companion_allowed(
-            chat_name,
+            context_key,
             cooldown_seconds=self.settings.companion_cooldown_seconds,
             hourly_limit=self.settings.companion_hourly_limit,
         ):
@@ -326,7 +345,7 @@ class BridgeRuntime:
             idempotency_key=f"companion:{row['event_id']}",
         )
         if status in {200, 202}:
-            self.ledger.record_companion_reply(chat_name, reply)
+            self.ledger.record_companion_reply(context_key, reply)
             self.ledger.update_inbound(
                 row["event_id"],
                 delivery_status="delivered",

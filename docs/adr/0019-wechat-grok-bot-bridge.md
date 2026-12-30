@@ -35,12 +35,15 @@ remains available for Shared Drives. Drive JSON is exposed to the
 and Grok Bot HTTP uses the Pi proxy; loopback Appium and Sender stay direct.
 
 GPT video results return through authenticated `POST /v1/wechat/video-callback`
-instead of Drive polling. The bridge downloads the Drive file, sends it as a
-native WeChat album video, and deletes local and phone temp files. Per-user
-quota defaults to one free analysis; extra videos get a brief Chinese notice.
-Text-only chats without an active video session can be answered by the optional
-companion agent. Session titles, Drive filenames, and webhook metadata use
-`私聊-<用户名>` / `群聊-<用户名>` and `WECHAT_BRIDGE_GPT_PROJECT_NAME`.
+for localhost admin use, or through a one-time short-TTL
+`POST /v1/wechat/video-callback/{lease_token}` capability URL for the public
+tunnel. The bridge downloads the Drive file, sends it as a native WeChat album
+video, and deletes local and phone temp files. Each admitted video gets a hashed
+Task Lease (`max_uses=1`, default TTL 30 minutes) and a follow-up turn cap.
+Per-user quota defaults to one free analysis; extra videos get a brief Chinese
+notice. Text-only chats without an active video task can be answered by the
+optional 售前客服. Session titles, Drive filenames, and webhook metadata
+use `私聊-<用户名>` / `群聊-<用户名>` and `WECHAT_BRIDGE_GPT_PROJECT_NAME`.
 
 See [wechat_bridge_architecture.md](../wechat_bridge_architecture.md) for the
 component diagram, inbound/callback sequence, naming scheme, and Pi resource

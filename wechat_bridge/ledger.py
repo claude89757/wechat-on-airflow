@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -45,6 +46,13 @@ REPLY_STATUSES = {
 }
 VIDEO_EXPORT_RETRY_BACKOFF_SECONDS = (30, 60, 120, 300)
 SENT_REPLY_ECHO_STATUSES = ("sent", "dispatching", "submission_unknown")
+TASK_LEASE_STATES = {
+    "awaiting_option",
+    "processing",
+    "completed",
+    "expired",
+}
+ACTIVE_TASK_LEASE_STATES = ("awaiting_option", "processing")
 
 
 def utc_now() -> str:
@@ -61,6 +69,14 @@ def video_export_retry_at(attempt_count: int, *, now: datetime | None = None) ->
         seconds=video_export_backoff_seconds(attempt_count)
     )
     return stamp.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def hash_lease_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def generate_lease_token() -> str:
+    return secrets.token_urlsafe(32)
 
 
 def payload_hash(payload: dict[str, Any]) -> str:
@@ -132,6 +148,7 @@ class BridgeLedger:
         if not self.path.is_absolute():
             raise RuntimeError("bridge ledger path must be absolute")
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._issued_lease_tokens: dict[str, str] = {}
         with self.connection() as database:
             database.executescript(
                 """
@@ -230,6 +247,27 @@ class BridgeLedger:
                     bubbles_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS task_leases (
+                    task_id TEXT PRIMARY KEY,
+                    chat_name TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    event_id TEXT NOT NULL UNIQUE,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    max_uses INTEGER NOT NULL DEFAULT 1,
+                    uses_count INTEGER NOT NULL DEFAULT 0,
+                    reserved INTEGER NOT NULL DEFAULT 0,
+                    expires_at TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    turn_count INTEGER NOT NULL DEFAULT 0,
+                    max_turns INTEGER NOT NULL DEFAULT 2,
+                    last_turn_event_id TEXT,
+                    consumed_idempotency_key TEXT,
+                    consumed_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS task_leases_chat_idx
+                    ON task_leases(chat_name, sender, state, expires_at);
                 """
             )
             self._ensure_inbound_columns(database)
@@ -980,6 +1018,439 @@ class BridgeLedger:
                 """,
                 (utc_now(), chat_name),
             )
+
+    def close_video_session(self, *, chat_name: str, sender: str) -> None:
+        session_key = f"{chat_name}\0{sender}"
+        with self.connection() as database:
+            database.execute(
+                """
+                UPDATE video_sessions
+                SET status='closed', updated_at=?
+                WHERE session_key=? AND status='active'
+                """,
+                (utc_now(), session_key),
+            )
+
+    def issued_lease_token(self, task_id: str) -> str | None:
+        return self._issued_lease_tokens.get(task_id)
+
+    def forget_issued_lease_token(self, task_id: str) -> None:
+        self._issued_lease_tokens.pop(task_id, None)
+
+    def _remember_lease_token(self, task_id: str, token: str) -> None:
+        self._issued_lease_tokens[task_id] = token
+
+    def get_task_lease(self, task_id: str) -> dict[str, Any] | None:
+        with self.connection() as database:
+            row = database.execute(
+                "SELECT * FROM task_leases WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_task_lease_by_event(self, event_id: str) -> dict[str, Any] | None:
+        with self.connection() as database:
+            row = database.execute(
+                "SELECT * FROM task_leases WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_task_lease_by_token_hash(self, token_hash: str) -> dict[str, Any] | None:
+        with self.connection() as database:
+            row = database.execute(
+                "SELECT * FROM task_leases WHERE token_hash=?",
+                (token_hash,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_latest_task_lease(self, *, chat_name: str, sender: str) -> dict[str, Any] | None:
+        with self.connection() as database:
+            row = database.execute(
+                """
+                SELECT * FROM task_leases
+                WHERE chat_name=? AND sender=?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (chat_name, sender),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_active_task_lease(self, *, chat_name: str, sender: str) -> dict[str, Any] | None:
+        now = utc_now()
+        placeholders = ",".join("?" for _ in ACTIVE_TASK_LEASE_STATES)
+        with self.connection() as database:
+            row = database.execute(
+                f"""
+                SELECT * FROM task_leases
+                WHERE chat_name=? AND sender=?
+                  AND state IN ({placeholders})
+                  AND expires_at > ?
+                  AND uses_count < max_uses
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (chat_name, sender, *ACTIVE_TASK_LEASE_STATES, now),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def expire_stale_task_leases(self) -> int:
+        now = utc_now()
+        placeholders = ",".join("?" for _ in ACTIVE_TASK_LEASE_STATES)
+        with self.connection() as database:
+            rows = database.execute(
+                f"""
+                SELECT task_id, chat_name, sender FROM task_leases
+                WHERE state IN ({placeholders})
+                  AND expires_at <= ?
+                """,
+                (*ACTIVE_TASK_LEASE_STATES, now),
+            ).fetchall()
+            if not rows:
+                return 0
+            database.execute(
+                f"""
+                UPDATE task_leases
+                SET state='expired', reserved=0, updated_at=?
+                WHERE state IN ({placeholders})
+                  AND expires_at <= ?
+                """,
+                (now, *ACTIVE_TASK_LEASE_STATES, now),
+            )
+        for row in rows:
+            self.close_video_session(chat_name=str(row["chat_name"]), sender=str(row["sender"]))
+            self.forget_issued_lease_token(str(row["task_id"]))
+        return len(rows)
+
+    def expire_task_lease(self, task_id: str, *, reason: str) -> dict[str, Any] | None:
+        _ = reason
+        now = utc_now()
+        with self.connection() as database:
+            database.execute(
+                """
+                UPDATE task_leases
+                SET state='expired', reserved=0, updated_at=?
+                WHERE task_id=? AND state IN ('awaiting_option', 'processing')
+                """,
+                (now, task_id),
+            )
+        self.forget_issued_lease_token(task_id)
+        return self.get_task_lease(task_id)
+
+    def complete_active_task_leases_for_chat(self, chat_name: str) -> None:
+        now = utc_now()
+        with self.connection() as database:
+            rows = database.execute(
+                """
+                SELECT task_id FROM task_leases
+                WHERE chat_name=? AND state IN ('awaiting_option', 'processing')
+                """,
+                (chat_name,),
+            ).fetchall()
+            database.execute(
+                """
+                UPDATE task_leases
+                SET state='completed', reserved=0, uses_count=CASE
+                        WHEN uses_count < max_uses THEN max_uses ELSE uses_count
+                    END,
+                    consumed_at=COALESCE(consumed_at, ?),
+                    updated_at=?
+                WHERE chat_name=? AND state IN ('awaiting_option', 'processing')
+                """,
+                (now, now, chat_name),
+            )
+        for row in rows:
+            self.forget_issued_lease_token(str(row["task_id"]))
+
+    def issue_task_lease(
+        self,
+        *,
+        chat_name: str,
+        sender: str,
+        event_id: str,
+        ttl_seconds: int,
+        max_turns: int,
+        state: str,
+        replace_existing: bool = False,
+    ) -> tuple[dict[str, Any], str]:
+        if state not in TASK_LEASE_STATES:
+            raise ValueError("invalid task lease state")
+        existing = self.get_task_lease_by_event(event_id)
+        if existing is not None and not replace_existing:
+            token = self.issued_lease_token(str(existing["task_id"]))
+            if token is None and str(existing["state"]) in ACTIVE_TASK_LEASE_STATES:
+                rotated, token = self.rotate_task_lease_token(str(existing["task_id"]))
+                return rotated, token
+            return existing, token or ""
+        token = generate_lease_token()
+        token_hash = hash_lease_token(token)
+        now_dt = datetime.now(UTC)
+        stamp = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        expires = (
+            (now_dt + timedelta(seconds=max(int(ttl_seconds), 60)))
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        task_id = hashlib.sha256(f"{event_id}\0{stamp}\0{token_hash}".encode()).hexdigest()
+        with self.connection() as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                if replace_existing:
+                    database.execute(
+                        """
+                        UPDATE task_leases
+                        SET state='expired', reserved=0, updated_at=?
+                        WHERE chat_name=? AND sender=?
+                          AND state IN ('awaiting_option', 'processing')
+                        """,
+                        (stamp, chat_name, sender),
+                    )
+                    if existing is not None:
+                        database.execute(
+                            "DELETE FROM task_leases WHERE event_id=?",
+                            (event_id,),
+                        )
+                else:
+                    database.execute(
+                        """
+                        UPDATE task_leases
+                        SET state='expired', reserved=0, updated_at=?
+                        WHERE chat_name=? AND sender=?
+                          AND state IN ('awaiting_option', 'processing')
+                        """,
+                        (stamp, chat_name, sender),
+                    )
+                database.execute(
+                    """
+                    INSERT INTO task_leases(
+                        task_id, chat_name, sender, event_id, token_hash, max_uses, uses_count,
+                        reserved, expires_at, state, turn_count, max_turns, created_at, updated_at
+                    ) VALUES (?,?,?,?,?,1,0,0,?,?,0,?,?,?)
+                    """,
+                    (
+                        task_id,
+                        chat_name,
+                        sender,
+                        event_id,
+                        token_hash,
+                        expires,
+                        state,
+                        max(int(max_turns), 0),
+                        stamp,
+                        stamp,
+                    ),
+                )
+                row = database.execute(
+                    "SELECT * FROM task_leases WHERE task_id=?",
+                    (task_id,),
+                ).fetchone()
+                database.execute("COMMIT")
+            except BaseException:
+                database.execute("ROLLBACK")
+                raise
+        assert row is not None
+        self._remember_lease_token(task_id, token)
+        return dict(row), token
+
+    def rotate_task_lease_token(self, task_id: str) -> tuple[dict[str, Any], str]:
+        token = generate_lease_token()
+        token_hash = hash_lease_token(token)
+        now = utc_now()
+        with self.connection() as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                row = database.execute(
+                    "SELECT * FROM task_leases WHERE task_id=?",
+                    (task_id,),
+                ).fetchone()
+                if row is None:
+                    database.execute("COMMIT")
+                    raise KeyError(task_id)
+                current = dict(row)
+                if current["state"] not in ACTIVE_TASK_LEASE_STATES:
+                    database.execute("COMMIT")
+                    return current, ""
+                database.execute(
+                    """
+                    UPDATE task_leases
+                    SET token_hash=?, reserved=0, updated_at=?
+                    WHERE task_id=?
+                    """,
+                    (token_hash, now, task_id),
+                )
+                updated = database.execute(
+                    "SELECT * FROM task_leases WHERE task_id=?",
+                    (task_id,),
+                ).fetchone()
+                database.execute("COMMIT")
+            except BaseException:
+                database.execute("ROLLBACK")
+                raise
+        assert updated is not None
+        self._remember_lease_token(task_id, token)
+        return dict(updated), token
+
+    def record_task_follow_up(self, task_id: str, *, event_id: str) -> dict[str, Any]:
+        now = utc_now()
+        with self.connection() as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                row = database.execute(
+                    "SELECT * FROM task_leases WHERE task_id=?",
+                    (task_id,),
+                ).fetchone()
+                if row is None:
+                    database.execute("COMMIT")
+                    raise KeyError(task_id)
+                current = dict(row)
+                if str(current.get("last_turn_event_id") or "") == event_id:
+                    database.execute("COMMIT")
+                    return current
+                next_state = (
+                    "processing" if current["state"] == "awaiting_option" else current["state"]
+                )
+                database.execute(
+                    """
+                    UPDATE task_leases
+                    SET turn_count=turn_count+1, state=?, last_turn_event_id=?, updated_at=?
+                    WHERE task_id=?
+                    """,
+                    (next_state, event_id, now, task_id),
+                )
+                updated = database.execute(
+                    "SELECT * FROM task_leases WHERE task_id=?",
+                    (task_id,),
+                ).fetchone()
+                database.execute("COMMIT")
+            except BaseException:
+                database.execute("ROLLBACK")
+                raise
+        assert updated is not None
+        return dict(updated)
+
+    def reserve_task_lease(
+        self,
+        token_hash: str,
+        *,
+        idempotency_key: str,
+    ) -> tuple[str, dict[str, Any] | None]:
+        now = utc_now()
+        with self.connection() as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                row = database.execute(
+                    "SELECT * FROM task_leases WHERE token_hash=?",
+                    (token_hash,),
+                ).fetchone()
+                if row is None:
+                    database.execute("COMMIT")
+                    return "missing", None
+                current = dict(row)
+                if (
+                    current["state"] == "completed"
+                    and str(current.get("consumed_idempotency_key") or "") == idempotency_key
+                ):
+                    database.execute("COMMIT")
+                    return "replay", current
+                if (
+                    str(current["expires_at"]) <= now
+                    or current["state"] in {"completed", "expired"}
+                    or int(current["uses_count"]) >= int(current["max_uses"])
+                ):
+                    expired_now = (
+                        current["state"] in ACTIVE_TASK_LEASE_STATES
+                        and str(current["expires_at"]) <= now
+                    )
+                    if expired_now:
+                        database.execute(
+                            """
+                            UPDATE task_leases
+                            SET state='expired', reserved=0, updated_at=?
+                            WHERE task_id=?
+                            """,
+                            (now, current["task_id"]),
+                        )
+                        current["state"] = "expired"
+                    database.execute("COMMIT")
+                    return "expired", current
+                if int(current["reserved"] or 0):
+                    database.execute("COMMIT")
+                    return "busy", current
+                database.execute(
+                    """
+                    UPDATE task_leases
+                    SET reserved=1, updated_at=?
+                    WHERE task_id=? AND reserved=0
+                    """,
+                    (now, current["task_id"]),
+                )
+                updated = database.execute(
+                    "SELECT * FROM task_leases WHERE task_id=?",
+                    (current["task_id"],),
+                ).fetchone()
+                database.execute("COMMIT")
+            except BaseException:
+                database.execute("ROLLBACK")
+                raise
+        return "reserved", dict(updated) if updated else current
+
+    def release_task_lease_reservation(self, task_id: str) -> None:
+        with self.connection() as database:
+            database.execute(
+                """
+                UPDATE task_leases
+                SET reserved=0, updated_at=?
+                WHERE task_id=? AND state IN ('awaiting_option', 'processing')
+                """,
+                (utc_now(), task_id),
+            )
+
+    def consume_task_lease(self, task_id: str, *, idempotency_key: str) -> dict[str, Any] | None:
+        now = utc_now()
+        with self.connection() as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                row = database.execute(
+                    "SELECT * FROM task_leases WHERE task_id=?",
+                    (task_id,),
+                ).fetchone()
+                if row is None:
+                    database.execute("COMMIT")
+                    return None
+                current = dict(row)
+                if current["state"] == "completed":
+                    if not current.get("consumed_idempotency_key"):
+                        database.execute(
+                            """
+                            UPDATE task_leases
+                            SET consumed_idempotency_key=?, reserved=0, updated_at=?
+                            WHERE task_id=?
+                            """,
+                            (idempotency_key, now, task_id),
+                        )
+                    database.execute("COMMIT")
+                else:
+                    database.execute(
+                        """
+                        UPDATE task_leases
+                        SET uses_count=uses_count+1,
+                            reserved=0,
+                            state='completed',
+                            consumed_at=?,
+                            consumed_idempotency_key=?,
+                            updated_at=?
+                        WHERE task_id=?
+                        """,
+                        (now, idempotency_key, now, task_id),
+                    )
+                    database.execute("COMMIT")
+            except BaseException:
+                database.execute("ROLLBACK")
+                raise
+        self.forget_issued_lease_token(task_id)
+        return self.get_task_lease(task_id)
 
     def companion_allowed(
         self,

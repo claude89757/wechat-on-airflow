@@ -95,7 +95,7 @@ class BridgeSettings:
     companion_enabled: bool = True
     companion_api_key: str = ""
     companion_base_url: str = "https://api.deepseek.com/v1"
-    companion_model: str = "deepseek-chat"
+    companion_model: str = "deepseek-flash"
     companion_timeout_seconds: float = 8.0
     companion_fallback_enabled: bool = True
     companion_cooldown_seconds: int = 20
@@ -106,6 +106,9 @@ class BridgeSettings:
     video_send_lock_seconds: float = 90.0
     video_session_ttl_seconds: int = 7200
     phone_video_dir: str = "/sdcard/DCIM/WeChatBridge"
+    public_base_url: str = ""
+    task_lease_ttl_seconds: int = 1800
+    task_max_turns: int = 2
 
     @property
     def chats_configured(self) -> bool:
@@ -195,7 +198,7 @@ def load_settings() -> BridgeSettings:
             "https://api.deepseek.com/v1",
         )
         or "https://api.deepseek.com/v1",
-        companion_model=_env("WECHAT_BRIDGE_COMPANION_MODEL", "deepseek-chat") or "deepseek-chat",
+        companion_model=_env("WECHAT_BRIDGE_COMPANION_MODEL", "deepseek-flash") or "deepseek-flash",
         companion_timeout_seconds=_env_float(
             "WECHAT_BRIDGE_COMPANION_TIMEOUT_SECONDS",
             8.0,
@@ -233,6 +236,19 @@ def load_settings() -> BridgeSettings:
         ),
         phone_video_dir=_env("WECHAT_BRIDGE_PHONE_VIDEO_DIR", "/sdcard/DCIM/WeChatBridge")
         or "/sdcard/DCIM/WeChatBridge",
+        public_base_url=_env("WECHAT_BRIDGE_PUBLIC_BASE_URL").rstrip("/"),
+        task_lease_ttl_seconds=_env_int(
+            "WECHAT_BRIDGE_TASK_LEASE_TTL_SECONDS",
+            1800,
+            minimum=60,
+            maximum=86400,
+        ),
+        task_max_turns=_env_int(
+            "WECHAT_BRIDGE_TASK_MAX_TURNS",
+            2,
+            minimum=0,
+            maximum=20,
+        ),
     )
 
 

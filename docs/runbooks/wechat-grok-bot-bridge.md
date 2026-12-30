@@ -129,14 +129,17 @@ Required and optional names:
 | `WECHAT_BRIDGE_GROUP_VIDEO_PAIR_WINDOW_SECONDS` | Seconds to pair a group video with the same sender's `@Zacks` text; default `180` |
 | `WECHAT_REPLY_API_TOKEN` | Bearer token for `POST /v1/wechat/reply` and quota admin |
 | `WECHAT_VIDEO_CALLBACK_TOKEN` | Bearer token for `POST /v1/wechat/video-callback`; falls back to `WECHAT_REPLY_API_TOKEN` |
-| `WECHAT_BRIDGE_COMPANION_ENABLED` | Enable text-only companion replies; default `true` |
+| `WECHAT_BRIDGE_COMPANION_ENABLED` | Enable text-only 售前客服 replies; default `true` |
 | `WECHAT_BRIDGE_COMPANION_API_KEY` | Optional OpenAI-compatible API key; empty uses the brief fallback |
 | `WECHAT_BRIDGE_COMPANION_BASE_URL` | Default `https://api.deepseek.com/v1` |
-| `WECHAT_BRIDGE_COMPANION_MODEL` | Default `deepseek-chat` |
-| `WECHAT_BRIDGE_COMPANION_TIMEOUT_SECONDS` | Companion HTTP timeout; default `8` |
+| `WECHAT_BRIDGE_COMPANION_MODEL` | Default `deepseek-flash`. Requests send `thinking: {"type": "disabled"}` |
+| `WECHAT_BRIDGE_COMPANION_TIMEOUT_SECONDS` | 售前客服 HTTP timeout; default `8` |
 | `WECHAT_BRIDGE_FREE_VIDEO_LIMIT` | Free video analyses per user; default `1` |
 | `WECHAT_BRIDGE_GPT_PROJECT_NAME` | ChatGPT Project / session group; default `Zacks-on-Astra` |
 | `WECHAT_BRIDGE_CALLBACK_MAX_MB` | Max Drive callback download size; default `80` |
+| `WECHAT_BRIDGE_PUBLIC_BASE_URL` | Optional public origin used to build `callback_url`; live intended value `https://bridge.claude89757.cc` |
+| `WECHAT_BRIDGE_TASK_LEASE_TTL_SECONDS` | One-time callback lease TTL; default `1800` |
+| `WECHAT_BRIDGE_TASK_MAX_TURNS` | Follow-up text turns allowed while a video task is active; default `2` |
 | `GROK_BOT_WEBHOOK_URL` | Grok Bot inbound webhook |
 | `GROK_BOT_WEBHOOK_SECRET` | Optional Bearer and HMAC secret |
 | `GOOGLE_DRIVE_AUTH_MODE` | `auto` (default), `oauth`, or `service_account` |
@@ -307,9 +310,19 @@ Webhook JSON fields:
   "drive_filename": "私聊-Tt_abcd1234.mp4",
   "group_name": null,
   "gpt_session_group": "Zacks-on-Astra",
-  "gpt_project_name": "Zacks-on-Astra"
+  "gpt_project_name": "Zacks-on-Astra",
+  "task_id": "sha256",
+  "task_state": "awaiting_option",
+  "task_turn_count": 0,
+  "task_max_turns": 2,
+  "task_lease_token": "url-safe-one-time-token",
+  "task_lease_expires_at": "2026-12-30T06:30:00Z",
+  "callback_path": "/v1/wechat/video-callback/url-safe-one-time-token",
+  "callback_url": "https://bridge.claude89757.cc/v1/wechat/video-callback/url-safe-one-time-token"
 }
 ```
+
+Video events fill the lease fields after admission. `callback_url` is `null` when `WECHAT_BRIDGE_PUBLIC_BASE_URL` is unset. Follow-up text webhooks keep the same `task_id`. They include `task_lease_token` only while the process still holds the raw token in memory; otherwise GPT reuses the `callback_url` from the original video event. Do not log raw lease tokens.
 
 Private chats use `私聊-<用户名>`. Group chats use `群聊-<发送者>` and keep
 `group_name` as metadata. Drive uploads into `Zacks-on-Astra/inbox` use
@@ -350,6 +363,28 @@ After GPT finishes a video task, it should POST the Drive `file_id` back to the
 bridge. The bridge downloads the original file and sends it as a native WeChat
 video. Do not send a Drive URL to the user.
 
+Public GPT callbacks use the one-time lease URL from the webhook. No Bearer
+header is required. The lease is bound to the original chat, expires after
+`WECHAT_BRIDGE_TASK_LEASE_TTL_SECONDS`, and can succeed only once:
+
+```bash
+curl -sS --noproxy '*' \
+  https://bridge.claude89757.cc/v1/wechat/video-callback/$TASK_LEASE_TOKEN \
+  -H "Content-Type: application/json" \
+  -d '{
+    "file_id": "drive-file-id",
+    "caption": "看好了",
+    "filename": "私聊-Tt_result.mp4",
+    "idempotency_key": "stable-callback-key"
+  }'
+```
+
+A mismatched optional `receiver` returns 403. Unknown tokens return 404.
+Expired or already used leases return 410. A busy phone returns 202 and leaves
+the lease retryable until delivery succeeds or the TTL expires.
+
+Local admin callbacks keep the Bearer contract:
+
 ```bash
 curl -sS --noproxy '*' http://127.0.0.1:7002/v1/wechat/video-callback \
   -H "Authorization: Bearer $WECHAT_VIDEO_CALLBACK_TOKEN" \
@@ -370,6 +405,15 @@ JSON fields are `receiver` and `file_id`. Optional fields are `caption`,
 ledger keys the send by `receiver + file_id`. Success returns HTTP 200 with
 `native_video: true`. A busy phone returns 202 and retries later. Replays of a
 confirmed send return 200 with `replayed: true` and never double-send.
+
+Operators can mint a replacement lease on localhost:
+
+```bash
+curl -sS --noproxy '*' http://127.0.0.1:7002/v1/wechat/task-lease \
+  -H "Authorization: Bearer $WECHAT_REPLY_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"chat_name":"Tt","sender":"Tt"}'
+```
 
 The owner can inspect or reset quota during testing:
 
