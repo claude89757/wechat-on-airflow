@@ -31,6 +31,12 @@ and operational changes.
 
 ### Fixed
 
+- WeChat bridge now saves inbound videos on WeChat 8.0.80 by opening the
+  `ImageGalleryUI` bottom-right `…` menu or a center long-press, matching
+  space-separated OCR `保存 视频`, and backing off failed `pending_export`
+  retries instead of holding the phone lock every 4 seconds. Short symbol OCR
+  noise such as `a ——EE` and `>‘` is dropped without discarding replies like
+  `1`, `ok`, or `换BGM`.
 - WeChat bridge chat OCR now crops the header to the centered title, skips
   left/right avatar columns, and drops fragmented ASCII/symbol noise from
   non-text bubbles so inbound text such as `这个视频换背景音乐` stays intact.

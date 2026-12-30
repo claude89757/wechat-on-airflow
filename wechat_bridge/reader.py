@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from typing import Protocol
 
 from wechat_bridge.adb import AdbError, adb_ok
-from wechat_bridge.ledger import BridgeLedger, build_event_id, utc_now
+from wechat_bridge.ledger import BridgeLedger, build_event_id, utc_now, video_export_retry_at
 from wechat_bridge.matching import (
     canonical_chat_name,
     chat_is_allowlisted,
@@ -30,6 +30,7 @@ from wechat_bridge.visual_chat import (
     ChatBubble,
     MediaRegion,
     classify_visual_text,
+    compact_ocr_text,
     find_ocr_label,
     header_matches_chat_name,
     is_duration_badge,
@@ -348,35 +349,30 @@ class AppiumChatSurface:
             raise RuntimeError(f"chat header was not verified for {chat_name}")
         driver = self.operator.driver
         size = driver.get_window_size()
+        width = int(size["width"])
+        height = int(size["height"])
         tap = self._latest_video_tap(size)
         driver.tap([tap])
-        time.sleep(1.2)
+        time.sleep(1.5)
         try:
-            driver.tap([(int(size["width"] * 0.90), int(size["height"] * 0.08))])
-            time.sleep(0.6)
+            driver.tap([(int(width * 0.92), int(height * 0.962))])
+            time.sleep(0.8)
         except Exception:
             LOGGER.info("video more-menu tap skipped")
-        saved = False
-        for label in SAVE_VIDEO_LABELS:
-            try:
-                from appium.webdriver.common.appiumby import AppiumBy
-
-                elements = driver.find_elements(AppiumBy.XPATH, f"//*[@text='{label}']")
-                if elements:
-                    elements[0].click()
-                    time.sleep(1.0)
-                    saved = True
-                    break
-            except Exception:
-                continue
+        saved = self._click_save_video_accessibility() or self._tap_save_video_label()
         if not saved:
-            saved = self._tap_save_video_label()
-        if not saved:
+            self._long_press_video_center(width, height)
+            time.sleep(0.8)
+            saved = self._click_save_video_accessibility() or self._tap_save_video_label()
+        if saved:
+            time.sleep(1.5)
+        else:
             LOGGER.warning("save video control was not found chat=%s", chat_name)
-        try:
-            driver.press_keycode(4)
-        except Exception:
-            pass
+        for _ in range(2):
+            try:
+                driver.press_keycode(4)
+            except Exception:
+                pass
         self.operator.return_to_chats()
 
     def _latest_video_tap(self, size: dict[str, int]) -> tuple[int, int]:
@@ -389,17 +385,66 @@ class AppiumChatSurface:
         LOGGER.warning("left-side video bubble was not detected; using visual fallback tap")
         return (int(size["width"] * 0.32), int(size["height"] * 0.62))
 
+    def _click_save_video_accessibility(self) -> bool:
+        driver = self.operator.driver
+        for label in SAVE_VIDEO_LABELS:
+            try:
+                from appium.webdriver.common.appiumby import AppiumBy
+
+                elements = driver.find_elements(AppiumBy.XPATH, f"//*[@text='{label}']")
+                if elements:
+                    elements[0].click()
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _long_press_video_center(self, width: int, height: int) -> None:
+        driver = self.operator.driver
+        center_x = width // 2
+        center_y = height // 2
+        try:
+            driver.execute_script(
+                "mobile: longClickGesture",
+                {"x": center_x, "y": center_y, "duration": 1000},
+            )
+            return
+        except Exception:
+            LOGGER.info("video center long-press gesture skipped")
+        try:
+            driver.swipe(center_x, center_y, center_x, center_y, 1000)
+        except Exception:
+            LOGGER.info("video center long-press swipe skipped")
+
     def _tap_save_video_label(self) -> bool:
         png = self._screenshot_png()
         if not png:
             return False
-        tsv, bounds, _size = ocr_image_tsv(png, crop_chat_viewport=False)
+        # ocr_image_tsv -> run_tesseract_tsv keeps OMP_THREAD_LIMIT=1.
+        tsv, bounds, size = ocr_image_tsv(png, crop_chat_viewport=False)
         lines = parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1])
-        match = find_ocr_label(lines)
+        match = None
+        for label in SAVE_VIDEO_LABELS:
+            compact_label = compact_ocr_text(label)
+            for line in lines:
+                if compact_label and compact_label in compact_ocr_text(line.text):
+                    match = line
+                    break
+            if match is not None:
+                break
+        if match is None:
+            match = find_ocr_label(lines)
         if match is None:
             return False
+        height = int(size[1] or 0)
         try:
-            self.operator.driver.tap([(int(match.center_x), int(match.center_y))])
+            height = int(self.operator.driver.get_window_size()["height"] or height)
+        except Exception:
+            pass
+        tap_x = int(match.center_x)
+        tap_y = max(0, int(match.center_y) - int(height * 0.04))
+        try:
+            self.operator.driver.tap([(tap_x, tap_y)])
             time.sleep(1.0)
             return True
         except Exception as exc:
@@ -873,10 +918,20 @@ class InboundReader:
             LOGGER.error(
                 "video export failed event_id=%s error=%s", event_id[:12], type(exc).__name__
             )
+            attempt_count = int(row.get("attempt_count") or 0) + 1
+            retry_at = video_export_retry_at(attempt_count)
             self.ledger.update_inbound(
                 event_id,
                 last_error=type(exc).__name__,
                 delivery_status="pending_export",
+                attempt_count=attempt_count,
+                next_attempt_at=retry_at,
+            )
+            LOGGER.info(
+                "video export backing off event_id=%s attempt=%s next_attempt_at=%s",
+                event_id[:12],
+                attempt_count,
+                retry_at,
             )
             return
         next_status = "pending_upload" if self.settings.drive_configured else "pending_webhook"
@@ -885,6 +940,7 @@ class InboundReader:
             local_file_path=str(local_path),
             delivery_status=next_status,
             last_error=None,
+            next_attempt_at=None,
         )
         LOGGER.info(
             "video export completed event_id=%s chat=%s status=%s",
