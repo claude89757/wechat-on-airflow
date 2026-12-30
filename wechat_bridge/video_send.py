@@ -13,7 +13,8 @@ from typing import Any, Protocol
 
 from wechat_bridge.adb import AdbError, media_scan, mkdir_p, push, remove_remote
 from wechat_bridge.visual_chat import (
-    find_ocr_label,
+    compact_ocr_text,
+    find_ocr_label_from_tsv,
     is_duration_badge,
     ocr_image_tsv,
     parse_tesseract_tsv,
@@ -21,9 +22,13 @@ from wechat_bridge.visual_chat import (
 
 LOGGER = logging.getLogger(__name__)
 ALBUM_LABELS = ("相册", "图片和视频", "从相册选择")
-GALLERY_LABELS = ("图片和视频", "所有视频", "视频")
+GALLERY_LABELS = ("图片和视频", "所有视频", "最近项目", "原图", "预览")
 SEND_LABELS = ("发送(1)", "发送（1）", "发送")
 PLUS_LABELS = ("更多功能按钮", "更多", "+")
+CALL_SHEET_VOICE_MARKERS = ("语音通话",)
+CALL_SHEET_VIDEO_MARKERS = ("视频通话",)
+CALL_SHEET_DISMISS_MARKERS = ("取消",)
+ALBUM_OCR_TAP_Y_OFFSET = 40
 POST_SCAN_SETTLE_SECONDS = 1.5
 POST_SEND_SETTLE_SECONDS = 5.0
 _BOUNDS_PATTERN = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
@@ -80,6 +85,8 @@ class AppiumVideoSurface:
                 raise VideoSendError("album_button_missing", retryable=True)
             LOGGER.info("album label matched=%s", album_label)
             time.sleep(1.0)
+            if self._dismiss_call_sheet_if_open(driver):
+                raise VideoSendError("album_button_missing", retryable=True)
             gallery_label = self._wait_for_label(driver, GALLERY_LABELS, attempts=5)
             if gallery_label:
                 LOGGER.info("gallery label matched=%s", gallery_label)
@@ -160,6 +167,10 @@ class AppiumVideoSurface:
         height: int,
     ) -> tuple[int, int, int, int, str] | None:
         nodes = self._accessibility_nodes(driver)
+        ocr_boxes = self._ocr_boxes(driver)
+        if self._screen_is_call_sheet(driver, nodes=nodes, ocr_boxes=ocr_boxes):
+            LOGGER.info("call sheet is not the album gallery")
+            return None
         duration_nodes = [
             node
             for node in nodes
@@ -168,15 +179,10 @@ class AppiumVideoSurface:
         if duration_nodes:
             newest = min(duration_nodes, key=lambda item: (item["top"], item["left"]))
             return _tile_taps(newest, source="accessibility-duration")
-        video_nodes = [
-            node
-            for node in nodes
-            if "视频" in node["text"] or "视频" in node["desc"] or node["desc"].endswith(".mp4")
-        ]
+        video_nodes = [node for node in nodes if _is_gallery_video_node(node["text"], node["desc"])]
         if video_nodes:
             newest = min(video_nodes, key=lambda item: (item["top"], item["left"]))
             return _tile_taps(newest, source="accessibility-video")
-        ocr_boxes = self._ocr_boxes(driver)
         duration_boxes = [box for box in ocr_boxes if is_duration_badge(box.text)]
         if duration_boxes:
             newest_box = min(duration_boxes, key=lambda item: (item.top, item.left))
@@ -230,8 +236,13 @@ class AppiumVideoSurface:
         element = self._find_send_element(driver)
         if element is not None:
             return ("element", element)
-        boxes = self._ocr_boxes(driver)
-        found = find_ocr_label(boxes, SEND_LABELS)
+        tsv, bounds = self._ocr_tsv(driver)
+        found = find_ocr_label_from_tsv(
+            tsv,
+            SEND_LABELS,
+            origin_x=bounds[0],
+            origin_y=bounds[1],
+        )
         if found is None or not _is_send_label(found.text):
             return None
         return ("ocr", found)
@@ -283,12 +294,15 @@ class AppiumVideoSurface:
             if kind == "element":
                 payload.click()
             else:
-                driver.tap([(round(payload.center_x), round(payload.center_y))])
+                tap_x, tap_y = _ocr_tap_point(payload, label)
+                driver.tap([(tap_x, tap_y)])
             return label
         except Exception:
             return ""
 
     def _find_label(self, driver: Any, labels: tuple[str, ...]) -> str:
+        if labels == GALLERY_LABELS and self._screen_is_call_sheet(driver):
+            return ""
         found = self._find_label_target(driver, labels, contains=False)
         if found is None:
             return ""
@@ -305,12 +319,19 @@ class AppiumVideoSurface:
         if element_match is not None:
             element, label = element_match
             return ("element", element, label)
-        boxes = self._ocr_boxes(driver)
-        found = find_ocr_label(boxes, labels)
+        tsv, bounds = self._ocr_tsv(driver)
+        found = find_ocr_label_from_tsv(
+            tsv,
+            labels,
+            origin_x=bounds[0],
+            origin_y=bounds[1],
+        )
         if found is None:
             return None
         for label in labels:
-            if label.replace(" ", "") in found.text.replace(" ", ""):
+            if compact_ocr_text(label) in compact_ocr_text(found.text) or compact_ocr_text(
+                found.text
+            ) == compact_ocr_text(label):
                 return ("ocr", found, label)
         return ("ocr", found, labels[0])
 
@@ -381,16 +402,56 @@ class AppiumVideoSurface:
             )
         return nodes
 
-    def _ocr_boxes(self, driver: Any) -> list[Any]:
+    def _ocr_tsv(self, driver: Any) -> tuple[str, tuple[int, int, int, int]]:
         png = b""
         try:
             png = driver.get_screenshot_as_png() or b""
         except Exception:
             png = b""
         if not png:
-            return []
+            return "", (0, 0, 0, 0)
         tsv, bounds, _size = ocr_image_tsv(png, crop_chat_viewport=False)
+        return tsv, bounds
+
+    def _ocr_boxes(self, driver: Any) -> list[Any]:
+        tsv, bounds = self._ocr_tsv(driver)
+        if not tsv:
+            return []
         return parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1])
+
+    def _screen_texts(
+        self,
+        driver: Any,
+        *,
+        nodes: list[dict[str, Any]] | None = None,
+        ocr_boxes: list[Any] | None = None,
+    ) -> str:
+        visible_nodes = self._accessibility_nodes(driver) if nodes is None else nodes
+        visible_boxes = self._ocr_boxes(driver) if ocr_boxes is None else ocr_boxes
+        parts = [f"{node['text']}{node['desc']}" for node in visible_nodes]
+        parts.extend(str(box.text) for box in visible_boxes)
+        return compact_ocr_text("".join(parts))
+
+    def _screen_is_call_sheet(
+        self,
+        driver: Any,
+        *,
+        nodes: list[dict[str, Any]] | None = None,
+        ocr_boxes: list[Any] | None = None,
+    ) -> bool:
+        return is_wechat_call_sheet_text(
+            self._screen_texts(driver, nodes=nodes, ocr_boxes=ocr_boxes)
+        )
+
+    def _dismiss_call_sheet_if_open(self, driver: Any) -> bool:
+        if not self._screen_is_call_sheet(driver):
+            return False
+        LOGGER.info("call sheet opened instead of gallery; pressing Back")
+        try:
+            driver.press_keycode(4)
+        except Exception:
+            LOGGER.info("call sheet back navigation skipped")
+        return True
 
     def _verify_returned_to_chat(self) -> bool:
         chat_name = self.chat_name
@@ -475,6 +536,30 @@ def _element_text(element: Any) -> str:
 def _is_send_label(text: str) -> bool:
     compact = (text or "").replace(" ", "")
     return bool(_SEND_COUNT_PATTERN.fullmatch(compact))
+
+
+def is_wechat_call_sheet_text(text: str) -> bool:
+    compact = compact_ocr_text(text)
+    if any(marker in compact for marker in CALL_SHEET_VOICE_MARKERS):
+        return True
+    has_video_call = any(marker in compact for marker in CALL_SHEET_VIDEO_MARKERS)
+    has_dismiss = any(marker in compact for marker in CALL_SHEET_DISMISS_MARKERS)
+    return has_video_call and has_dismiss
+
+
+def _is_gallery_video_node(text: str, desc: str) -> bool:
+    haystack = f"{text}{desc}"
+    if is_wechat_call_sheet_text(haystack) or "视频通话" in haystack or "语音通话" in haystack:
+        return False
+    return "视频" in text or "视频" in desc or desc.endswith(".mp4")
+
+
+def _ocr_tap_point(box: Any, label: str) -> tuple[int, int]:
+    tap_x = round(box.center_x)
+    tap_y = round(box.center_y)
+    if label in ALBUM_LABELS:
+        tap_y = max(0, tap_y - ALBUM_OCR_TAP_Y_OFFSET)
+    return tap_x, tap_y
 
 
 def unique_phone_video_path(phone_dir: str, *, suffix: str = ".mp4") -> str:

@@ -10,12 +10,26 @@ import pytest
 
 from wechat_bridge.adb import media_scan
 from wechat_bridge.video_send import (
+    GALLERY_LABELS,
     POST_SCAN_SETTLE_SECONDS,
     POST_SEND_SETTLE_SECONDS,
     AppiumVideoSurface,
     NativeVideoSender,
     VideoSendError,
+    is_wechat_call_sheet_text,
 )
+from wechat_bridge.visual_chat import (
+    find_ocr_label,
+    find_ocr_label_from_tsv,
+    parse_tesseract_tsv,
+)
+
+TSV_HEADER = (
+    "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext"
+)
+SCREEN_WIDTH = 1080
+LEFT_QUARTER = SCREEN_WIDTH // 4
+RIGHT_QUARTER = SCREEN_WIDTH - SCREEN_WIDTH // 4
 
 
 class FakeElement:
@@ -362,6 +376,221 @@ def test_cleanup_refuses_non_unique_phone_path():
     sender.cleanup_remote("/sdcard/DCIM/Camera/VID_001.mp4")
     sender.cleanup_remote("/sdcard/DCIM/Camera")
     assert removed == []
+
+
+def _tsv(*rows: str) -> str:
+    return "\n".join((TSV_HEADER, *rows)) + "\n"
+
+
+def _word(
+    text: str,
+    *,
+    left: int,
+    top: int,
+    width: int,
+    height: int = 32,
+    line_num: int = 1,
+    word_num: int = 1,
+) -> str:
+    return f"5\t1\t1\t1\t{line_num}\t{word_num}\t{left}\t{top}\t{width}\t{height}\t92\t{text}"
+
+
+def _merged_plus_panel_row_tsv() -> str:
+    # Live Huawei SEA-AL10: Tesseract merged + panel row 1 into one token
+    # whose line center is (540, 1806).
+    return _tsv(_word("相册拍摄视频通话位置", left=80, top=1790, width=920, height=32))
+
+
+def _merged_preview_send_row_tsv() -> str:
+    # Same-line gallery/preview bottom bar. Word boxes keep 发送(1) on the right.
+    return _tsv(
+        _word("预览", left=48, top=2160, width=80, word_num=1),
+        _word("原图", left=470, top=2160, width=80, word_num=2),
+        _word("发送(1)", left=900, top=2160, width=140, word_num=3),
+    )
+
+
+def _merged_preview_send_single_token_tsv() -> str:
+    return _tsv(_word("预览 原图 发送(1)", left=40, top=2160, width=1000, height=32))
+
+
+def test_find_ocr_label_targets_album_slice_on_merged_plus_row():
+    tsv = _merged_plus_panel_row_tsv()
+    merged = parse_tesseract_tsv(tsv)
+    assert len(merged) == 1
+    assert merged[0].text == "相册拍摄视频通话位置"
+    assert int(merged[0].center_x) == 540
+    assert int(merged[0].center_y) == 1806
+
+    line_match = find_ocr_label(merged, ("相册",))
+    tsv_match = find_ocr_label_from_tsv(tsv, ("相册",))
+    assert line_match is not None
+    assert tsv_match is not None
+    for found in (line_match, tsv_match):
+        assert found.text == "相册"
+        assert found.center_x < LEFT_QUARTER
+        assert found.center_x != 540
+        assert 150 <= found.center_x <= 200
+
+
+def test_find_ocr_label_targets_send_slice_on_merged_preview_row():
+    tsv = _merged_preview_send_row_tsv()
+    merged = parse_tesseract_tsv(tsv)
+    assert len(merged) == 1
+    assert "发送(1)" in merged[0].text.replace(" ", "")
+    line_center = merged[0].center_x
+
+    found = find_ocr_label_from_tsv(tsv, ("发送(1)", "发送（1）", "发送"))
+    assert found is not None
+    assert found.center_x > RIGHT_QUARTER
+    assert found.center_x != line_center
+    assert found.center_x > SCREEN_WIDTH / 2
+
+    single = _merged_preview_send_single_token_tsv()
+    single_line = parse_tesseract_tsv(single)[0]
+    sliced = find_ocr_label_from_tsv(single, ("发送(1)", "发送（1）", "发送"))
+    assert sliced is not None
+    assert sliced.center_x != single_line.center_x
+    assert sliced.center_x > single_line.center_x
+    assert sliced.center_x > RIGHT_QUARTER
+    assert sliced.left > single_line.center_x
+
+
+def test_gallery_labels_exclude_bare_video_and_reject_call_sheet():
+    assert "视频" not in GALLERY_LABELS
+    assert GALLERY_LABELS == ("图片和视频", "所有视频", "最近项目", "原图", "预览")
+    assert is_wechat_call_sheet_text("语音通话 视频通话 取消") is True
+    assert is_wechat_call_sheet_text("视频通话取消") is True
+    assert is_wechat_call_sheet_text("相册拍摄视频通话位置") is False
+
+
+def test_merged_album_ocr_taps_left_album_tile_not_video_call(monkeypatch):
+    script = ScriptedWeChat(plus_desc=False)
+    script.find_elements = lambda _query: []  # type: ignore[method-assign]
+    script.page_source = lambda: ""  # type: ignore[method-assign]
+
+    def on_tap(x: int, y: int) -> None:
+        if script.screen == "chat" and x > 900 and y > 2100:
+            script.screen = "plus"
+            return
+        if script.screen == "plus":
+            script.screen = "gallery" if x < LEFT_QUARTER else "call"
+            return
+        if script.screen == "gallery" and y < 700:
+            script.video_selected = True
+            script.screen = "preview"
+            return
+        if script.screen in {"preview", "gallery"} and script.send_label and y > 1800:
+            script.send_tapped = True
+            script.screen = "chat"
+
+    def on_back() -> None:
+        if script.screen == "call":
+            script.screen = "plus"
+            return
+        if script.screen == "preview":
+            script.screen = "gallery"
+        elif script.screen in {"gallery", "plus"}:
+            script.screen = "chat"
+
+    script.on_tap = on_tap  # type: ignore[method-assign]
+    script.on_back = on_back  # type: ignore[method-assign]
+
+    def fake_ocr(_png, crop_chat_viewport=False):
+        if script.screen == "plus":
+            return _merged_plus_panel_row_tsv(), (0, 0, 1080, 2340), (1080, 2340)
+        if script.screen == "call":
+            tsv = _tsv(
+                _word("语音通话", left=360, top=1900, width=160, line_num=1),
+                _word("视频通话", left=360, top=2000, width=160, line_num=2),
+                _word("取消", left=480, top=2140, width=80, line_num=3),
+            )
+            return tsv, (0, 0, 1080, 2340), (1080, 2340)
+        return _ocr_from_script(script)(_png, crop_chat_viewport=crop_chat_viewport)
+
+    monkeypatch.setattr("wechat_bridge.video_send.ocr_image_tsv", fake_ocr)
+    surface = _surface(script)
+    surface.send_album_video()
+    album_taps = [tap for tap in script.driver.taps if tap[1] > 1600 and tap[0] < 900]
+    assert album_taps
+    tap_x, tap_y = album_taps[0]
+    assert tap_x < LEFT_QUARTER
+    assert tap_x != 540
+    assert tap_y == 1806 - 40
+    assert script.send_tapped is True
+    assert script.screen == "chat"
+
+
+def test_merged_preview_ocr_taps_send_not_original(monkeypatch):
+    script = ScriptedWeChat(send_label="发送(1)", plus_desc=False)
+    script.find_elements = lambda _query: []  # type: ignore[method-assign]
+    script.page_source = lambda: ""  # type: ignore[method-assign]
+
+    def on_tap(x: int, y: int) -> None:
+        if script.screen == "chat" and x > 900 and y > 2100:
+            script.screen = "plus" if script.album else "chat"
+            return
+        if script.screen == "plus" and script.album:
+            script.screen = "gallery" if script.gallery else "plus"
+            return
+        if script.screen == "gallery" and y < 700:
+            script.video_selected = True
+            script.screen = "preview"
+            return
+        if script.screen in {"preview", "gallery"} and script.send_label and y > 1800:
+            if x > RIGHT_QUARTER:
+                script.send_tapped = True
+                script.screen = "chat"
+
+    script.on_tap = on_tap  # type: ignore[method-assign]
+
+    def fake_ocr(_png, crop_chat_viewport=False):
+        if script.screen == "preview":
+            return _merged_preview_send_row_tsv(), (0, 0, 1080, 2340), (1080, 2340)
+        return _ocr_from_script(script)(_png, crop_chat_viewport=crop_chat_viewport)
+
+    monkeypatch.setattr("wechat_bridge.video_send.ocr_image_tsv", fake_ocr)
+    surface = _surface(script)
+    surface.send_album_video()
+    preview_taps = [tap for tap in script.driver.taps if tap[1] > 2000]
+    assert preview_taps
+    tap_x, _tap_y = preview_taps[-1]
+    assert tap_x > RIGHT_QUARTER
+    assert tap_x != 540
+    assert script.send_tapped is True
+
+
+def test_call_sheet_is_never_mistaken_for_gallery(monkeypatch):
+    script = ScriptedWeChat(plus_desc=False)
+    script.screen = "call"
+    script.find_elements = lambda _query: []  # type: ignore[method-assign]
+    script.page_source = lambda: (
+        "<hierarchy>"
+        '<node text="语音通话" content-desc="" bounds="[300,1880][780,1960]" />'
+        '<node text="视频通话" content-desc="" bounds="[300,1980][780,2060]" />'
+        '<node text="取消" content-desc="" bounds="[300,2120][780,2220]" />'
+        "</hierarchy>"
+    )
+
+    def fake_ocr(_png, crop_chat_viewport=False):
+        tsv = _tsv(
+            _word("语音通话", left=360, top=1900, width=160, line_num=1),
+            _word("视频通话", left=360, top=2000, width=160, line_num=2),
+            _word("取消", left=480, top=2140, width=80, line_num=3),
+        )
+        return tsv, (0, 0, 1080, 2340), (1080, 2340)
+
+    monkeypatch.setattr("wechat_bridge.video_send.ocr_image_tsv", fake_ocr)
+    surface = _surface(script)
+    driver = script.driver
+    assert surface._find_label(driver, GALLERY_LABELS) == ""
+    assert surface._newest_gallery_target(driver, 1080, 2340) is None
+    assert surface._select_newest_gallery_video(driver, 1080, 2340) is False
+    assert surface._screen_is_call_sheet(driver) is True
+    assert script.video_selected is False
+    assert script.send_tapped is False
+    assert surface._dismiss_call_sheet_if_open(driver) is True
+    assert script.driver.backs == 1
 
 
 def test_media_scan_broadcasts_and_calls_mediastore():
