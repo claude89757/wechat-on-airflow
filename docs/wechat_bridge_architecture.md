@@ -89,7 +89,7 @@ Each bridge tick is: short phone sweep under the shared lock, group-video pairin
 3. Isolated incoming **white bubbles** that full-viewport OCR misses are cropped and re-read, at most four uncached fallback OCR calls per sweep.
 4. Outgoing **green bubbles** stay classified as the bot's own messages even when a wrapped OCR box sits on the left half of the screen.
 5. Fragments of a reply sent in the last 10 minutes are dropped as self-echoes.
-6. After a reply scroll, visual text bubbles that match the previous snapshot by text and horizontal bounds (`x` tolerance 36) are treated as **scroll-shift duplicates** and are not recorded again.
+6. After a reply scroll, visual text bubbles that match the previous snapshot by text and horizontal bounds (`x` tolerance 36) are treated as **scroll-shift duplicates** and are not recorded again. Incoming video bubbles use the same snapshot: matching `message_type == "video"` plus horizontal bounds and size, and requiring the bubble to stay or move upward, so a scrolled video is not recorded again while a later video at the bottom still is.
 7. Allowlist: exact private names such as `Tt`, plus groups whose display name starts with `Zacks`. Group text is kept only when it mentions `@Zacks` / `WECHAT_BRIDGE_MENTION_NAMES`. A group video stays `pending_pair` until the same sender's `@Zacks` text appears inside 180 seconds; unpaired group videos are ignored and never uploaded.
 
 ### 2.2 Branch A: text only, no active video session
@@ -157,7 +157,7 @@ sequenceDiagram
         GPT->>Drive: upload finished MP4
         GPT->>Bridge: POST /v1/wechat/video-callback/{lease_token}
         Bridge->>Drive: download original MP4
-        Bridge->>Phone: adb push + media scan + native album send
+        Bridge->>Phone: adb push + MediaStore scan + verified native album send
         Bridge->>Sender: optional brief caption
         Bridge->>Bridge: delete Pi temp file and phone temp file
         Bridge->>Ledger: burn lease, mark task completed, close video sessions
@@ -269,6 +269,7 @@ Key environment variables (`/etc/wechat-bridge/bridge.env`, never commit values)
 | `HTTP_PROXY` / `HTTPS_PROXY` | Live Pi `http://127.0.0.1:7892`. Runbook examples still show `7890` |
 | `NO_PROXY` | Must include `127.0.0.1,localhost,::1` |
 | `WECHAT_BRIDGE_CLEANUP_LOCAL_AFTER_DELIVERY` | Delete inbound local video after webhook success |
+| `WECHAT_BRIDGE_PHONE_VIDEO_DIR` | Phone directory for the unique callback MP4; default `/sdcard/DCIM/WeChatBridge`. Only that pushed filename is deleted after send |
 
 Install, Drive OAuth, rollback, and curl examples stay in the [runbook](runbooks/wechat-grok-bot-bridge.md). Device-lock priority stays in [wechat-sender-device-ownership.md](runbooks/wechat-sender-device-ownership.md).
 
