@@ -7,13 +7,14 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Header
+from fastapi import FastAPI, Header, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from wechat_bridge import APP_NAME
 from wechat_bridge.http import ensure_loopback_no_proxy
+from wechat_bridge.quota import normalize_user_key
 from wechat_bridge.runtime import BridgeRuntime
 from wechat_bridge.settings import load_settings
 
@@ -72,6 +73,45 @@ class ReplyRequest(BaseModel):
         return value.strip()
 
 
+class VideoCallbackRequest(BaseModel):
+    receiver: str = Field(min_length=1)
+    file_id: str = Field(min_length=1)
+    caption: str | None = None
+    filename: str | None = None
+    idempotency_key: str | None = Field(default=None, max_length=256)
+
+    @field_validator("receiver", "file_id")
+    @classmethod
+    def non_blank_required(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("value must not be blank")
+        return value.strip()
+
+    @field_validator("caption", "filename", "idempotency_key")
+    @classmethod
+    def optional_strip(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class QuotaUpdateRequest(BaseModel):
+    user: str = Field(min_length=1)
+    action: str = Field(min_length=1)
+    paid_credits: int = Field(default=0, ge=0, le=100)
+    chat_name: str | None = None
+    sender: str | None = None
+    is_group: bool = False
+
+    @field_validator("user", "action")
+    @classmethod
+    def non_blank_quota_fields(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("value must not be blank")
+        return value.strip()
+
+
 def _json_error(status_code: int, error: str, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
@@ -79,12 +119,12 @@ def _json_error(status_code: int, error: str, message: str) -> JSONResponse:
     )
 
 
-def _authorized(authorization: str | None) -> bool:
-    token = load_settings().reply_token
-    if not token or not authorization or not authorization.startswith("Bearer "):
+def _authorized(authorization: str | None, token: str | None = None) -> bool:
+    expected = token if token is not None else load_settings().reply_token
+    if not expected or not authorization or not authorization.startswith("Bearer "):
         return False
     provided = authorization[7:].strip()
-    return bool(provided) and hmac.compare_digest(provided.encode(), token.encode())
+    return bool(provided) and hmac.compare_digest(provided.encode(), expected.encode())
 
 
 @app.exception_handler(RequestValidationError)
@@ -104,6 +144,9 @@ def healthz():
         "group_prefixes": len(settings.group_prefixes),
         "webhook_configured": settings.webhook_configured,
         "drive_configured": settings.drive_configured,
+        "companion": runtime.companion.status(),
+        "gpt_project_name": settings.gpt_project_name,
+        "free_video_limit": settings.free_video_limit,
     }
 
 
@@ -121,6 +164,101 @@ def reply_wechat(request: ReplyRequest, authorization: str | None = Header(defau
         idempotency_key=request.idempotency_key,
     )
     return JSONResponse(status_code=status, content=payload)
+
+
+@app.post("/v1/wechat/video-callback")
+def video_callback(
+    request: VideoCallbackRequest,
+    authorization: str | None = Header(default=None),
+):
+    settings = load_settings()
+    if not _authorized(authorization, settings.video_callback_token or settings.reply_token):
+        return _json_error(401, "unauthorized", "callback token is missing or invalid")
+    status, payload = get_runtime().callbacks.enqueue(
+        receiver=request.receiver,
+        file_id=request.file_id,
+        caption=request.caption,
+        filename=request.filename,
+        idempotency_key=request.idempotency_key,
+    )
+    return JSONResponse(status_code=status, content=payload)
+
+
+def _quota_user_key(
+    *,
+    user: str | None,
+    chat_name: str | None,
+    sender: str | None,
+    is_group: bool,
+) -> str:
+    if user and (user.startswith("private:") or user.startswith("group:")):
+        return user
+    return normalize_user_key(
+        chat_name=chat_name or user or "",
+        sender=sender or user or "",
+        is_group=is_group,
+    )
+
+
+@app.get("/v1/wechat/quota")
+def get_quota(
+    authorization: str | None = Header(default=None),
+    user: str | None = Query(default=None),
+    chat_name: str | None = Query(default=None),
+    sender: str | None = Query(default=None),
+    is_group: bool = Query(default=False),
+):
+    if not _authorized(authorization):
+        return _json_error(401, "unauthorized", "reply token is missing or invalid")
+    if not (user or chat_name or sender):
+        return _json_error(400, "invalid_request", "user identity is required")
+    snapshot = get_runtime().quota.inspect(
+        _quota_user_key(user=user, chat_name=chat_name, sender=sender, is_group=is_group)
+    )
+    return {
+        "success": True,
+        "user_key": snapshot.user_key,
+        "free_limit": snapshot.free_limit,
+        "free_used_count": snapshot.free_used_count,
+        "paid_credits": snapshot.paid_credits,
+        "remaining_free": snapshot.remaining_free,
+        "remaining_total": snapshot.remaining_total,
+        "paid_unlock_available": get_runtime().quota.paid_unlock.available(),
+    }
+
+
+@app.post("/v1/wechat/quota")
+def update_quota(
+    request: QuotaUpdateRequest,
+    authorization: str | None = Header(default=None),
+):
+    if not _authorized(authorization):
+        return _json_error(401, "unauthorized", "reply token is missing or invalid")
+    user_key = _quota_user_key(
+        user=request.user,
+        chat_name=request.chat_name,
+        sender=request.sender,
+        is_group=request.is_group,
+    )
+    action = request.action.casefold()
+    if action == "reset":
+        snapshot = get_runtime().quota.reset(user_key)
+    elif action == "grant":
+        snapshot = get_runtime().quota.grant_paid(
+            user_key,
+            request.paid_credits or 1,
+            reason="admin",
+        )
+    else:
+        return _json_error(400, "invalid_request", "action must be grant or reset")
+    return {
+        "success": True,
+        "user_key": snapshot.user_key,
+        "free_limit": snapshot.free_limit,
+        "free_used_count": snapshot.free_used_count,
+        "paid_credits": snapshot.paid_credits,
+        "remaining_total": snapshot.remaining_total,
+    }
 
 
 def main() -> None:

@@ -1253,6 +1253,12 @@ active_services:
       - wechat_bridge/replies.py
       - wechat_bridge/drive.py
       - wechat_bridge/http.py
+      - wechat_bridge/naming.py
+      - wechat_bridge/outbound.py
+      - wechat_bridge/quota.py
+      - wechat_bridge/companion.py
+      - wechat_bridge/video_send.py
+      - wechat_bridge/video_callback.py
       - wechat_bridge/requirements.txt
       - deploy/systemd/wechat-bridge.service
       - scripts/install_wechat_bridge.sh
@@ -1272,6 +1278,8 @@ active_services:
       - unknown_reply_outcomes_are_not_replayed
       - generic_replies_do_not_use_wechat_enqueue
       - existing_sender_send_contract_unchanged
+      - video_callback_sends_native_wechat_video
+      - per_user_free_video_quota
       - tests_never_send_real_messages
     verification:
       - unit_tests

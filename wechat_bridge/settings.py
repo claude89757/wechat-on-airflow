@@ -91,6 +91,21 @@ class BridgeSettings:
     media_ttl_hours: int = 12
     media_max_mb: int = 256
     media_cleanup_interval_seconds: float = 600.0
+    video_callback_token: str = ""
+    companion_enabled: bool = True
+    companion_api_key: str = ""
+    companion_base_url: str = "https://api.deepseek.com/v1"
+    companion_model: str = "deepseek-chat"
+    companion_timeout_seconds: float = 8.0
+    companion_fallback_enabled: bool = True
+    companion_cooldown_seconds: int = 20
+    companion_hourly_limit: int = 8
+    free_video_limit: int = 1
+    gpt_project_name: str = "Zacks-on-Astra"
+    callback_max_mb: int = 80
+    video_send_lock_seconds: float = 90.0
+    video_session_ttl_seconds: int = 7200
+    phone_video_dir: str = "/sdcard/DCIM/WeChatBridge"
 
     @property
     def chats_configured(self) -> bool:
@@ -144,6 +159,7 @@ def load_settings() -> BridgeSettings:
         lock_dir=lock_directory(),
         sender_url=sender,
         reply_token=_env("WECHAT_REPLY_API_TOKEN"),
+        video_callback_token=_env("WECHAT_VIDEO_CALLBACK_TOKEN") or _env("WECHAT_REPLY_API_TOKEN"),
         webhook_url=_env("GROK_BOT_WEBHOOK_URL"),
         webhook_secret=_env("GROK_BOT_WEBHOOK_SECRET"),
         drive_credentials_path=resolve_drive_credentials_path(),
@@ -172,6 +188,51 @@ def load_settings() -> BridgeSettings:
             minimum=60.0,
             maximum=3600.0,
         ),
+        companion_enabled=_env_bool("WECHAT_BRIDGE_COMPANION_ENABLED", True),
+        companion_api_key=_env("WECHAT_BRIDGE_COMPANION_API_KEY"),
+        companion_base_url=_env(
+            "WECHAT_BRIDGE_COMPANION_BASE_URL",
+            "https://api.deepseek.com/v1",
+        )
+        or "https://api.deepseek.com/v1",
+        companion_model=_env("WECHAT_BRIDGE_COMPANION_MODEL", "deepseek-chat") or "deepseek-chat",
+        companion_timeout_seconds=_env_float(
+            "WECHAT_BRIDGE_COMPANION_TIMEOUT_SECONDS",
+            8.0,
+            minimum=2.0,
+            maximum=30.0,
+        ),
+        companion_fallback_enabled=_env_bool("WECHAT_BRIDGE_COMPANION_FALLBACK_ENABLED", True),
+        companion_cooldown_seconds=_env_int(
+            "WECHAT_BRIDGE_COMPANION_COOLDOWN_SECONDS",
+            20,
+            minimum=5,
+            maximum=600,
+        ),
+        companion_hourly_limit=_env_int(
+            "WECHAT_BRIDGE_COMPANION_HOURLY_LIMIT",
+            8,
+            minimum=1,
+            maximum=60,
+        ),
+        free_video_limit=_env_int("WECHAT_BRIDGE_FREE_VIDEO_LIMIT", 1, minimum=0, maximum=100),
+        gpt_project_name=_env("WECHAT_BRIDGE_GPT_PROJECT_NAME", "Zacks-on-Astra")
+        or "Zacks-on-Astra",
+        callback_max_mb=_env_int("WECHAT_BRIDGE_CALLBACK_MAX_MB", 80, minimum=1, maximum=512),
+        video_send_lock_seconds=_env_float(
+            "WECHAT_BRIDGE_VIDEO_SEND_LOCK_SECONDS",
+            90.0,
+            minimum=20.0,
+            maximum=180.0,
+        ),
+        video_session_ttl_seconds=_env_int(
+            "WECHAT_BRIDGE_VIDEO_SESSION_TTL_SECONDS",
+            7200,
+            minimum=300,
+            maximum=86400,
+        ),
+        phone_video_dir=_env("WECHAT_BRIDGE_PHONE_VIDEO_DIR", "/sdcard/DCIM/WeChatBridge")
+        or "/sdcard/DCIM/WeChatBridge",
     )
 
 

@@ -41,6 +41,56 @@ def adb_ok(device_name: str, *arguments: str, timeout: int = 12) -> str:
     return result.stdout
 
 
+def push(device_name: str, local_path: Path, remote_path: str, *, timeout: int = 60) -> str:
+    result = run_adb(
+        device_name,
+        "push",
+        str(local_path),
+        remote_path,
+        timeout=timeout,
+        text=True,
+    )
+    if result.returncode != 0:
+        stderr = result.stderr.strip() if isinstance(result.stderr, str) else ""
+        raise AdbError(stderr or f"failed to push {remote_path}")
+    LOGGER.info("pushed WeChat media bytes=%s", local_path.stat().st_size)
+    return remote_path
+
+
+def mkdir_p(device_name: str, remote_dir: str, *, timeout: int = 12) -> None:
+    adb_ok(device_name, "shell", "mkdir", "-p", remote_dir, timeout=timeout)
+
+
+def remove_remote(device_name: str, remote_path: str, *, timeout: int = 12) -> None:
+    result = run_adb(
+        device_name,
+        "shell",
+        "rm",
+        "-f",
+        remote_path,
+        timeout=timeout,
+        text=True,
+    )
+    if result.returncode != 0:
+        stderr = result.stderr.strip() if isinstance(result.stderr, str) else ""
+        raise AdbError(stderr or f"failed to remove {remote_path}")
+
+
+def media_scan(device_name: str, remote_path: str, *, timeout: int = 12) -> None:
+    uri = remote_path if remote_path.startswith("file://") else f"file://{remote_path}"
+    adb_ok(
+        device_name,
+        "shell",
+        "am",
+        "broadcast",
+        "-a",
+        "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+        "-d",
+        uri,
+        timeout=timeout,
+    )
+
+
 def pull(device_name: str, remote_path: str, local_path: Path, *, timeout: int = 60) -> Path:
     local_path.parent.mkdir(parents=True, exist_ok=True)
     result = run_adb(

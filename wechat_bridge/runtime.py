@@ -8,6 +8,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from wechat_bridge.companion import CompanionAgent
 from wechat_bridge.device_lock import DeviceLock
 from wechat_bridge.drive import DriveClient, DriveUploadError, upload_with_retry
 from wechat_bridge.http import ensure_loopback_no_proxy
@@ -17,10 +18,15 @@ from wechat_bridge.media_cleanup import (
     cleanup_media_directory,
     protected_media_paths,
 )
-from wechat_bridge.reader import AppiumChatSurface, InboundReader
+from wechat_bridge.naming import drive_filename, username_for_event
+from wechat_bridge.outbound import brief_reply
+from wechat_bridge.quota import QuotaService
+from wechat_bridge.reader import AppiumChatSurface, InboundReader, is_recent_sent_echo
 from wechat_bridge.replies import ReplyService
 from wechat_bridge.sender_client import SenderClient
 from wechat_bridge.settings import BridgeSettings, load_settings
+from wechat_bridge.video_callback import VideoCallbackService
+from wechat_bridge.video_send import AppiumVideoSurface, NativeVideoSender
 from wechat_bridge.webhook import WebhookError, deliver_with_retry
 
 LOGGER = logging.getLogger(__name__)
@@ -35,6 +41,9 @@ class BridgeRuntime:
         reader: InboundReader | None = None,
         replies: ReplyService | None = None,
         drive: DriveClient | None = None,
+        companion: CompanionAgent | None = None,
+        quota: QuotaService | None = None,
+        callbacks: VideoCallbackService | None = None,
     ):
         self.settings = settings or load_settings()
         ensure_loopback_no_proxy()
@@ -43,26 +52,56 @@ class BridgeRuntime:
         recovered = self.ledger.recover_interrupted_replies()
         if recovered:
             LOGGER.warning("quarantined %s interrupted reply dispatches", recovered)
+        recovered_callbacks = self.ledger.recover_interrupted_callbacks()
+        if recovered_callbacks:
+            LOGGER.warning("quarantined %s interrupted video callbacks", recovered_callbacks)
+        sender = SenderClient(self.settings.sender_url)
+        self.replies = replies or ReplyService(self.ledger, sender, self.settings.device_name)
+        self.quota = quota or QuotaService(self.ledger, free_limit=self.settings.free_video_limit)
+        self.companion = companion or CompanionAgent(
+            enabled=self.settings.companion_enabled,
+            api_key=self.settings.companion_api_key,
+            base_url=self.settings.companion_base_url,
+            model=self.settings.companion_model,
+            timeout_seconds=self.settings.companion_timeout_seconds,
+            fallback_enabled=self.settings.companion_fallback_enabled,
+        )
         self.reader = reader or InboundReader(
             self.settings,
             self.ledger,
             chat_surface_factory=self._chat_surface,
+            quota=self.quota,
+            reply_enqueue=self.replies.enqueue,
         )
-        sender = SenderClient(self.settings.sender_url)
-        self.replies = replies or ReplyService(self.ledger, sender, self.settings.device_name)
         self.drive = drive
         if self.drive is None and self.settings.drive_configured:
             self.drive = DriveClient(
                 self.settings.drive_credentials_path,
                 self.settings.drive_folder_id,
             )
+        video_sender = NativeVideoSender(
+            device_name=self.settings.device_name,
+            phone_dir=self.settings.phone_video_dir,
+            surface_factory=self._video_surface,
+        )
+        self.callbacks = callbacks or VideoCallbackService(
+            self.settings,
+            self.ledger,
+            drive=self.drive,
+            sender=video_sender,
+            replies=self.replies,
+        )
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_media_cleanup = 0.0
         self.cleanup_media()
+        self.callbacks.cleanup_stale_local()
 
     def _chat_surface(self) -> AppiumChatSurface:
         return AppiumChatSurface(self.settings.appium_url, self.settings.device_name)
+
+    def _video_surface(self) -> AppiumVideoSurface:
+        return AppiumVideoSurface(self.settings.appium_url, self.settings.device_name)
 
     def start(self) -> None:
         if self._thread is not None:
@@ -92,6 +131,7 @@ class BridgeRuntime:
         self._upload_videos()
         self._deliver_webhooks()
         self.replies.dispatch_due()
+        self.callbacks.dispatch_due()
         self._cleanup_media_if_due()
 
     def cleanup_media(self) -> list[Path]:
@@ -165,11 +205,22 @@ class BridgeRuntime:
                     last_error="local_video_missing",
                 )
                 continue
+            remote_name = drive_filename(
+                is_group=bool(row.get("is_group")),
+                username=username_for_event(
+                    chat_name=str(row["chat_name"]),
+                    sender=str(row["sender"]),
+                    is_group=bool(row.get("is_group")),
+                ),
+                event_id=str(row["event_id"]),
+                suffix=Path(local).suffix or ".mp4",
+            )
             try:
                 uploaded = upload_with_retry(
                     self.drive,
                     Path(local),
                     attempts=self.settings.drive_max_attempts,
+                    remote_name=remote_name,
                 )
             except DriveUploadError as exc:
                 retry_at = None
@@ -198,10 +249,12 @@ class BridgeRuntime:
             )
 
     def _deliver_webhooks(self) -> None:
-        if not self.settings.webhook_configured:
-            return
         for row in self.ledger.due_inbound(("pending_webhook",), limit=10):
-            payload = event_payload(row)
+            if self._maybe_companion_reply(row):
+                continue
+            if not self.settings.webhook_configured:
+                continue
+            payload = event_payload(row, gpt_project_name=self.settings.gpt_project_name)
             payload["delivery_status"] = "delivered"
             try:
                 deliver_with_retry(
@@ -240,3 +293,44 @@ class BridgeRuntime:
                     path.unlink(missing_ok=True)
                 except OSError:
                     LOGGER.warning("local video cleanup failed event_id=%s", row["event_id"][:12])
+
+    def _maybe_companion_reply(self, row: dict) -> bool:
+        if not self.settings.companion_enabled:
+            return False
+        if str(row.get("message_type") or "") != "text":
+            return False
+        chat_name = str(row.get("chat_name") or "")
+        sender = str(row.get("sender") or "")
+        if self.ledger.has_active_video_session(chat_name=chat_name, sender=sender):
+            return False
+        text = str(row.get("text") or "")
+        last_reply = self.ledger.last_companion_reply(chat_name)
+        if last_reply and is_recent_sent_echo(text, [last_reply]):
+            self.ledger.update_inbound(
+                row["event_id"], delivery_status="ignored", last_error="echo"
+            )
+            return True
+        if not self.ledger.companion_allowed(
+            chat_name,
+            cooldown_seconds=self.settings.companion_cooldown_seconds,
+            hourly_limit=self.settings.companion_hourly_limit,
+        ):
+            return True
+        reply = self.companion.reply(text)
+        if not reply:
+            return False
+        status, _payload = self.replies.enqueue(
+            receiver=chat_name,
+            messages=[brief_reply(reply)],
+            device_name=self.settings.device_name,
+            idempotency_key=f"companion:{row['event_id']}",
+        )
+        if status in {200, 202}:
+            self.ledger.record_companion_reply(chat_name, reply)
+            self.ledger.update_inbound(
+                row["event_id"],
+                delivery_status="delivered",
+                last_error=None,
+            )
+            return True
+        return True

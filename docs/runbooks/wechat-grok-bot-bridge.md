@@ -125,7 +125,16 @@ Required and optional names:
 | `WECHAT_BRIDGE_SELF_NAMES` | Display names treated as the bot's own messages |
 | `WECHAT_BRIDGE_MENTION_NAMES` | Names that count as an `@` mention in groups; default is `WECHAT_BRIDGE_SELF_NAMES` plus `Zacks` |
 | `WECHAT_BRIDGE_GROUP_VIDEO_PAIR_WINDOW_SECONDS` | Seconds to pair a group video with the same sender's `@Zacks` text; default `180` |
-| `WECHAT_REPLY_API_TOKEN` | Bearer token for `POST /v1/wechat/reply` |
+| `WECHAT_REPLY_API_TOKEN` | Bearer token for `POST /v1/wechat/reply` and quota admin |
+| `WECHAT_VIDEO_CALLBACK_TOKEN` | Bearer token for `POST /v1/wechat/video-callback`; falls back to `WECHAT_REPLY_API_TOKEN` |
+| `WECHAT_BRIDGE_COMPANION_ENABLED` | Enable text-only companion replies; default `true` |
+| `WECHAT_BRIDGE_COMPANION_API_KEY` | Optional OpenAI-compatible API key; empty uses the brief fallback |
+| `WECHAT_BRIDGE_COMPANION_BASE_URL` | Default `https://api.deepseek.com/v1` |
+| `WECHAT_BRIDGE_COMPANION_MODEL` | Default `deepseek-chat` |
+| `WECHAT_BRIDGE_COMPANION_TIMEOUT_SECONDS` | Companion HTTP timeout; default `8` |
+| `WECHAT_BRIDGE_FREE_VIDEO_LIMIT` | Free video analyses per user; default `1` |
+| `WECHAT_BRIDGE_GPT_PROJECT_NAME` | ChatGPT Project / session group; default `Zacks-on-Astra` |
+| `WECHAT_BRIDGE_CALLBACK_MAX_MB` | Max Drive callback download size; default `80` |
 | `GROK_BOT_WEBHOOK_URL` | Grok Bot inbound webhook |
 | `GROK_BOT_WEBHOOK_SECRET` | Optional Bearer and HMAC secret |
 | `GOOGLE_DRIVE_AUTH_MODE` | `auto` (default), `oauth`, or `service_account` |
@@ -289,9 +298,21 @@ Webhook JSON fields:
   "delivery_status": "delivered",
   "is_group": false,
   "mentioned_bot": false,
-  "paired_text": null
+  "paired_text": null,
+  "naming_prefix": "私聊-Tt",
+  "session_title": "私聊-Tt 视频分析",
+  "task_label": "私聊-Tt-视频分析",
+  "drive_filename": "私聊-Tt_abcd1234.mp4",
+  "group_name": null,
+  "gpt_session_group": "Zacks-on-Astra",
+  "gpt_project_name": "Zacks-on-Astra"
 }
 ```
+
+Private chats use `私聊-<用户名>`. Group chats use `群聊-<发送者>` and keep
+`group_name` as metadata. Drive uploads into `Zacks-on-Astra/inbox` use
+`drive_filename`. GPT should open or reuse a session titled `session_title`
+inside the project named by `gpt_project_name` / `gpt_session_group`.
 
 Video events fill the Drive fields after a successful upload. A paired group
 video keeps `message_type` `video`, sets `mentioned_bot` to `true`, and puts
@@ -320,6 +341,46 @@ unknown Sender outcome. Busy or not-ready phone results stay queued.
 If Grok Bot cannot reach loopback, publish `127.0.0.1:7002` through an
 operator-managed tunnel. Keep the Bearer token required. Do not reuse the
 public unauthenticated Sender port for replies.
+
+## GPT video callback
+
+After GPT finishes a video task, it should POST the Drive `file_id` back to the
+bridge. The bridge downloads the original file and sends it as a native WeChat
+video. Do not send a Drive URL to the user.
+
+```bash
+curl -sS --noproxy '*' http://127.0.0.1:7002/v1/wechat/video-callback \
+  -H "Authorization: Bearer $WECHAT_VIDEO_CALLBACK_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "receiver": "Tt",
+    "file_id": "drive-file-id",
+    "caption": "看好了",
+    "filename": "私聊-Tt_result.mp4",
+    "idempotency_key": "stable-callback-key"
+  }'
+```
+
+Auth is `Authorization: Bearer <token>`. `WECHAT_VIDEO_CALLBACK_TOKEN` is
+preferred; if it is empty the bridge accepts `WECHAT_REPLY_API_TOKEN`. Required
+JSON fields are `receiver` and `file_id`. Optional fields are `caption`,
+`filename`, and `idempotency_key`. When `idempotency_key` is omitted, the
+ledger keys the send by `receiver + file_id`. Success returns HTTP 200 with
+`native_video: true`. A busy phone returns 202 and retries later. Replays of a
+confirmed send return 200 with `replayed: true` and never double-send.
+
+The owner can inspect or reset quota during testing:
+
+```bash
+curl -sS --noproxy '*' \
+  -H "Authorization: Bearer $WECHAT_REPLY_API_TOKEN" \
+  "http://127.0.0.1:7002/v1/wechat/quota?user=Tt"
+
+curl -sS --noproxy '*' http://127.0.0.1:7002/v1/wechat/quota \
+  -H "Authorization: Bearer $WECHAT_REPLY_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"user":"Tt","action":"reset"}'
+```
 
 ## Device ownership and tennis-court priority
 
