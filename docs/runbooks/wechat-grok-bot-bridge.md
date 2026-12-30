@@ -137,6 +137,7 @@ Required and optional names:
 | `WECHAT_BRIDGE_FREE_VIDEO_LIMIT` | Free video analyses per user; default `1` |
 | `WECHAT_BRIDGE_GPT_PROJECT_NAME` | ChatGPT Project / session group; default `Zacks-on-Astra` |
 | `WECHAT_BRIDGE_CALLBACK_MAX_MB` | Max Drive callback download size; default `80` |
+| `WECHAT_BRIDGE_VIDEO_CALLBACK_MAX_ATTEMPTS` | Native video callback retry cap; default `5`, range `1..20` |
 | `WECHAT_BRIDGE_PUBLIC_BASE_URL` | Optional public origin used to build `callback_url`; live intended value `https://bridge.claude89757.cc` |
 | `WECHAT_BRIDGE_TASK_LEASE_TTL_SECONDS` | One-time callback lease TTL; default `1800` |
 | `WECHAT_BRIDGE_TASK_MAX_TURNS` | Follow-up text turns allowed while a video task is active; default `2` |

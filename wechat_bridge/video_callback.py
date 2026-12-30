@@ -149,6 +149,17 @@ class VideoCallbackService:
                 "error": "submission_unknown",
                 "message": "previous UI outcome requires reconciliation",
             }
+        if row["status"] == "failed":
+            return {
+                "success": False,
+                "error": row.get("last_error") or "callback_failed",
+                "message": "previous callback failed permanently",
+            }
+        if int(row.get("attempt_count") or 0) >= self.settings.video_callback_max_attempts:
+            return self._fail_exhausted(
+                idempotency_key,
+                row.get("last_error") or "callback_attempts_exhausted",
+            )
         local_path: Path | None = None
         remote_path = ""
         try:
@@ -178,27 +189,12 @@ class VideoCallbackService:
             self.ledger.complete_active_task_leases_for_chat(row["receiver"])
             return result
         except DriveDownloadError as exc:
-            retry_at = None
-            status = "failed" if not exc.retryable else "not_submitted"
-            if exc.retryable:
-                retry_at = (
-                    (datetime.now(UTC) + timedelta(seconds=20))
-                    .replace(microsecond=0)
-                    .isoformat()
-                    .replace("+00:00", "Z")
-                )
-            self.ledger.mark_video_callback(
+            return self._mark_retryable_failure(
                 idempotency_key,
-                status,
                 error=str(exc),
-                retry_at=retry_at,
+                retryable=exc.retryable,
+                retry_delay_seconds=20,
             )
-            return {
-                "success": False,
-                "queued": exc.retryable,
-                "error": str(exc),
-                "safe_to_retry": exc.retryable,
-            }
         except VideoSendError as exc:
             if exc.submitted:
                 self.ledger.mark_video_callback(
@@ -211,27 +207,12 @@ class VideoCallbackService:
                     "error": "submission_unknown",
                     "message": "sender outcome requires reconciliation",
                 }
-            retry_at = None
-            status = "not_submitted" if exc.retryable else "failed"
-            if exc.retryable:
-                retry_at = (
-                    (datetime.now(UTC) + timedelta(seconds=15))
-                    .replace(microsecond=0)
-                    .isoformat()
-                    .replace("+00:00", "Z")
-                )
-            self.ledger.mark_video_callback(
+            return self._mark_retryable_failure(
                 idempotency_key,
-                status,
                 error=str(exc),
-                retry_at=retry_at,
+                retryable=exc.retryable,
+                retry_delay_seconds=15,
             )
-            return {
-                "success": False,
-                "queued": exc.retryable,
-                "error": str(exc),
-                "safe_to_retry": exc.retryable,
-            }
         finally:
             if remote_path:
                 self.sender.cleanup_remote(remote_path)
@@ -240,6 +221,82 @@ class VideoCallbackService:
                     local_path.unlink(missing_ok=True)
                 except OSError:
                     LOGGER.warning("local callback video cleanup failed")
+
+    def _mark_retryable_failure(
+        self,
+        idempotency_key: str,
+        *,
+        error: str,
+        retryable: bool,
+        retry_delay_seconds: int,
+    ) -> dict[str, Any]:
+        current = self.ledger.get_video_callback(idempotency_key) or {}
+        next_attempt = int(current.get("attempt_count") or 0) + 1
+        exhausted = retryable and next_attempt >= self.settings.video_callback_max_attempts
+        retry_at = None
+        status = "failed" if (not retryable or exhausted) else "not_submitted"
+        if retryable and not exhausted:
+            retry_at = (
+                (datetime.now(UTC) + timedelta(seconds=retry_delay_seconds))
+                .replace(microsecond=0)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+        stored = self.ledger.mark_video_callback(
+            idempotency_key,
+            status,
+            error=error,
+            retry_at=retry_at,
+        )
+        stored_attempts = int(stored.get("attempt_count") or 0)
+        if exhausted or stored_attempts >= self.settings.video_callback_max_attempts:
+            if stored.get("status") != "failed":
+                stored = self.ledger.mark_video_callback(
+                    idempotency_key,
+                    "failed",
+                    error=error,
+                    retry_at=None,
+                )
+            self._cleanup_callback_files(stored)
+            return {
+                "success": False,
+                "queued": False,
+                "error": error,
+                "safe_to_retry": False,
+            }
+        queued = retryable and stored.get("status") == "not_submitted"
+        return {
+            "success": False,
+            "queued": queued,
+            "error": error,
+            "safe_to_retry": queued,
+        }
+
+    def _fail_exhausted(self, idempotency_key: str, error: str) -> dict[str, Any]:
+        stored = self.ledger.mark_video_callback(
+            idempotency_key,
+            "failed",
+            error=error,
+            retry_at=None,
+        )
+        self._cleanup_callback_files(stored)
+        return {
+            "success": False,
+            "queued": False,
+            "error": error,
+            "safe_to_retry": False,
+        }
+
+    def _cleanup_callback_files(self, row: dict[str, Any]) -> None:
+        remote_path = str(row.get("remote_file_path") or "")
+        if remote_path:
+            self.sender.cleanup_remote(remote_path)
+        local_file = str(row.get("local_file_path") or "")
+        if local_file:
+            try:
+                Path(local_file).unlink(missing_ok=True)
+            except OSError:
+                LOGGER.warning("local callback video cleanup failed")
 
     def cleanup_stale_local(self) -> None:
         if not self.temp_dir.is_dir():

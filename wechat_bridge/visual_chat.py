@@ -49,6 +49,9 @@ SKIP_TEXTS = {
 SAVE_VIDEO_LABELS = ("保存视频", "保存到手机", "保存")
 LEFT_SIDE_RATIO = 0.48
 RIGHT_SIDE_RATIO = 0.55
+OUTGOING_VIDEO_CENTER_RATIO = 0.50
+OUTGOING_VIDEO_LEFT_RATIO = 0.25
+OUTGOING_VIDEO_RIGHT_RATIO = 0.80
 CENTER_BAND = (0.38, 0.62)
 AVATAR_STRIP_RATIO = 0.14
 MIN_VIDEO_BUBBLE_RATIO = 0.16
@@ -309,6 +312,27 @@ def avatar_strip_right(screen_width: int) -> int:
     return max(round(screen_width * AVATAR_STRIP_RATIO), 1)
 
 
+def is_outgoing_video_bounds(
+    left: int,
+    top: int,
+    right: int,
+    bottom: int,
+    *,
+    screen_width: int,
+) -> bool:
+    del top, bottom
+    if screen_width <= 0:
+        return False
+    center_x = (int(left) + int(right)) / 2
+    if center_x > screen_width * OUTGOING_VIDEO_CENTER_RATIO:
+        return True
+    if int(right) > screen_width * OUTGOING_VIDEO_RIGHT_RATIO:
+        return True
+    return int(left) > screen_width * OUTGOING_VIDEO_LEFT_RATIO and center_x >= (
+        screen_width * LEFT_SIDE_RATIO
+    )
+
+
 def is_plausible_inbound_video_bounds(
     left: int,
     top: int,
@@ -319,6 +343,14 @@ def is_plausible_inbound_video_bounds(
     require_min_size: bool = True,
 ) -> bool:
     if screen_width <= 0:
+        return False
+    if is_outgoing_video_bounds(
+        left,
+        top,
+        right,
+        bottom,
+        screen_width=screen_width,
+    ):
         return False
     if left < avatar_strip_right(screen_width):
         return False
@@ -956,7 +988,21 @@ def cluster_ocr_bubbles(
         message_type = "text"
         duration_hit = any(is_duration_badge(item.text) for item in cluster)
         media_hit = _cluster_overlaps_media(left, top, right, bottom, media_regions)
-        if side == "left" and (classify_visual_text(text) == "video" or duration_hit or media_hit):
+        outgoing_video = is_outgoing_video_bounds(
+            left,
+            top,
+            right,
+            bottom,
+            screen_width=screen_width,
+        )
+        if outgoing_video and (classify_visual_text(text) == "video" or duration_hit or media_hit):
+            side = "right"
+            message_type = "video"
+            if classify_message_type(text) != "video":
+                text = "[视频]"
+        elif side == "left" and (
+            classify_visual_text(text) == "video" or duration_hit or media_hit
+        ):
             duration_ok = (classify_visual_text(text) == "video" or duration_hit) and (
                 is_plausible_inbound_video_bounds(
                     left,
@@ -1084,14 +1130,14 @@ def detect_left_media_regions(
     mask_width = max((view[2] - view[0]) // step, 1)
     mask_height = max((view[3] - view[1]) // step, 1)
     mask = [False] * (mask_width * mask_height)
-    left_limit = view[0] + int((view[2] - view[0]) * 0.58)
     avatar_right = avatar_strip_right(width)
+    right_limit = max(width - avatar_strip_right(width), avatar_right + 1)
     min_size = min_video_bubble_size(width)
     for my in range(mask_height):
         y = min(view[1] + my * step, height - 1)
         for mx in range(mask_width):
             x = view[0] + mx * step
-            if x < avatar_right or x >= left_limit or x >= width:
+            if x < avatar_right or x >= right_limit or x >= width:
                 continue
             pixel = pixels[y * width + x]
             if _is_chat_background(pixel):
@@ -1555,6 +1601,14 @@ def latest_inbound_video_bubble(
         ):
             continue
         if screen_width > 0 and item.left < avatar_strip_right(screen_width):
+            continue
+        if screen_width > 0 and is_outgoing_video_bounds(
+            item.left,
+            item.top,
+            item.right,
+            item.bottom,
+            screen_width=screen_width,
+        ):
             continue
         videos.append(item)
     if not videos:

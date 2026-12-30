@@ -10,9 +10,20 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 from wechat_bridge.ledger import BridgeLedger, payload_hash
-from wechat_bridge.reader import InboundReader, IncomingMessage, visual_bubbles_to_messages
+from wechat_bridge.reader import (
+    InboundReader,
+    IncomingMessage,
+    parse_chat_page_source,
+    verified_visual_messages,
+    visual_bubbles_to_messages,
+)
 from wechat_bridge.settings import BridgeSettings
-from wechat_bridge.visual_chat import OcrBox, cluster_ocr_bubbles, parse_visual_chat_bubbles
+from wechat_bridge.visual_chat import (
+    OcrBox,
+    cluster_ocr_bubbles,
+    latest_inbound_video_bubble,
+    parse_visual_chat_bubbles,
+)
 
 CHAT_BACKGROUND = (237, 237, 237)
 OUTGOING_GREEN = (149, 236, 105)
@@ -238,3 +249,80 @@ def test_echo_guard_ignores_old_sent_replies(tmp_path):
     recorded = reader.sweep(deadline=10**9)
     assert len(recorded) == 1
     assert ledger.get_inbound(recorded[0])["text"] == "的击球声。"
+
+
+def _chat_png_with_video_bubbles(*, include_inbound: bool, include_outgoing: bool) -> bytes:
+    image = Image.new("RGB", SCREEN, CHAT_BACKGROUND)
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((28, 420, 132, 524), fill=(80, 80, 80))
+    draw.ellipse((948, 420, 1052, 524), fill=(40, 120, 70))
+    if include_inbound:
+        draw.rectangle((176, 430, 500, 760), fill=(36, 48, 62))
+        draw.ellipse((310, 560, 366, 616), fill=(245, 245, 245))
+    if include_outgoing:
+        draw.rectangle((560, 430, 920, 760), fill=(48, 62, 80))
+        draw.ellipse((710, 560, 766, 616), fill=(245, 245, 245))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def test_right_aligned_outgoing_video_is_never_inbound():
+    png = _chat_png_with_video_bubbles(include_inbound=True, include_outgoing=True)
+    tsv = (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        "5\t1\t1\t1\t1\t1\t196\t710\t54\t24\t92\t0:32\n"
+        "5\t1\t2\t1\t2\t1\t580\t710\t54\t24\t92\t0:30\n"
+    )
+    bubbles, size = parse_visual_chat_bubbles(png, tsv=tsv)
+    assert size == SCREEN
+    inbound_video = latest_inbound_video_bubble(bubbles, screen_width=SCREEN[0])
+    assert inbound_video is not None
+    assert inbound_video.left < SCREEN[0] * 0.5
+    outgoing = [
+        item
+        for item in bubbles
+        if item.message_type == "video" and (item.side != "left" or item.left >= SCREEN[0] * 0.5)
+    ]
+    assert all(item.side != "left" for item in outgoing)
+    messages = verified_visual_messages(
+        png,
+        chat_name="Tt",
+        received_at="1710000000000",
+        is_group=False,
+        header_verified=True,
+        tsv=tsv,
+    )
+    video_messages = [item for item in messages if item.message_type == "video"]
+    assert len(video_messages) == 1
+    assert video_messages[0].left < SCREEN[0] * 0.5
+    assert all(item.left < SCREEN[0] * 0.5 for item in video_messages)
+
+    outgoing_only = _chat_png_with_video_bubbles(include_inbound=False, include_outgoing=True)
+    outgoing_tsv = (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        "5\t1\t1\t1\t1\t1\t580\t710\t54\t24\t92\t0:30\n"
+    )
+    outgoing_messages = verified_visual_messages(
+        outgoing_only,
+        chat_name="Tt",
+        received_at="1710000000000",
+        is_group=False,
+        header_verified=True,
+        tsv=outgoing_tsv,
+    )
+    assert [item for item in outgoing_messages if item.message_type == "video"] == []
+
+    source = """
+    <hierarchy>
+      <node bounds="[0,0][1080,2340]" text="">
+        <node bounds="[176,430][500,760]" text="0:32" />
+        <node bounds="[560,430][920,760]" text="0:30" />
+      </node>
+    </hierarchy>
+    """
+    parsed = parse_chat_page_source(source, chat_name="Tt")
+    inbound = [item for item in parsed if not item.outgoing and item.message_type == "video"]
+    outgoing_nodes = [item for item in parsed if item.outgoing and item.message_type == "video"]
+    assert [(item.text, item.left) for item in inbound] == [("0:32", 176)]
+    assert outgoing_nodes and outgoing_nodes[0].text == "0:30"

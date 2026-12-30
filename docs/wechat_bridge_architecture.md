@@ -158,6 +158,7 @@ sequenceDiagram
         GPT->>Bridge: POST /v1/wechat/video-callback/{lease_token}
         Bridge->>Drive: download original MP4
         Bridge->>Phone: adb push + MediaStore scan + verified native album send
+        Bridge->>Bridge: ignore the right-aligned outgoing video bubble so it cannot echo as inbound
         Bridge->>Sender: optional brief caption
         Bridge->>Bridge: delete Pi temp file and phone temp file
         Bridge->>Ledger: burn lease, mark task completed, close video sessions

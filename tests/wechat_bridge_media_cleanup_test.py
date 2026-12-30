@@ -126,6 +126,7 @@ def test_load_settings_defaults_poll_interval_and_media_limits(tmp_path, monkeyp
     assert settings.poll_interval_seconds == 15.0
     assert settings.media_ttl_hours == 12
     assert settings.media_max_mb == 256
+    assert settings.video_callback_max_attempts == 5
 
 
 def test_release_pruning_keeps_two_newest_and_active_target(tmp_path):

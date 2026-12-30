@@ -56,7 +56,7 @@ class FakeVideoSurface:
         self.opened.append(chat_name)
         return True
 
-    def send_album_video(self) -> None:
+    def send_album_video(self, expected_duration_seconds=None) -> None:
         self.sent += 1
 
     def close(self) -> None:

@@ -39,6 +39,12 @@ and operational changes.
 
 ### Fixed
 
+- WeChat bridge native album send now targets the half-sheet gallery's first
+  tile, verifies the pushed video duration and WeChat-green checkbox/`发送(1)`
+  pixels, dismisses the `退出后将不保留已选内容` confirmation, and stops video
+  callback retries after `WECHAT_BRIDGE_VIDEO_CALLBACK_MAX_ATTEMPTS`.
+- WeChat bridge now treats right-aligned outgoing video bubbles as self
+  messages so a just-sent native video cannot echo back as an inbound webhook.
 - WeChat bridge now coalesces pending text bursts for the same chat and sender
   into one 售前客服 or webhook turn, supersedes leftover texts from before a
   newly admitted video so they cannot consume the new task's turns, and keeps
