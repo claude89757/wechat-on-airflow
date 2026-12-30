@@ -1,0 +1,556 @@
+"""Visual WeChat chat parsing for empty Huawei accessibility dumps."""
+
+from __future__ import annotations
+
+import csv
+import io
+import logging
+import os
+import re
+import subprocess
+import tempfile
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from wechat_bridge.notifications import classify_message_type
+
+LOGGER = logging.getLogger(__name__)
+
+VISUAL_OCR_OMP_THREAD_LIMIT = "1"
+VISUAL_OCR_TIMEOUT_SECONDS = 20
+CHAT_VIEWPORT = (0.0, 0.11, 1.0, 0.88)
+DURATION_PATTERN = re.compile(r"^\d{1,2}:\d{2}$")
+TIME_DIVIDER_PATTERN = re.compile(
+    r"^(?:昨天|今天|星期[一二三四五六日天]|周[一二三四五六日天])?\s*"
+    r"(?:上午|下午|晚上|凌晨|中午)?\s*"
+    r"\d{1,2}[:：]\d{2}$"
+)
+SKIP_TEXTS = {
+    "微信",
+    "通讯录",
+    "发现",
+    "我",
+    "发送",
+    "按住说话",
+    "按住 说话",
+}
+SAVE_VIDEO_LABELS = ("保存视频", "保存到手机", "保存")
+LEFT_SIDE_RATIO = 0.48
+RIGHT_SIDE_RATIO = 0.55
+CENTER_BAND = (0.38, 0.62)
+
+
+@dataclass(frozen=True)
+class OcrBox:
+    text: str
+    left: int
+    top: int
+    right: int
+    bottom: int
+
+    @property
+    def center_x(self) -> float:
+        return (self.left + self.right) / 2
+
+    @property
+    def center_y(self) -> float:
+        return (self.top + self.bottom) / 2
+
+    @property
+    def height(self) -> int:
+        return max(self.bottom - self.top, 1)
+
+    @property
+    def width(self) -> int:
+        return max(self.right - self.left, 1)
+
+
+@dataclass(frozen=True)
+class ChatBubble:
+    text: str
+    left: int
+    top: int
+    right: int
+    bottom: int
+    side: str
+    message_type: str
+
+    @property
+    def tap_point(self) -> tuple[int, int]:
+        return ((self.left + self.right) // 2, (self.top + self.bottom) // 2)
+
+
+@dataclass(frozen=True)
+class MediaRegion:
+    left: int
+    top: int
+    right: int
+    bottom: int
+    has_play_button: bool = False
+
+    @property
+    def tap_point(self) -> tuple[int, int]:
+        return ((self.left + self.right) // 2, (self.top + self.bottom) // 2)
+
+
+def ocr_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if not env.get("OMP_THREAD_LIMIT", "").strip():
+        env["OMP_THREAD_LIMIT"] = VISUAL_OCR_OMP_THREAD_LIMIT
+    return env
+
+
+def chat_viewport_bounds(width: int, height: int) -> tuple[int, int, int, int]:
+    left = round(width * CHAT_VIEWPORT[0])
+    top = round(height * CHAT_VIEWPORT[1])
+    right = round(width * CHAT_VIEWPORT[2])
+    bottom = round(height * CHAT_VIEWPORT[3])
+    return (left, top, max(right, left + 1), max(bottom, top + 1))
+
+
+def is_duration_badge(text: str) -> bool:
+    return bool(DURATION_PATTERN.fullmatch(text.strip()))
+
+
+def is_time_divider(text: str, *, centered: bool = False) -> bool:
+    stripped = text.strip()
+    if not stripped or not TIME_DIVIDER_PATTERN.fullmatch(stripped):
+        return False
+    if is_duration_badge(stripped) and not centered:
+        # Bare 0:32 on a left-side bubble is a video duration, not a chat timestamp.
+        return False
+    return True
+
+
+def classify_visual_text(text: str) -> str:
+    stripped = text.strip()
+    if classify_message_type(stripped) == "video":
+        return "video"
+    if is_duration_badge(stripped):
+        return "video"
+    return "text"
+
+
+def _join_ocr_tokens(tokens: Sequence[str]) -> str:
+    parts: list[str] = []
+    for raw in tokens:
+        token = raw.strip()
+        if not token:
+            continue
+        if parts and _needs_token_space(parts[-1], token):
+            parts.append(" ")
+        parts.append(token)
+    return "".join(parts)
+
+
+def _needs_token_space(previous: str, current: str) -> bool:
+    left = previous[-1]
+    right = current[0]
+    return left.isascii() and left.isalnum() and right.isascii() and right.isalnum()
+
+
+def parse_tesseract_tsv(
+    value: str,
+    *,
+    origin_x: int = 0,
+    origin_y: int = 0,
+) -> list[OcrBox]:
+    grouped_rows: dict[tuple[str, str, str, str], list[dict[str, str]]] = {}
+    for row in csv.DictReader(io.StringIO(value), delimiter="\t"):
+        text = (row.get("text") or "").strip()
+        if not text:
+            continue
+        key = tuple(row.get(name, "") for name in ("page_num", "block_num", "par_num", "line_num"))
+        grouped_rows.setdefault(key, []).append(row)
+
+    lines: list[OcrBox] = []
+    for rows in grouped_rows.values():
+        try:
+            left = min(int(row["left"]) for row in rows)
+            top = min(int(row["top"]) for row in rows)
+            right = max(int(row["left"]) + int(row["width"]) for row in rows)
+            bottom = max(int(row["top"]) + int(row["height"]) for row in rows)
+        except (KeyError, TypeError, ValueError):
+            continue
+        text = _join_ocr_tokens([row.get("text") or "" for row in rows])
+        if not text:
+            continue
+        lines.append(
+            OcrBox(
+                text=text,
+                left=origin_x + left,
+                top=origin_y + top,
+                right=origin_x + right,
+                bottom=origin_y + bottom,
+            )
+        )
+    lines.sort(key=lambda item: (item.top, item.left))
+    return lines
+
+
+def run_tesseract_tsv(
+    image_path: Path,
+    *,
+    timeout: int = VISUAL_OCR_TIMEOUT_SECONDS,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> str:
+    try:
+        result = runner(
+            [
+                "tesseract",
+                str(image_path),
+                "stdout",
+                "-l",
+                "chi_sim+eng",
+                "--psm",
+                "6",
+                "tsv",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=ocr_subprocess_env(),
+        )
+    except subprocess.TimeoutExpired:
+        LOGGER.warning("chat OCR timed out after %ss", timeout)
+        return ""
+    except FileNotFoundError:
+        LOGGER.warning("tesseract is required for visual chat OCR")
+        return ""
+    except OSError as exc:
+        LOGGER.warning("chat OCR failed error=%s", type(exc).__name__)
+        return ""
+    if result.returncode != 0:
+        LOGGER.warning("chat OCR failed returncode=%s", result.returncode)
+        return ""
+    return result.stdout or ""
+
+
+def _load_rgb_image(png: bytes) -> Any | None:
+    try:
+        from PIL import Image
+    except ImportError:
+        LOGGER.warning("Pillow is required for visual WeChat chat parsing")
+        return None
+    try:
+        return Image.open(io.BytesIO(png)).convert("RGB")
+    except Exception as exc:
+        LOGGER.warning("chat screenshot decode failed error=%s", type(exc).__name__)
+        return None
+
+
+def ocr_image_tsv(
+    png: bytes,
+    *,
+    crop_chat_viewport: bool = True,
+    timeout: int = VISUAL_OCR_TIMEOUT_SECONDS,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> tuple[str, tuple[int, int, int, int], tuple[int, int]]:
+    image = _load_rgb_image(png)
+    if image is None:
+        return "", (0, 0, 0, 0), (0, 0)
+    width, height = image.size
+    bounds = chat_viewport_bounds(width, height) if crop_chat_viewport else (0, 0, width, height)
+    cropped = image.crop(bounds)
+    with tempfile.TemporaryDirectory() as tmp:
+        image_path = Path(tmp) / "chat.png"
+        cropped.save(image_path)
+        tsv = run_tesseract_tsv(image_path, timeout=timeout, runner=runner)
+    return tsv, bounds, (width, height)
+
+
+def _line_side(box: OcrBox, screen_width: int) -> str:
+    ratio = box.center_x / max(screen_width, 1)
+    if ratio <= LEFT_SIDE_RATIO:
+        return "left"
+    if ratio >= RIGHT_SIDE_RATIO:
+        return "right"
+    return "center"
+
+
+def _boxes_overlap_x(left: OcrBox, right: OcrBox) -> bool:
+    return not (left.right < right.left or right.right < left.left)
+
+
+def cluster_ocr_bubbles(
+    lines: Sequence[OcrBox],
+    *,
+    screen_width: int,
+    media_regions: Sequence[MediaRegion] = (),
+) -> list[ChatBubble]:
+    usable: list[OcrBox] = []
+    for line in lines:
+        text = line.text.strip()
+        if not text or text in SKIP_TEXTS:
+            continue
+        side = _line_side(line, screen_width)
+        ratio = line.center_x / max(screen_width, 1)
+        centered = side == "center" or CENTER_BAND[0] <= ratio <= CENTER_BAND[1]
+        if is_time_divider(text, centered=centered):
+            continue
+        usable.append(line)
+
+    clusters: list[list[OcrBox]] = []
+    for line in usable:
+        placed = False
+        side = _line_side(line, screen_width)
+        for cluster in clusters:
+            last = cluster[-1]
+            same_side = _line_side(last, screen_width) == side
+            close = line.top - last.bottom <= max(last.height, line.height) * 1.4
+            if same_side and close and (_boxes_overlap_x(last, line) or side != "center"):
+                cluster.append(line)
+                placed = True
+                break
+        if not placed:
+            clusters.append([line])
+
+    bubbles: list[ChatBubble] = []
+    for cluster in clusters:
+        text = " ".join(item.text.strip() for item in cluster if item.text.strip())
+        left = min(item.left for item in cluster)
+        top = min(item.top for item in cluster)
+        right = max(item.right for item in cluster)
+        bottom = max(item.bottom for item in cluster)
+        side = _line_side(
+            OcrBox(text=text, left=left, top=top, right=right, bottom=bottom),
+            screen_width,
+        )
+        message_type = "text"
+        if side == "left" and (
+            classify_visual_text(text) == "video"
+            or any(is_duration_badge(item.text) for item in cluster)
+            or _cluster_overlaps_media(left, top, right, bottom, media_regions)
+        ):
+            message_type = "video"
+            if classify_message_type(text) != "video":
+                text = "[视频]"
+        bubbles.append(
+            ChatBubble(
+                text=text,
+                left=left,
+                top=top,
+                right=right,
+                bottom=bottom,
+                side=side,
+                message_type=message_type,
+            )
+        )
+
+    for region in media_regions:
+        if any(
+            bubble.side == "left"
+            and bubble.message_type == "video"
+            and _overlap_ratio(
+                (bubble.left, bubble.top, bubble.right, bubble.bottom),
+                (region.left, region.top, region.right, region.bottom),
+            )
+            > 0.2
+            for bubble in bubbles
+        ):
+            continue
+        bubbles.append(
+            ChatBubble(
+                text="[视频]",
+                left=region.left,
+                top=region.top,
+                right=region.right,
+                bottom=region.bottom,
+                side="left",
+                message_type="video",
+            )
+        )
+    bubbles.sort(key=lambda item: (item.top, item.left))
+    return bubbles
+
+
+def _cluster_overlaps_media(
+    left: int,
+    top: int,
+    right: int,
+    bottom: int,
+    media_regions: Sequence[MediaRegion],
+) -> bool:
+    return any(
+        _overlap_ratio(
+            (left, top, right, bottom), (region.left, region.top, region.right, region.bottom)
+        )
+        > 0.15
+        for region in media_regions
+    )
+
+
+def _overlap_ratio(
+    first: tuple[int, int, int, int],
+    second: tuple[int, int, int, int],
+) -> float:
+    left = max(first[0], second[0])
+    top = max(first[1], second[1])
+    right = min(first[2], second[2])
+    bottom = min(first[3], second[3])
+    if right <= left or bottom <= top:
+        return 0.0
+    overlap = (right - left) * (bottom - top)
+    area = max((first[2] - first[0]) * (first[3] - first[1]), 1)
+    return overlap / area
+
+
+def _is_chat_background(pixel: tuple[int, int, int]) -> bool:
+    red, green, blue = pixel
+    if green >= 130 and green >= red + 40 and green >= blue + 20:
+        return True
+    return red >= 220 and green >= 220 and blue >= 220
+
+
+def _color_distance(left: tuple[int, int, int], right: tuple[int, int, int]) -> int:
+    return abs(left[0] - right[0]) + abs(left[1] - right[1]) + abs(left[2] - right[2])
+
+
+def detect_left_media_regions(
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+    viewport: tuple[int, int, int, int] | None = None,
+) -> list[MediaRegion]:
+    if width <= 0 or height <= 0 or len(pixels) < width * height:
+        return []
+    view = viewport or chat_viewport_bounds(width, height)
+    step = 4
+    sample_bg = pixels[min(view[1] * width + view[0], len(pixels) - 1)]
+    mask_width = max((view[2] - view[0]) // step, 1)
+    mask_height = max((view[3] - view[1]) // step, 1)
+    mask = [False] * (mask_width * mask_height)
+    left_limit = view[0] + int((view[2] - view[0]) * 0.58)
+    for my in range(mask_height):
+        y = min(view[1] + my * step, height - 1)
+        for mx in range(mask_width):
+            x = view[0] + mx * step
+            if x >= left_limit or x >= width:
+                continue
+            pixel = pixels[y * width + x]
+            if _is_chat_background(pixel):
+                continue
+            if _color_distance(pixel, sample_bg) < 40:
+                continue
+            mask[my * mask_width + mx] = True
+
+    visited = [False] * len(mask)
+    regions: list[MediaRegion] = []
+    min_cells = 18
+    for start, flagged in enumerate(mask):
+        if not flagged or visited[start]:
+            continue
+        stack = [start]
+        visited[start] = True
+        cells: list[int] = []
+        while stack:
+            index = stack.pop()
+            cells.append(index)
+            cx = index % mask_width
+            cy = index // mask_width
+            for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                if nx < 0 or ny < 0 or nx >= mask_width or ny >= mask_height:
+                    continue
+                neighbor = ny * mask_width + nx
+                if visited[neighbor] or not mask[neighbor]:
+                    continue
+                visited[neighbor] = True
+                stack.append(neighbor)
+        if len(cells) < min_cells:
+            continue
+        xs = [cell % mask_width for cell in cells]
+        ys = [cell // mask_width for cell in cells]
+        left = view[0] + min(xs) * step
+        top = view[1] + min(ys) * step
+        right = min(view[0] + (max(xs) + 1) * step, width)
+        bottom = min(view[1] + (max(ys) + 1) * step, height)
+        if right - left < 72 or bottom - top < 72:
+            continue
+        if (left + right) / 2 > width * LEFT_SIDE_RATIO:
+            continue
+        regions.append(
+            MediaRegion(
+                left=left,
+                top=top,
+                right=right,
+                bottom=bottom,
+                has_play_button=_region_has_play_button(
+                    pixels, width=width, height=height, bounds=(left, top, right, bottom)
+                ),
+            )
+        )
+    regions.sort(key=lambda item: item.top)
+    return regions
+
+
+def _region_has_play_button(
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+    bounds: tuple[int, int, int, int],
+) -> bool:
+    left, top, right, bottom = bounds
+    cx = (left + right) // 2
+    cy = (top + bottom) // 2
+    radius = max(min(right - left, bottom - top) // 8, 6)
+    bright = 0
+    total = 0
+    for y in range(max(cy - radius, 0), min(cy + radius, height)):
+        for x in range(max(cx - radius, 0), min(cx + radius, width)):
+            red, green, blue = pixels[y * width + x]
+            total += 1
+            if red >= 200 and green >= 200 and blue >= 200:
+                bright += 1
+    return total > 0 and bright / total >= 0.18
+
+
+def media_regions_from_png(png: bytes) -> list[MediaRegion]:
+    image = _load_rgb_image(png)
+    if image is None:
+        return []
+    width, height = image.size
+    pixels = list(image.getdata())
+    return detect_left_media_regions(pixels, width=width, height=height)
+
+
+def parse_visual_chat_bubbles(
+    png: bytes,
+    *,
+    tsv: str | None = None,
+    media_regions: Sequence[MediaRegion] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> tuple[list[ChatBubble], tuple[int, int]]:
+    image = _load_rgb_image(png)
+    if image is None:
+        return [], (0, 0)
+    width, height = image.size
+    regions = list(media_regions) if media_regions is not None else media_regions_from_png(png)
+    if tsv is None:
+        tsv, bounds, _size = ocr_image_tsv(png, crop_chat_viewport=True, runner=runner)
+        lines = parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1])
+    else:
+        lines = parse_tesseract_tsv(tsv)
+    return cluster_ocr_bubbles(lines, screen_width=width, media_regions=regions), (width, height)
+
+
+def latest_inbound_video_bubble(bubbles: Iterable[ChatBubble]) -> ChatBubble | None:
+    videos = [item for item in bubbles if item.side == "left" and item.message_type == "video"]
+    if not videos:
+        return None
+    return max(videos, key=lambda item: item.bottom)
+
+
+def find_ocr_label(
+    lines: Sequence[OcrBox],
+    labels: Sequence[str] = SAVE_VIDEO_LABELS,
+) -> OcrBox | None:
+    for label in labels:
+        for line in lines:
+            if label in line.text.replace(" ", ""):
+                return line
+    return None

@@ -223,7 +223,7 @@ git -C "$archive_source" archive --format=tar "$TARGET_COMMIT" | tar -x -C "$REL
 "$VENV_DIR/bin/python" -m pip install --upgrade pip
 "$VENV_DIR/bin/python" -m pip install --requirement "$RELEASE_DIR/wechat_bridge/requirements.txt"
 PYTHONPATH="$RELEASE_DIR" "$VENV_DIR/bin/python" -c \
-  'import sys; assert sys.version_info >= (3, 11); import wechat_bridge, fastapi, requests, cryptography'
+  'import sys; assert sys.version_info >= (3, 11); import wechat_bridge, fastapi, requests, cryptography, PIL'
 
 ln -sfn "$RELEASE_DIR" "$CURRENT_LINK"
 install -d -o wechat-sender -g wechat-sender -m 0700 /var/lib/wechat-bridge /var/lib/wechat-bridge/media

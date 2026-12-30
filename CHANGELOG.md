@@ -31,6 +31,11 @@ and operational changes.
 
 ### Fixed
 
+- WeChat bridge inbound reading on Huawei devices with an empty accessibility
+  tree now OCRs the chat viewport with `OMP_THREAD_LIMIT=1`, splits left-side
+  bubbles into separate events, and detects inbound videos from play-button /
+  duration cues instead of any text containing `视频`. The standalone
+  virtualenv also installs Pillow for screenshot parsing.
 - The WeChat bridge installer now stages each commit under
   `/opt/wechat-bridge-releases/<commit>` with a `/opt/wechat-bridge/current`
   symlink, uses a Python 3.11+ standalone virtualenv, and never checks out the

@@ -108,7 +108,10 @@ def test_standalone_requirements_keep_repo_python_312_contract():
     assert "cryptography==50.0.1" in requirements
     assert "fastapi==0.139.2" in requirements
     assert "Appium-Python-Client==5.3.1" in requirements
+    assert "Pillow==13.0.0" in requirements
     assert 'requires-python = ">=3.12,<3.13"' in pyproject
+    unit = UNIT.read_text(encoding="utf-8")
+    assert "Environment=OMP_THREAD_LIMIT=1" in unit
 
 
 def test_wechat_bridge_modules_parse_as_python_311():

@@ -18,9 +18,24 @@ from wechat_bridge.matching import (
     mentions_bot,
     title_has_member_count,
 )
-from wechat_bridge.notifications import ChatNotification, parse_wechat_notifications
+from wechat_bridge.notifications import (
+    ChatNotification,
+    classify_message_type,
+    parse_wechat_notifications,
+)
 from wechat_bridge.settings import BridgeSettings
 from wechat_bridge.video_export import export_video
+from wechat_bridge.visual_chat import (
+    SAVE_VIDEO_LABELS,
+    ChatBubble,
+    classify_visual_text,
+    find_ocr_label,
+    is_duration_badge,
+    latest_inbound_video_bubble,
+    ocr_image_tsv,
+    parse_tesseract_tsv,
+    parse_visual_chat_bubbles,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -206,45 +221,38 @@ class AppiumChatSurface:
                 for item in parsed
                 if not item.outgoing and item.sender not in self_display_names
             ]
-        ocr_text = self._ocr_chat_text()
-        if not ocr_text:
-            return []
-        message_type = "video" if "视频" in ocr_text else "text"
-        return [
-            IncomingMessage(
-                chat_name=chat_name,
-                sender=chat_name,
-                message_type=message_type,
-                text=ocr_text[:500],
-                received_at=received_at,
-                fingerprint=f"ocr:{chat_name}:{ocr_text[:80]}",
-                is_group=is_group,
-            )
-        ]
+        return self._visual_chat_messages(
+            chat_name,
+            received_at,
+            is_group=is_group,
+        )
 
-    def _ocr_chat_text(self) -> str:
+    def _screenshot_png(self) -> bytes:
         try:
             png = self.operator.driver.get_screenshot_as_png()
-        except Exception:
-            return ""
-        try:
-            import subprocess
-            import tempfile
-            from pathlib import Path
+        except Exception as exc:
+            LOGGER.warning("chat screenshot failed error=%s", type(exc).__name__)
+            return b""
+        return png or b""
 
-            with tempfile.TemporaryDirectory() as tmp:
-                image = Path(tmp) / "chat.png"
-                image.write_bytes(png)
-                result = subprocess.run(
-                    ["tesseract", str(image), "stdout", "-l", "chi_sim+eng"],
-                    capture_output=True,
-                    text=True,
-                    timeout=8,
-                    check=False,
-                )
-            return " ".join(result.stdout.split())
-        except Exception:
-            return ""
+    def _visual_chat_messages(
+        self,
+        chat_name: str,
+        received_at: str,
+        *,
+        is_group: bool,
+    ) -> list[IncomingMessage]:
+        png = self._screenshot_png()
+        if not png:
+            return []
+        bubbles, size = parse_visual_chat_bubbles(png)
+        return visual_bubbles_to_messages(
+            bubbles,
+            chat_name=chat_name,
+            received_at=received_at,
+            is_group=is_group,
+            screen_width=size[0],
+        )
 
     def save_latest_video(self, chat_name: str) -> None:
         opened = self.operator.is_contact_in_recent_chats(chat_name)
@@ -252,15 +260,16 @@ class AppiumChatSurface:
             self.operator._search_and_open_chat(chat_name)
         driver = self.operator.driver
         size = driver.get_window_size()
-        # Latest inbound media sits above the input row, left of center.
-        driver.tap([(int(size["width"] * 0.32), int(size["height"] * 0.62))])
+        tap = self._latest_video_tap(size)
+        driver.tap([tap])
         time.sleep(1.2)
         try:
             driver.tap([(int(size["width"] * 0.90), int(size["height"] * 0.08))])
             time.sleep(0.6)
         except Exception:
             LOGGER.info("video more-menu tap skipped")
-        for label in ("保存视频", "保存到手机", "保存"):
+        saved = False
+        for label in SAVE_VIDEO_LABELS:
             try:
                 from appium.webdriver.common.appiumby import AppiumBy
 
@@ -268,14 +277,46 @@ class AppiumChatSurface:
                 if elements:
                     elements[0].click()
                     time.sleep(1.0)
+                    saved = True
                     break
             except Exception:
                 continue
+        if not saved:
+            saved = self._tap_save_video_label()
+        if not saved:
+            LOGGER.warning("save video control was not found chat=%s", chat_name)
         try:
             driver.press_keycode(4)
         except Exception:
             pass
         self.operator.return_to_chats()
+
+    def _latest_video_tap(self, size: dict[str, int]) -> tuple[int, int]:
+        png = self._screenshot_png()
+        if png:
+            bubbles, _parsed_size = parse_visual_chat_bubbles(png)
+            video = latest_inbound_video_bubble(bubbles)
+            if video is not None:
+                return video.tap_point
+        LOGGER.warning("left-side video bubble was not detected; using visual fallback tap")
+        return (int(size["width"] * 0.32), int(size["height"] * 0.62))
+
+    def _tap_save_video_label(self) -> bool:
+        png = self._screenshot_png()
+        if not png:
+            return False
+        tsv, bounds, _size = ocr_image_tsv(png, crop_chat_viewport=False)
+        lines = parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1])
+        match = find_ocr_label(lines)
+        if match is None:
+            return False
+        try:
+            self.operator.driver.tap([(int(match.center_x), int(match.center_y))])
+            time.sleep(1.0)
+            return True
+        except Exception as exc:
+            LOGGER.warning("visual save-video tap failed error=%s", type(exc).__name__)
+            return False
 
     def close(self) -> None:
         try:
@@ -371,12 +412,14 @@ def parse_chat_page_source(
             and not outgoing
             and left < width * 0.28
             and len(text) <= 32
-            and "视频" not in text
+            and classify_message_type(text) != "video"
         ):
             pending_sender = text
             continue
         sender = pending_sender if is_group else chat_name
-        message_type = "video" if "视频" in text else "text"
+        message_type = classify_message_type(text)
+        if message_type != "video" and not outgoing and is_duration_badge(text):
+            message_type = "video"
         messages.append(
             IncomingMessage(
                 chat_name=chat_name,
@@ -386,6 +429,46 @@ def parse_chat_page_source(
                 received_at=received_at,
                 fingerprint=f"ui:{bounds}:{text}",
                 outgoing=outgoing,
+                is_group=is_group,
+            )
+        )
+    return messages[-8:]
+
+
+def visual_bubbles_to_messages(
+    bubbles: list[ChatBubble],
+    *,
+    chat_name: str,
+    received_at: str,
+    is_group: bool,
+    screen_width: int,
+) -> list[IncomingMessage]:
+    messages: list[IncomingMessage] = []
+    pending_sender = chat_name
+    for bubble in bubbles:
+        if bubble.side != "left":
+            continue
+        if (
+            is_group
+            and bubble.message_type == "text"
+            and bubble.left < screen_width * 0.28
+            and len(bubble.text) <= 32
+            and classify_visual_text(bubble.text) != "video"
+        ):
+            pending_sender = bubble.text
+            continue
+        sender = pending_sender if is_group else chat_name
+        messages.append(
+            IncomingMessage(
+                chat_name=chat_name,
+                sender=sender,
+                message_type=bubble.message_type,
+                text=bubble.text[:500],
+                received_at=received_at,
+                fingerprint=(
+                    f"ocr:{chat_name}:{bubble.left},{bubble.top},"
+                    f"{bubble.right},{bubble.bottom}:{bubble.text[:80]}"
+                ),
                 is_group=is_group,
             )
         )
