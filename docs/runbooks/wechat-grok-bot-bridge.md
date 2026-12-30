@@ -8,13 +8,20 @@ not change tennis-court availability alerts, `POST /v1/wechat/send`, or
 
 ## What the service does
 
-1. Watches `WECHAT_BRIDGE_ALLOWLIST` chats for inbound text and video.
-2. Ignores the bot's own outgoing messages named in `WECHAT_BRIDGE_SELF_NAMES`.
-3. Takes the shared phone lock only for a short sweep. If the Sender or another
+1. Watches exact `WECHAT_BRIDGE_ALLOWLIST` chats and any group whose display
+   name starts with a `WECHAT_BRIDGE_GROUP_PREFIXES` prefix, for example
+   `Zacks网球交流`.
+2. Ignores the bot's own outgoing messages named in `WECHAT_BRIDGE_SELF_NAMES`,
+   including automated tennis-court alerts posted into `Zacks*` groups.
+3. In private chats, relays every inbound text and video. In group chats, relays
+   text only when it mentions the bot (`@Zacks` / `WECHAT_BRIDGE_MENTION_NAMES`).
+   Group videos stay unpaired until the same sender sends a nearby `@Zacks`
+   message, then export to Drive with the paired instruction.
+4. Takes the shared phone lock only for a short sweep. If the Sender or another
    worker owns `/run/wechat-device/device-<serial>.lock`, the sweep is skipped.
-4. Exports inbound videos over ADB from configurable Huawei WeChat media paths,
+5. Exports inbound videos over ADB from configurable Huawei WeChat media paths,
    uploads them to Google Drive, and POSTs each event to Grok Bot.
-5. Accepts authenticated generic text replies and sends them through the
+6. Accepts authenticated generic text replies and sends them through the
    existing Sender with caller-supplied idempotency keys.
 
 ## Isolated install on the Raspberry Pi
@@ -89,8 +96,11 @@ Required and optional names:
 | --- | --- |
 | `WECHAT_ALLOWED_DEVICE_NAME` | Exact `adb devices` serial |
 | `WECHAT_APPIUM_URL` | Loopback Appium URL, usually `http://127.0.0.1:6002` |
-| `WECHAT_BRIDGE_ALLOWLIST` | Comma-separated chat display names |
+| `WECHAT_BRIDGE_ALLOWLIST` | Comma-separated exact chat display names, usually private chats such as `Tt` |
+| `WECHAT_BRIDGE_GROUP_PREFIXES` | Comma-separated group-name prefixes; `Zacks` matches `Zacks网球...` and `Zacks_...` |
 | `WECHAT_BRIDGE_SELF_NAMES` | Display names treated as the bot's own messages |
+| `WECHAT_BRIDGE_MENTION_NAMES` | Names that count as an `@` mention in groups; default is `WECHAT_BRIDGE_SELF_NAMES` plus `Zacks` |
+| `WECHAT_BRIDGE_GROUP_VIDEO_PAIR_WINDOW_SECONDS` | Seconds to pair a group video with the same sender's `@Zacks` text; default `180` |
 | `WECHAT_REPLY_API_TOKEN` | Bearer token for `POST /v1/wechat/reply` |
 | `GROK_BOT_WEBHOOK_URL` | Grok Bot inbound webhook |
 | `GROK_BOT_WEBHOOK_SECRET` | Optional Bearer and HMAC secret |
@@ -209,9 +219,32 @@ If a host cannot use `LoadCredential`, use the documented fallback
    `X-Wechat-Bridge-Signature: sha256=<hmac>` over
    `<timestamp>.<raw JSON body>`.
 4. Restart `wechat-bridge.service`.
-5. Send a text message in an allowlisted chat and confirm one webhook delivery.
-   Do not use the tennis-court send path or a synthetic court alert for this
-   check.
+5. Send a text message in an allowlisted private chat, or `@Zacks` in a
+   `Zacks*` group, and confirm one webhook delivery. Do not use the
+   tennis-court send path or a synthetic court alert for this check.
+
+## Group chats
+
+Private chats keep the original behavior: every inbound text and video from
+that contact is relayed.
+
+Group chats are matched by prefix so new `Zacks*` rooms do not need a manual
+allowlist entry. Ordinary group chatter is ignored. A group text is relayed
+only when it mentions the bot. WeChat writes mentions as `@Zacks` followed by
+a normal space or the four-per-em space `\u2005`; matching is case-insensitive.
+
+WeChat videos cannot carry `@` mentions. A group video is held for
+`WECHAT_BRIDGE_GROUP_VIDEO_PAIR_WINDOW_SECONDS` and paired only with an
+`@Zacks` message from the same `(chat_name, sender)`:
+
+- video first, then `@Zacks ...` inside the window: export the video and
+  deliver it with `paired_text` set to the mention;
+- `@Zacks ...` first, then a video inside the window: same pairing;
+- a group video that never pairs is ignored: it is not uploaded to Drive and
+  not posted to the webhook.
+
+Grok Bot should isolate conversations per `(chat_name, sender)` so one group
+member never inherits another member's context.
 
 Webhook JSON fields:
 
@@ -226,11 +259,17 @@ Webhook JSON fields:
   "local_file_path": null,
   "google_drive_file_id": null,
   "google_drive_web_view_link": null,
-  "delivery_status": "delivered"
+  "delivery_status": "delivered",
+  "is_group": false,
+  "mentioned_bot": false,
+  "paired_text": null
 }
 ```
 
-Video events fill the Drive fields after a successful upload.
+Video events fill the Drive fields after a successful upload. A paired group
+video keeps `message_type` `video`, sets `mentioned_bot` to `true`, and puts
+the `@Zacks` instruction in `paired_text`. Existing fields stay unchanged.
+`POST /v1/wechat/reply` is unchanged.
 
 ## Generic reply API
 

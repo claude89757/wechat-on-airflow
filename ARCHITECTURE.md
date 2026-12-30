@@ -187,7 +187,9 @@ court alert sends no guide.
 Personal WeChat chats can optionally connect to an external agent hub through
 the Android-host `wechat-bridge` service. That path uses its own SQLite inbound
 and reply ledgers, Google Drive video relay, and authenticated
-`POST /v1/wechat/reply`. It shares the Sender phone lock, yields to tennis-court
+`POST /v1/wechat/reply`. Private allowlisted chats relay every inbound text and
+video; `Zacks*` groups relay `@Zacks` mentions and pair nearby videos from the
+same sender. It shares the Sender phone lock, yields to tennis-court
 alerts, and does not enqueue through the five-minute venue WeChat outbox. See
 ADR 0019 and `docs/runbooks/wechat-grok-bot-bridge.md`.
 

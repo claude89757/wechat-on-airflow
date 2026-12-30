@@ -11,7 +11,10 @@ def _settings(tmp_path) -> BridgeSettings:
         device_name="phone",
         appium_url="http://127.0.0.1:6002",
         allowlisted_chats=("文件传输助手", "Zacks"),
+        group_prefixes=(),
         self_display_names=("ZacksBot",),
+        mention_names=("ZacksBot", "Zacks"),
+        group_video_pair_window_seconds=180,
         ledger_path=tmp_path / "ledger.sqlite3",
         media_dir=tmp_path / "media",
         lock_dir=tmp_path,
@@ -39,7 +42,7 @@ class FakeSurface:
         self.messages = messages
         self.closed = False
 
-    def collect(self, allowlisted_chats, self_display_names):
+    def collect(self, allowlisted_chats, self_display_names, group_prefixes=()):
         return list(self.messages)
 
     def save_latest_video(self, chat_name):
@@ -86,6 +89,9 @@ def test_duplicate_inbound_event_is_recorded_once(tmp_path):
         "google_drive_file_id",
         "google_drive_web_view_link",
         "delivery_status",
+        "is_group",
+        "mentioned_bot",
+        "paired_text",
     }
     assert payload["message_type"] == "text"
     assert payload["google_drive_file_id"] is None

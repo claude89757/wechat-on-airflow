@@ -5,12 +5,19 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Protocol
 
 from wechat_bridge.adb import AdbError, adb_ok
 from wechat_bridge.ledger import BridgeLedger, build_event_id, utc_now
+from wechat_bridge.matching import (
+    canonical_chat_name,
+    chat_is_allowlisted,
+    chat_is_group,
+    mentions_bot,
+    title_has_member_count,
+)
 from wechat_bridge.notifications import ChatNotification, parse_wechat_notifications
 from wechat_bridge.settings import BridgeSettings
 from wechat_bridge.video_export import export_video
@@ -27,6 +34,9 @@ class IncomingMessage:
     received_at: str
     fingerprint: str = ""
     outgoing: bool = False
+    is_group: bool = False
+    mentioned_bot: bool = False
+    paired_text: str = ""
 
 
 class ChatSurface(Protocol):
@@ -34,6 +44,7 @@ class ChatSurface(Protocol):
         self,
         allowlisted_chats: tuple[str, ...],
         self_display_names: tuple[str, ...],
+        group_prefixes: tuple[str, ...] = (),
     ) -> list[IncomingMessage]: ...
 
     def save_latest_video(self, chat_name: str) -> None: ...
@@ -51,6 +62,7 @@ class NotificationSurface:
         self,
         allowlisted_chats: tuple[str, ...],
         self_display_names: tuple[str, ...],
+        group_prefixes: tuple[str, ...] = (),
     ) -> list[IncomingMessage]:
         try:
             dumpsys = adb_ok(self.device_name, "shell", "dumpsys", "notification", timeout=8)
@@ -63,6 +75,7 @@ class NotificationSurface:
             dumpsys,
             allowlisted_chats=allowlisted_chats,
             self_display_names=self_display_names,
+            group_prefixes=group_prefixes,
         ):
             messages.append(_from_notification(item, fallback_received_at))
         return messages
@@ -83,6 +96,7 @@ def _from_notification(item: ChatNotification, received_at: str) -> IncomingMess
         text=item.text,
         received_at=posted,
         fingerprint=f"notification:{item.chat_name}:{item.sender}:{item.text}:{item.posted_at}",
+        is_group=item.is_group,
     )
 
 
@@ -99,15 +113,24 @@ class AppiumChatSurface:
         self,
         allowlisted_chats: tuple[str, ...],
         self_display_names: tuple[str, ...],
+        group_prefixes: tuple[str, ...] = (),
     ) -> list[IncomingMessage]:
         messages: list[IncomingMessage] = []
         received_at = utc_now()
-        for chat_name in allowlisted_chats:
+        for chat_name in self._target_chats(allowlisted_chats, group_prefixes):
             try:
                 opened = self.operator.is_contact_in_recent_chats(chat_name)
                 if not opened:
                     self.operator._search_and_open_chat(chat_name)
-                messages.extend(self._read_open_chat(chat_name, self_display_names, received_at))
+                messages.extend(
+                    self._read_open_chat(
+                        chat_name,
+                        self_display_names,
+                        received_at,
+                        allowlisted_chats,
+                        group_prefixes,
+                    )
+                )
                 self.operator.return_to_chats()
             except Exception as exc:
                 LOGGER.warning("chat sweep failed chat=%s error=%s", chat_name, type(exc).__name__)
@@ -117,18 +140,66 @@ class AppiumChatSurface:
                     pass
         return messages
 
+    def _target_chats(
+        self,
+        allowlisted_chats: tuple[str, ...],
+        group_prefixes: tuple[str, ...],
+    ) -> list[str]:
+        targets: list[str] = []
+        seen: set[str] = set()
+        for name in allowlisted_chats:
+            canonical = canonical_chat_name(name)
+            if canonical and canonical not in seen:
+                seen.add(canonical)
+                targets.append(canonical)
+        if not group_prefixes:
+            return targets
+        for name in self._recent_chat_names():
+            canonical = canonical_chat_name(name)
+            if (
+                canonical
+                and canonical not in seen
+                and chat_is_allowlisted(name, allowlisted_chats, group_prefixes)
+            ):
+                seen.add(canonical)
+                targets.append(canonical)
+        return targets
+
+    def _recent_chat_names(self) -> list[str]:
+        source = ""
+        try:
+            if not self.operator.is_at_main_page():
+                self.operator.return_to_chats()
+            source = self.operator.driver.page_source or ""
+        except Exception:
+            return []
+        return parse_recent_chat_names(source)
+
     def _read_open_chat(
         self,
         chat_name: str,
         self_display_names: tuple[str, ...],
         received_at: str,
+        allowlisted_chats: tuple[str, ...],
+        group_prefixes: tuple[str, ...],
     ) -> list[IncomingMessage]:
         source = ""
         try:
             source = self.operator.driver.page_source or ""
         except Exception:
             source = ""
-        parsed = parse_chat_page_source(source, chat_name=chat_name)
+        title = parse_open_chat_title(source, chat_name=chat_name)
+        is_group = chat_is_group(
+            chat_name,
+            group_prefixes=group_prefixes,
+            title=title,
+            allowlisted_chats=allowlisted_chats,
+        )
+        parsed = parse_chat_page_source(
+            source,
+            chat_name=chat_name,
+            is_group=is_group,
+        )
         if parsed:
             return [
                 item
@@ -147,6 +218,7 @@ class AppiumChatSurface:
                 text=ocr_text[:500],
                 received_at=received_at,
                 fingerprint=f"ocr:{chat_name}:{ocr_text[:80]}",
+                is_group=is_group,
             )
         ]
 
@@ -212,7 +284,55 @@ class AppiumChatSurface:
             LOGGER.warning("failed to close reader Appium session")
 
 
-def parse_chat_page_source(source: str, *, chat_name: str) -> list[IncomingMessage]:
+def parse_recent_chat_names(source: str) -> list[str]:
+    if not source.strip():
+        return []
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.fromstring(source)
+    except ET.ParseError:
+        return []
+    names: list[str] = []
+    seen: set[str] = set()
+    skip = {"微信", "通讯录", "发现", "我", "搜索"}
+    for node in root.iter():
+        text = (node.attrib.get("text") or node.attrib.get("content-desc") or "").strip()
+        if not text or text in skip or len(text) > 64:
+            continue
+        canonical = canonical_chat_name(text)
+        if canonical and canonical not in seen:
+            seen.add(canonical)
+            names.append(text)
+    return names
+
+
+def parse_open_chat_title(source: str, *, chat_name: str) -> str:
+    if not source.strip():
+        return chat_name
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.fromstring(source)
+    except ET.ParseError:
+        return chat_name
+    canonical = canonical_chat_name(chat_name)
+    for node in root.iter():
+        text = (node.attrib.get("text") or node.attrib.get("content-desc") or "").strip()
+        if not text:
+            continue
+        if canonical_chat_name(text) == canonical or title_has_member_count(text):
+            if canonical_chat_name(text) == canonical or text.startswith(canonical):
+                return text
+    return chat_name
+
+
+def parse_chat_page_source(
+    source: str,
+    *,
+    chat_name: str,
+    is_group: bool = False,
+) -> list[IncomingMessage]:
     if not source.strip():
         return []
     import xml.etree.ElementTree as ET
@@ -232,27 +352,41 @@ def parse_chat_page_source(source: str, *, chat_name: str) -> list[IncomingMessa
             break
     messages: list[IncomingMessage] = []
     received_at = utc_now()
+    pending_sender = chat_name
+    skip = {chat_name, canonical_chat_name(chat_name), "微信", "通讯录", "发现", "我"}
     for node in root.iter():
         text = (node.attrib.get("text") or node.attrib.get("content-desc") or "").strip()
-        if not text or text in {chat_name, "微信", "通讯录", "发现", "我"}:
+        if not text or text in skip or title_has_member_count(text):
             continue
         bounds = node.attrib.get("bounds") or ""
         outgoing = False
+        left = 0
         try:
             left = int(bounds.split("[")[1].split(",")[0])
             outgoing = left > width * 0.55
         except (IndexError, ValueError):
             outgoing = False
+        if (
+            is_group
+            and not outgoing
+            and left < width * 0.28
+            and len(text) <= 32
+            and "视频" not in text
+        ):
+            pending_sender = text
+            continue
+        sender = pending_sender if is_group else chat_name
         message_type = "video" if "视频" in text else "text"
         messages.append(
             IncomingMessage(
                 chat_name=chat_name,
-                sender=chat_name,
+                sender=sender,
                 message_type=message_type,
                 text=text,
                 received_at=received_at,
                 fingerprint=f"ui:{bounds}:{text}",
                 outgoing=outgoing,
+                is_group=is_group,
             )
         )
     return messages[-8:]
@@ -266,6 +400,7 @@ class InboundReader:
         *,
         notification_surface: ChatSurface | None = None,
         chat_surface_factory: Callable[[], ChatSurface] | None = None,
+        clock: Callable[[], datetime] | None = None,
     ):
         self.settings = settings
         self.ledger = ledger
@@ -273,76 +408,188 @@ class InboundReader:
             settings.device_name
         )
         self.chat_surface_factory = chat_surface_factory
+        self.clock = clock or (lambda: datetime.now(UTC))
 
     def sweep(self, *, deadline: float) -> list[str]:
         recorded: list[str] = []
         messages = self.notification_surface.collect(
             self.settings.allowlisted_chats,
             self.settings.self_display_names,
+            self.settings.group_prefixes,
         )
-        needs_ui = any(item.message_type == "video" for item in messages)
-        if (not messages or needs_ui) and self.chat_surface_factory and time.monotonic() < deadline:
-            surface = self.chat_surface_factory()
-            try:
+        surface: ChatSurface | None = None
+        try:
+            needs_ui = (not messages) or any(
+                item.message_type == "video" and not item.is_group for item in messages
+            )
+            if needs_ui and self.chat_surface_factory and time.monotonic() < deadline:
+                surface = self.chat_surface_factory()
                 ui_messages = surface.collect(
                     self.settings.allowlisted_chats,
                     self.settings.self_display_names,
+                    self.settings.group_prefixes,
                 )
                 messages = _merge_messages(messages, ui_messages)
-                recorded.extend(self._persist(messages, surface=surface, deadline=deadline))
-            finally:
+            recorded.extend(self._persist(messages))
+            self.pair_group_videos()
+            self.expire_unpaired_group_videos()
+            pending_video = self.ledger.due_inbound(("pending_export",), limit=1)
+            if pending_video and self.chat_surface_factory and time.monotonic() < deadline:
+                if surface is None:
+                    surface = self.chat_surface_factory()
+                self.export_pending(surface, deadline=deadline)
+        finally:
+            if surface is not None:
                 surface.close()
-            return recorded
-        recorded.extend(self._persist(messages, surface=None, deadline=deadline))
         return recorded
 
-    def _persist(
-        self,
-        messages: list[IncomingMessage],
-        *,
-        surface: ChatSurface | None,
-        deadline: float,
-    ) -> list[str]:
+    def _persist(self, messages: list[IncomingMessage]) -> list[str]:
         recorded: list[str] = []
         for item in messages:
-            if item.outgoing:
-                continue
-            if item.sender in self.settings.self_display_names:
-                continue
-            if item.chat_name not in self.settings.allowlisted_chats:
+            prepared = self._prepare_inbound(item)
+            if prepared is None:
                 continue
             event_id = build_event_id(
-                chat_name=item.chat_name,
-                sender=item.sender,
-                message_type=item.message_type,
-                text=item.text,
-                received_at=item.fingerprint or item.received_at,
-                fingerprint=item.fingerprint,
+                chat_name=prepared.chat_name,
+                sender=prepared.sender,
+                message_type=prepared.message_type,
+                text=prepared.text,
+                received_at=prepared.fingerprint or prepared.received_at,
+                fingerprint=prepared.fingerprint,
             )
-            status = "pending_export" if item.message_type == "video" else "pending_webhook"
-            outcome, row = self.ledger.record_inbound(
+            status = self._initial_status(prepared)
+            outcome, _row = self.ledger.record_inbound(
                 {
                     "event_id": event_id,
-                    "chat_name": item.chat_name,
-                    "sender": item.sender,
-                    "message_type": item.message_type,
-                    "text": item.text,
-                    "received_at": item.received_at,
+                    "chat_name": prepared.chat_name,
+                    "sender": prepared.sender,
+                    "message_type": prepared.message_type,
+                    "text": prepared.text,
+                    "received_at": prepared.received_at,
                     "delivery_status": status,
-                    "fingerprint": item.fingerprint,
+                    "fingerprint": prepared.fingerprint,
+                    "is_group": prepared.is_group,
+                    "mentioned_bot": prepared.mentioned_bot,
+                    "paired_text": prepared.paired_text or None,
                 }
             )
             if outcome == "duplicate":
                 continue
             recorded.append(event_id)
             LOGGER.info(
-                "recorded inbound event type=%s chat=%s",
-                item.message_type,
-                item.chat_name,
+                "recorded inbound event type=%s chat=%s group=%s",
+                prepared.message_type,
+                prepared.chat_name,
+                prepared.is_group,
             )
-            if item.message_type == "video" and surface is not None and time.monotonic() < deadline:
-                self._export_video(row, surface)
         return recorded
+
+    def _prepare_inbound(self, item: IncomingMessage) -> IncomingMessage | None:
+        if item.outgoing:
+            return None
+        if item.sender in self.settings.self_display_names:
+            return None
+        if item.chat_name in self.settings.self_display_names:
+            return None
+        if not chat_is_allowlisted(
+            item.chat_name,
+            self.settings.allowlisted_chats,
+            self.settings.group_prefixes,
+        ):
+            return None
+        is_group = item.is_group or chat_is_group(
+            item.chat_name,
+            group_prefixes=self.settings.group_prefixes,
+            allowlisted_chats=self.settings.allowlisted_chats,
+        )
+        mentioned = mentions_bot(item.text, self.settings.mention_names)
+        if is_group and item.message_type == "text" and not mentioned:
+            return None
+        return replace(item, is_group=is_group, mentioned_bot=mentioned)
+
+    def _initial_status(self, item: IncomingMessage) -> str:
+        if item.message_type != "video":
+            return "pending_webhook"
+        if item.is_group:
+            return "pending_pair"
+        return "pending_export"
+
+    def pair_group_videos(self) -> list[str]:
+        paired: list[str] = []
+        window = self.settings.group_video_pair_window_seconds
+        now = self.clock()
+        pending_videos = self.ledger.due_inbound(("pending_pair",), limit=50)
+        for video in pending_videos:
+            mention = self._matching_mention(video, window_seconds=window, now=now)
+            if mention is None:
+                continue
+            self.ledger.update_inbound(
+                video["event_id"],
+                delivery_status="pending_export",
+                paired_text=mention.get("text") or "",
+                paired_event_id=mention["event_id"],
+                mentioned_bot=1,
+                last_error=None,
+            )
+            self.ledger.update_inbound(
+                mention["event_id"],
+                paired_event_id=video["event_id"],
+            )
+            paired.append(video["event_id"])
+            LOGGER.info(
+                "paired group video chat=%s sender=%s",
+                video["chat_name"],
+                video["sender"],
+            )
+        return paired
+
+    def expire_unpaired_group_videos(self) -> list[str]:
+        expired: list[str] = []
+        window = self.settings.group_video_pair_window_seconds
+        now = self.clock()
+        for video in self.ledger.due_inbound(("pending_pair",), limit=50):
+            created = _parse_timestamp(video.get("created_at") or "")
+            if created is None:
+                continue
+            age = (now - created).total_seconds()
+            if age < window:
+                continue
+            self.ledger.update_inbound(
+                video["event_id"],
+                delivery_status="ignored",
+                last_error="unpaired_group_video",
+            )
+            expired.append(video["event_id"])
+            LOGGER.info(
+                "ignored unpaired group video chat=%s sender=%s",
+                video["chat_name"],
+                video["sender"],
+            )
+        return expired
+
+    def _matching_mention(
+        self,
+        video: dict,
+        *,
+        window_seconds: int,
+        now: datetime,
+    ) -> dict | None:
+        video_created = _parse_timestamp(video.get("created_at") or "") or now
+        candidates = self.ledger.unpaired_group_mentions(
+            chat_name=video["chat_name"],
+            sender=video["sender"],
+        )
+        best: dict | None = None
+        best_delta: float | None = None
+        for mention in candidates:
+            mention_created = _parse_timestamp(mention.get("created_at") or "") or now
+            delta = abs((mention_created - video_created).total_seconds())
+            if delta > window_seconds:
+                continue
+            if best_delta is None or delta < best_delta:
+                best = mention
+                best_delta = delta
+        return best
 
     def export_pending(self, surface: ChatSurface, *, deadline: float) -> None:
         for row in self.ledger.due_inbound(("pending_export",), limit=3):
@@ -394,6 +641,24 @@ def _merge_messages(
         seen.add(key)
         merged.append(item)
     return merged
+
+
+def _parse_timestamp(value: str) -> datetime | None:
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        stamp = int(raw)
+        if stamp > 10**12:
+            stamp = stamp / 1000
+        return datetime.fromtimestamp(stamp, UTC)
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def minute_stamp(value: str | None = None) -> str:

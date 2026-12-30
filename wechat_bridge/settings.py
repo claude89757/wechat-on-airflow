@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from wechat_bridge.matching import default_mention_names
+
 
 def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
@@ -63,7 +65,10 @@ class BridgeSettings:
     device_name: str
     appium_url: str
     allowlisted_chats: tuple[str, ...]
+    group_prefixes: tuple[str, ...]
     self_display_names: tuple[str, ...]
+    mention_names: tuple[str, ...]
+    group_video_pair_window_seconds: int
     ledger_path: Path
     media_dir: Path
     lock_dir: Path
@@ -83,6 +88,10 @@ class BridgeSettings:
     bind_host: str
     bind_port: int
     http_timeout_seconds: float
+
+    @property
+    def chats_configured(self) -> bool:
+        return bool(self.allowlisted_chats or self.group_prefixes)
 
     @property
     def drive_configured(self) -> bool:
@@ -112,11 +121,21 @@ def load_settings() -> BridgeSettings:
     media = Path(_env("WECHAT_BRIDGE_MEDIA_DIR", "/var/lib/wechat-bridge/media"))
     video_paths = _csv("WECHAT_VIDEO_MEDIA_PATHS") or DEFAULT_VIDEO_PATHS
     sender = _env("WECHAT_SEND_API_URL", "http://127.0.0.1:7001/v1/wechat/send")
+    self_display_names = _csv("WECHAT_BRIDGE_SELF_NAMES")
+    mention_names = _csv("WECHAT_BRIDGE_MENTION_NAMES") or default_mention_names(self_display_names)
     return BridgeSettings(
         device_name=_env("WECHAT_ALLOWED_DEVICE_NAME") or _env("WECHAT_BRIDGE_DEVICE_NAME"),
         appium_url=_env("WECHAT_APPIUM_URL", "http://127.0.0.1:6002"),
         allowlisted_chats=_csv("WECHAT_BRIDGE_ALLOWLIST"),
-        self_display_names=_csv("WECHAT_BRIDGE_SELF_NAMES"),
+        group_prefixes=_csv("WECHAT_BRIDGE_GROUP_PREFIXES"),
+        self_display_names=self_display_names,
+        mention_names=mention_names,
+        group_video_pair_window_seconds=_env_int(
+            "WECHAT_BRIDGE_GROUP_VIDEO_PAIR_WINDOW_SECONDS",
+            180,
+            minimum=15,
+            maximum=3600,
+        ),
         ledger_path=ledger,
         media_dir=media,
         lock_dir=lock_directory(),

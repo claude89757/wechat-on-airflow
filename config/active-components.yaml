@@ -1247,6 +1247,9 @@ active_services:
       - wechat_bridge/runtime.py
       - wechat_bridge/reader.py
       - wechat_bridge/ledger.py
+      - wechat_bridge/matching.py
+      - wechat_bridge/notifications.py
+      - wechat_bridge/settings.py
       - wechat_bridge/replies.py
       - wechat_bridge/drive.py
       - wechat_bridge/http.py
@@ -1264,6 +1267,8 @@ active_services:
       - tennis_court_alerts_keep_phone_priority
       - shared_device_flock_with_sender
       - inbound_events_are_deduplicated
+      - group_chats_require_bot_mention
+      - unpaired_group_videos_are_not_uploaded
       - unknown_reply_outcomes_are_not_replayed
       - generic_replies_do_not_use_wechat_enqueue
       - existing_sender_send_contract_unchanged

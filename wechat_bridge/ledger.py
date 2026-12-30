@@ -13,12 +13,14 @@ from pathlib import Path
 from typing import Any
 
 INBOUND_STATUSES = {
+    "pending_pair",
     "pending_export",
     "pending_upload",
     "pending_webhook",
     "delivering",
     "delivered",
     "failed",
+    "ignored",
 }
 REPLY_STATUSES = {
     "queued",
@@ -52,6 +54,16 @@ def build_event_id(
     return hashlib.sha256(material.encode()).hexdigest()
 
 
+def _row_value(row: dict[str, Any], key: str, default: Any = None) -> Any:
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        value = row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return default if value is None else value
+
+
 def event_payload(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "event_id": row["event_id"],
@@ -64,6 +76,9 @@ def event_payload(row: dict[str, Any]) -> dict[str, Any]:
         "google_drive_file_id": row["google_drive_file_id"],
         "google_drive_web_view_link": row["google_drive_web_view_link"],
         "delivery_status": row["delivery_status"],
+        "is_group": bool(_row_value(row, "is_group")),
+        "mentioned_bot": bool(_row_value(row, "mentioned_bot")),
+        "paired_text": _row_value(row, "paired_text"),
     }
 
 
@@ -92,7 +107,11 @@ class BridgeLedger:
                     next_attempt_at TEXT,
                     last_error TEXT,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    is_group INTEGER NOT NULL DEFAULT 0,
+                    mentioned_bot INTEGER NOT NULL DEFAULT 0,
+                    paired_text TEXT,
+                    paired_event_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS inbound_events_status_idx
                     ON inbound_events(delivery_status, next_attempt_at, created_at);
@@ -114,7 +133,20 @@ class BridgeLedger:
                     ON replies(status, next_attempt_at, created_at);
                 """
             )
+            self._ensure_inbound_columns(database)
         os.chmod(self.path, 0o600)
+
+    def _ensure_inbound_columns(self, database: sqlite3.Connection) -> None:
+        existing = {row[1] for row in database.execute("PRAGMA table_info(inbound_events)")}
+        additions = {
+            "is_group": "INTEGER NOT NULL DEFAULT 0",
+            "mentioned_bot": "INTEGER NOT NULL DEFAULT 0",
+            "paired_text": "TEXT",
+            "paired_event_id": "TEXT",
+        }
+        for name, declaration in additions.items():
+            if name not in existing:
+                database.execute(f"ALTER TABLE inbound_events ADD COLUMN {name} {declaration}")
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -155,8 +187,9 @@ class BridgeLedger:
                     INSERT INTO inbound_events(
                         event_id, chat_name, sender, message_type, text, received_at,
                         local_file_path, google_drive_file_id, google_drive_web_view_link,
-                        delivery_status, fingerprint, created_at, updated_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        delivery_status, fingerprint, created_at, updated_at,
+                        is_group, mentioned_bot, paired_text, paired_event_id
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         event_id,
@@ -172,6 +205,10 @@ class BridgeLedger:
                         event.get("fingerprint") or "",
                         now,
                         now,
+                        1 if event.get("is_group") else 0,
+                        1 if event.get("mentioned_bot") else 0,
+                        event.get("paired_text"),
+                        event.get("paired_event_id"),
                     ),
                 )
                 row = database.execute(
@@ -191,6 +228,43 @@ class BridgeLedger:
                 (event_id,),
             ).fetchone()
         return dict(row) if row else None
+
+    def inbound_for_pair(
+        self,
+        *,
+        chat_name: str,
+        sender: str,
+        message_type: str,
+        statuses: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        placeholders = ",".join("?" for _ in statuses)
+        with self.connection() as database:
+            rows = database.execute(
+                f"""
+                SELECT * FROM inbound_events
+                WHERE chat_name=? AND sender=? AND message_type=?
+                  AND is_group=1
+                  AND delivery_status IN ({placeholders})
+                ORDER BY created_at
+                """,
+                (chat_name, sender, message_type, *statuses),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def unpaired_group_mentions(self, *, chat_name: str, sender: str) -> list[dict[str, Any]]:
+        with self.connection() as database:
+            rows = database.execute(
+                """
+                SELECT * FROM inbound_events
+                WHERE chat_name=? AND sender=? AND is_group=1
+                  AND message_type='text' AND mentioned_bot=1
+                  AND (paired_event_id IS NULL OR paired_event_id='')
+                  AND delivery_status NOT IN ('ignored', 'failed')
+                ORDER BY created_at
+                """,
+                (chat_name, sender),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def due_inbound(self, statuses: tuple[str, ...], *, limit: int = 10) -> list[dict[str, Any]]:
         placeholders = ",".join("?" for _ in statuses)
@@ -223,6 +297,9 @@ class BridgeLedger:
             "attempt_count",
             "next_attempt_at",
             "last_error",
+            "mentioned_bot",
+            "paired_text",
+            "paired_event_id",
         }
         unknown = set(fields) - allowed
         if unknown:

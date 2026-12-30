@@ -101,6 +101,7 @@ def healthz():
         "service": APP_NAME,
         "ledger": runtime.ledger.ready(),
         "allowlisted_chats": len(settings.allowlisted_chats),
+        "group_prefixes": len(settings.group_prefixes),
         "webhook_configured": settings.webhook_configured,
         "drive_configured": settings.drive_configured,
     }
