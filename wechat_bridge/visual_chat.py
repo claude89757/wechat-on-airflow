@@ -490,6 +490,152 @@ def find_ocr_label_in_word_lines(
     return None
 
 
+def _ordered_ocr_labels(labels: Sequence[str]) -> list[str]:
+    return sorted(
+        (label for label in labels if compact_ocr_text(label)),
+        key=lambda label: len(compact_ocr_text(label)),
+        reverse=True,
+    )
+
+
+def _compact_span_to_original(text: str, start: int, end: int) -> tuple[int, int]:
+    compact_index = 0
+    original_start: int | None = None
+    original_end = len(text)
+    for index, character in enumerate(text):
+        if character.isspace():
+            continue
+        if compact_index == start and original_start is None:
+            original_start = index
+        compact_index += 1
+        if compact_index == end:
+            original_end = index + 1
+            break
+    if original_start is None:
+        original_start = 0
+    return original_start, max(original_end, original_start + 1)
+
+
+def slice_ocr_box_for_span(
+    box: OcrBox,
+    *,
+    start: int,
+    end: int,
+    text: str,
+    basis: str | None = None,
+) -> OcrBox:
+    source = box.text if basis is None else basis
+    length = max(len(source), 1)
+    clamped_start = min(max(start, 0), length)
+    clamped_end = min(max(end, clamped_start + 1), length)
+    width = max(box.right - box.left, 1)
+    left = box.left + round((clamped_start / length) * width)
+    right = box.left + round((clamped_end / length) * width)
+    if right <= left:
+        right = min(box.right, left + 1)
+        left = max(box.left, right - 1)
+    return OcrBox(
+        text=text,
+        left=left,
+        top=box.top,
+        right=max(right, left + 1),
+        bottom=box.bottom,
+    )
+
+
+def slice_ocr_box_for_label(box: OcrBox, label: str) -> OcrBox | None:
+    compact_label = compact_ocr_text(label)
+    compact_text = compact_ocr_text(box.text)
+    if not compact_label or compact_label not in compact_text:
+        return None
+    if compact_label == compact_text:
+        return OcrBox(
+            text=label,
+            left=box.left,
+            top=box.top,
+            right=box.right,
+            bottom=box.bottom,
+        )
+    start = compact_text.find(compact_label)
+    original_start, original_end = _compact_span_to_original(
+        box.text,
+        start,
+        start + len(compact_label),
+    )
+    return slice_ocr_box_for_span(
+        box,
+        start=original_start,
+        end=original_end,
+        text=label,
+        basis=box.text,
+    )
+
+
+def locate_ocr_label_in_words(words: Sequence[OcrBox], label: str) -> OcrBox | None:
+    compact_label = compact_ocr_text(label)
+    if not compact_label:
+        return None
+    pieces: list[tuple[OcrBox, str]] = []
+    for word in words:
+        compact_word = compact_ocr_text(word.text)
+        if compact_word:
+            pieces.append((word, compact_word))
+    joined = "".join(compact_word for _word, compact_word in pieces)
+    start = joined.find(compact_label)
+    if start < 0:
+        return None
+    end = start + len(compact_label)
+    matched: list[OcrBox] = []
+    cursor = 0
+    for word, compact_word in pieces:
+        word_start = cursor
+        word_end = cursor + len(compact_word)
+        cursor = word_end
+        overlap_start = max(start, word_start)
+        overlap_end = min(end, word_end)
+        if overlap_end <= overlap_start:
+            continue
+        if overlap_start == word_start and overlap_end == word_end:
+            matched.append(word)
+            continue
+        local_start, local_end = _compact_span_to_original(
+            word.text,
+            overlap_start - word_start,
+            overlap_end - word_start,
+        )
+        matched.append(
+            slice_ocr_box_for_span(
+                word,
+                start=local_start,
+                end=local_end,
+                text=label,
+                basis=word.text,
+            )
+        )
+    if not matched:
+        return None
+    union = _union_ocr_boxes(matched, text=label)
+    return union
+
+
+def find_ocr_label_from_tsv(
+    tsv: str,
+    labels: Sequence[str] = SAVE_VIDEO_LABELS,
+    *,
+    origin_x: int = 0,
+    origin_y: int = 0,
+) -> OcrBox | None:
+    ordered_labels = _ordered_ocr_labels(labels)
+    word_lines = parse_tesseract_word_lines(tsv, origin_x=origin_x, origin_y=origin_y)
+    for label in ordered_labels:
+        for words in word_lines:
+            found = locate_ocr_label_in_words(words, label)
+            if found is not None:
+                return found
+    lines = parse_tesseract_tsv(tsv, origin_x=origin_x, origin_y=origin_y)
+    return find_ocr_label(lines, labels)
+
+
 def run_tesseract_tsv(
     image_path: Path,
     *,
@@ -1425,6 +1571,7 @@ def find_ocr_label(
         if not compact_label:
             continue
         for line in lines:
-            if compact_label in compact_ocr_text(line.text):
-                return line
+            found = slice_ocr_box_for_label(line, label)
+            if found is not None:
+                return found
     return None
