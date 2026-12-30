@@ -191,7 +191,8 @@ and reply ledgers, Google Drive video relay, and authenticated
 video; `Zacks*` groups relay `@Zacks` mentions and pair nearby videos from the
 same sender. It shares the Sender phone lock, yields to tennis-court
 alerts, and does not enqueue through the five-minute venue WeChat outbox. See
-ADR 0019 and `docs/runbooks/wechat-grok-bot-bridge.md`.
+ADR 0019, `docs/runbooks/wechat-grok-bot-bridge.md`, and
+`docs/wechat_bridge_architecture.md`.
 
 ## Cloudflare boundary
 

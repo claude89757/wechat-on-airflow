@@ -6,6 +6,7 @@ import ast
 import os
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -104,12 +105,14 @@ def test_installer_refuses_live_sender_directory():
 
 def test_standalone_requirements_keep_repo_python_312_contract():
     requirements = REQUIREMENTS.read_text(encoding="utf-8")
-    pyproject = PYPROJECT.read_text(encoding="utf-8")
+    pyproject_text = PYPROJECT.read_text(encoding="utf-8")
+    pyproject = tomllib.loads(pyproject_text)
     assert "cryptography==50.0.1" in requirements
     assert "fastapi==0.139.2" in requirements
     assert "Appium-Python-Client==5.3.1" in requirements
     assert "Pillow==13.0.0" in requirements
-    assert 'requires-python = ">=3.12,<3.13"' in pyproject
+    assert "Pillow==13.0.0" in pyproject["project"]["optional-dependencies"]["dev"]
+    assert 'requires-python = ">=3.12,<3.13"' in pyproject_text
     unit = UNIT.read_text(encoding="utf-8")
     assert "Environment=OMP_THREAD_LIMIT=1" in unit
 

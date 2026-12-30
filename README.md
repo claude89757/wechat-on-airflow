@@ -156,6 +156,7 @@ zacks-wechat-worker
 | 文档 | 说明 |
 | --- | --- |
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | 当前生产架构、数据流和故障边界 |
+| [docs/wechat_bridge_architecture.md](./docs/wechat_bridge_architecture.md) | 个人微信桥组件边界、数据流和回调路径 |
 | [AGENTS.md](./AGENTS.md) | 仓库操作与安全不变量 |
 | [config/host-core-contract.yaml](./config/host-core-contract.yaml) | 主机通知核心机器可读契约 |
 | [docs/adr/0012-airflow-host-notification-core.md](./docs/adr/0012-airflow-host-notification-core.md) | 架构决策与迁移原则 |
