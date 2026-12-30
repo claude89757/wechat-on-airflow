@@ -383,7 +383,10 @@ class AppiumChatSurface:
     def _latest_video_tap(self, size: dict[str, int]) -> tuple[int, int]:
         png = self._screenshot_png()
         if png:
-            bubbles, parsed_size = parse_visual_chat_bubbles(png)
+            bubbles, parsed_size = parse_visual_chat_bubbles(
+                png,
+                enable_bubble_fallback=False,
+            )
             video = latest_inbound_video_bubble(bubbles, screen_width=parsed_size[0])
             if video is not None:
                 return video.tap_point
@@ -968,17 +971,40 @@ class InboundReader:
         )
 
 
+def _message_text_key(item: IncomingMessage) -> tuple[str, str, str, str]:
+    return (item.chat_name, item.sender, item.message_type, item.text)
+
+
+def _is_visual_message(item: IncomingMessage) -> bool:
+    return item.fingerprint.startswith("ocr:") or item.fingerprint.startswith("ui:")
+
+
 def _merge_messages(
     first: list[IncomingMessage],
     second: list[IncomingMessage],
 ) -> list[IncomingMessage]:
     merged: list[IncomingMessage] = []
-    seen: set[tuple[str, str, str, str]] = set()
+    seen_notification_keys: set[tuple[str, str, str, str]] = set()
+    seen_visual_fingerprints: set[str] = set()
+    notification_keys: set[tuple[str, str, str, str]] = set()
+    visual_keys: set[tuple[str, str, str, str]] = set()
     for item in [*first, *second]:
-        key = (item.chat_name, item.sender, item.message_type, item.text)
-        if key in seen:
+        key = _message_text_key(item)
+        if _is_visual_message(item):
+            fingerprint = item.fingerprint
+            if fingerprint and fingerprint in seen_visual_fingerprints:
+                continue
+            if key in notification_keys:
+                continue
+            if fingerprint:
+                seen_visual_fingerprints.add(fingerprint)
+            visual_keys.add(key)
+            merged.append(item)
             continue
-        seen.add(key)
+        if key in seen_notification_keys or key in visual_keys:
+            continue
+        seen_notification_keys.add(key)
+        notification_keys.add(key)
         merged.append(item)
     return merged
 

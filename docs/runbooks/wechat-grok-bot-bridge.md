@@ -24,14 +24,20 @@ not change tennis-court availability alerts, `POST /v1/wechat/send`, or
    exposes an empty accessibility tree, the reader OCRs the chat viewport with
    `OMP_THREAD_LIMIT=1`, keeps left-side bubbles as separate events, and treats
    a message as video only from a duration badge, `[视频]`, or a left-side media
-   thumbnail. Outgoing WeChat bubbles keep their light-green fill, so a wrapped
-   line whose OCR box sits on the left half of the screen is still classified
-   as the bot's own message. Fragments of a reply sent in the last 10 minutes
-   are also dropped as self-echoes. Chat screenshots are read only after the
-   top navigation header matches the requested chat name. Already pending video
-   exports run at the start of the next phone sweep so chat OCR cannot exhaust
-   the lock budget first. Failed video exports stay `pending_export` with a
-   30/60/120/300s backoff so a stuck save cannot retry every poll interval.
+   thumbnail. Isolated incoming white text bubbles that full-viewport OCR misses
+   are detected from pixels and re-read one bubble at a time, with at most four
+   uncached fallback OCR calls per sweep and a small in-memory crop cache.
+   Video tapping skips that fallback so the save path stays fast. Distinct
+   visual bubbles stay separate even when their text is identical; notification
+   and visual copies of the same message are still merged. Outgoing WeChat
+   bubbles keep their light-green fill, so a wrapped line whose OCR box sits on
+   the left half of the screen is still classified as the bot's own message.
+   Fragments of a reply sent in the last 10 minutes are also dropped as
+   self-echoes. Chat screenshots are read only after the top navigation header
+   matches the requested chat name. Already pending video exports run at the
+   start of the next phone sweep so chat OCR cannot exhaust the lock budget
+   first. Failed video exports stay `pending_export` with a 30/60/120/300s
+   backoff so a stuck save cannot retry every poll interval.
 6. Accepts authenticated generic text replies and sends them through the
    existing Sender with caller-supplied idempotency keys.
 

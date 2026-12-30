@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import logging
 import os
 import re
 import subprocess
 import tempfile
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,7 +59,20 @@ OUTGOING_GREEN_FRACTION = 0.15
 OUTGOING_GREEN_PAD = 8
 OUTGOING_GREEN_SAMPLE_STEP = 2
 OUTGOING_GREEN_MIN_SAMPLES = 8
+WHITE_BUBBLE_SCAN_X_RATIO = 0.167
+WHITE_BUBBLE_MIN_HEIGHT_RATIO = 0.055
+WHITE_BUBBLE_CHANNEL_MIN = 240
+WHITE_BUBBLE_DARK_CHANNEL_MAX = 90
+WHITE_BUBBLE_MIN_DARK_PIXELS = 8
+WHITE_BUBBLE_WHITE_FRACTION = 0.55
+WHITE_BUBBLE_GREEN_FRACTION = 0.12
+WHITE_BUBBLE_SAMPLE_STEP = 2
+WHITE_BUBBLE_OCR_BORDER = 8
+WHITE_BUBBLE_FALLBACK_MAX = 4
+WHITE_BUBBLE_OCR_CACHE_SIZE = 64
+WHITE_BUBBLE_OVERLAP_RATIO = 0.25
 NON_CHAT_MARKERS = ("订场列表", "查找场馆列表")
+_WHITE_BUBBLE_OCR_CACHE: OrderedDict[str, str] = OrderedDict()
 _CJK_PATTERN = re.compile(r"[\u4e00-\u9fff]")
 _OCR_TOKEN_PATTERN = re.compile(r"\S+")
 _OCR_NOISE_SYMBOLS = frozenset("|°+=＝·•")
@@ -1026,18 +1041,330 @@ def media_regions_from_png(png: bytes) -> list[MediaRegion]:
     return detect_left_media_regions(pixels, width=width, height=height)
 
 
+def reset_white_bubble_ocr_cache() -> None:
+    _WHITE_BUBBLE_OCR_CACHE.clear()
+
+
+def _is_near_white_pixel(pixel: tuple[int, int, int]) -> bool:
+    red, green, blue = pixel
+    return (
+        red >= WHITE_BUBBLE_CHANNEL_MIN
+        and green >= WHITE_BUBBLE_CHANNEL_MIN
+        and blue >= WHITE_BUBBLE_CHANNEL_MIN
+    )
+
+
+def _is_dark_text_pixel(pixel: tuple[int, int, int]) -> bool:
+    red, green, blue = pixel
+    return (
+        red <= WHITE_BUBBLE_DARK_CHANNEL_MAX
+        and green <= WHITE_BUBBLE_DARK_CHANNEL_MAX
+        and blue <= WHITE_BUBBLE_DARK_CHANNEL_MAX
+    )
+
+
+def _pixel_at(
+    pixels: Sequence[tuple[int, int, int]],
+    width: int,
+    height: int,
+    x: int,
+    y: int,
+) -> tuple[int, int, int]:
+    clamped_x = min(max(x, 0), width - 1)
+    clamped_y = min(max(y, 0), height - 1)
+    return pixels[clamped_y * width + clamped_x]
+
+
+def _trace_white_edge(
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+    start_x: int,
+    y: int,
+    step: int,
+    limit: int,
+) -> int:
+    x = start_x
+    last_white = start_x
+    while True:
+        next_x = x + step
+        if step < 0 and next_x < limit:
+            break
+        if step > 0 and next_x > limit:
+            break
+        if not _is_near_white_pixel(_pixel_at(pixels, width, height, next_x, y)):
+            break
+        last_white = next_x
+        x = next_x
+    return last_white
+
+
+def _white_run_padding_rows(top: int, bottom: int) -> tuple[int, ...]:
+    height = max(bottom - top, 1)
+    inset = min(max(height // 10, 2), max(height // 3, 2))
+    mid = top + height // 2
+    rows = (min(top + inset, bottom - 1), mid, max(bottom - 1 - inset, top))
+    unique: list[int] = []
+    for row in rows:
+        if row not in unique:
+            unique.append(row)
+    return tuple(unique)
+
+
+def _region_white_stats(
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+    bounds: tuple[int, int, int, int],
+) -> tuple[float, float, int]:
+    left, top, right, bottom = bounds
+    white = 0
+    green = 0
+    dark = 0
+    sampled = 0
+    for y in range(max(top, 0), min(bottom, height), WHITE_BUBBLE_SAMPLE_STEP):
+        for x in range(max(left, 0), min(right, width), WHITE_BUBBLE_SAMPLE_STEP):
+            pixel = _pixel_at(pixels, width, height, x, y)
+            sampled += 1
+            if _is_near_white_pixel(pixel):
+                white += 1
+            if is_wechat_outgoing_green(pixel):
+                green += 1
+            if _is_dark_text_pixel(pixel):
+                dark += 1
+    if sampled <= 0:
+        return 0.0, 0.0, 0
+    return white / sampled, green / sampled, dark
+
+
+def detect_left_white_text_bubbles(
+    image: Any,
+    *,
+    media_regions: Sequence[MediaRegion] = (),
+) -> list[tuple[int, int, int, int]]:
+    sample_source = _image_sample_source(image)
+    if sample_source is None:
+        return []
+    pixels, width, height = sample_source
+    view = chat_viewport_bounds(width, height)
+    scan_x = min(max(round(width * WHITE_BUBBLE_SCAN_X_RATIO), 0), width - 1)
+    min_height = max(round(width * WHITE_BUBBLE_MIN_HEIGHT_RATIO), 1)
+    left_limit = max(view[0], avatar_strip_right(width))
+    right_limit = min(view[2] - 1, width - 1)
+    regions: list[tuple[int, int, int, int]] = []
+    y = view[1]
+    view_bottom = min(view[3], height)
+    while y < view_bottom:
+        if not _is_near_white_pixel(_pixel_at(pixels, width, height, scan_x, y)):
+            y += 1
+            continue
+        top = y
+        y += 1
+        while y < view_bottom and _is_near_white_pixel(_pixel_at(pixels, width, height, scan_x, y)):
+            y += 1
+        bottom = y
+        if bottom - top < min_height:
+            continue
+        left = scan_x
+        right = scan_x
+        for row in _white_run_padding_rows(top, bottom):
+            left = min(
+                left,
+                _trace_white_edge(
+                    pixels,
+                    width=width,
+                    height=height,
+                    start_x=scan_x,
+                    y=row,
+                    step=-1,
+                    limit=left_limit,
+                ),
+            )
+            right = max(
+                right,
+                _trace_white_edge(
+                    pixels,
+                    width=width,
+                    height=height,
+                    start_x=scan_x,
+                    y=row,
+                    step=1,
+                    limit=right_limit,
+                ),
+            )
+        bounds = (left, top, right + 1, bottom)
+        if bounds[2] - bounds[0] < min_height or bounds[3] - bounds[1] < min_height:
+            continue
+        white_fraction, green_fraction, dark_pixels = _region_white_stats(
+            pixels,
+            width=width,
+            height=height,
+            bounds=bounds,
+        )
+        if white_fraction < WHITE_BUBBLE_WHITE_FRACTION:
+            continue
+        if green_fraction >= WHITE_BUBBLE_GREEN_FRACTION:
+            continue
+        if dark_pixels < WHITE_BUBBLE_MIN_DARK_PIXELS:
+            continue
+        if any(
+            _overlap_ratio(bounds, (region.left, region.top, region.right, region.bottom)) > 0.15
+            for region in media_regions
+        ):
+            continue
+        regions.append(bounds)
+    regions.sort(key=lambda item: (item[1], item[0]))
+    return regions
+
+
+def _crop_white_bubble_image(image: Any, bounds: tuple[int, int, int, int]) -> Any | None:
+    try:
+        from PIL import Image
+    except ImportError:
+        LOGGER.warning("Pillow is required for visual WeChat chat parsing")
+        return None
+    left, top, right, bottom = bounds
+    cropped = image.crop((left, top, right, bottom))
+    if cropped.width <= 0 or cropped.height <= 0:
+        return None
+    border = WHITE_BUBBLE_OCR_BORDER
+    padded = Image.new(
+        "RGB",
+        (cropped.width + border * 2, cropped.height + border * 2),
+        (255, 255, 255),
+    )
+    padded.paste(cropped, (border, border))
+    return padded
+
+
+def _white_bubble_cache_key(cropped: Any) -> str:
+    return hashlib.sha256(cropped.tobytes()).hexdigest()
+
+
+def _cache_white_bubble_ocr(key: str, text: str) -> None:
+    _WHITE_BUBBLE_OCR_CACHE[key] = text
+    _WHITE_BUBBLE_OCR_CACHE.move_to_end(key)
+    while len(_WHITE_BUBBLE_OCR_CACHE) > WHITE_BUBBLE_OCR_CACHE_SIZE:
+        _WHITE_BUBBLE_OCR_CACHE.popitem(last=False)
+
+
+def _cached_white_bubble_ocr(key: str) -> str | None:
+    if key not in _WHITE_BUBBLE_OCR_CACHE:
+        return None
+    _WHITE_BUBBLE_OCR_CACHE.move_to_end(key)
+    return _WHITE_BUBBLE_OCR_CACHE[key]
+
+
+def _ocr_padded_white_bubble(
+    cropped: Any,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        image_path = Path(tmp) / "bubble.png"
+        cropped.save(image_path)
+        tsv = run_tesseract_tsv(image_path, runner=runner, psm="6")
+    lines = parse_tesseract_tsv(tsv)
+    text = " ".join(item.text.strip() for item in lines if item.text.strip()).strip()
+    if not text or text in SKIP_TEXTS or is_garbled_ocr_text(text) or is_time_divider(text):
+        return ""
+    return text
+
+
+def _bubble_overlaps_bounds(bubble: ChatBubble, bounds: tuple[int, int, int, int]) -> bool:
+    return (
+        _overlap_ratio((bubble.left, bubble.top, bubble.right, bubble.bottom), bounds)
+        > WHITE_BUBBLE_OVERLAP_RATIO
+        or _overlap_ratio(bounds, (bubble.left, bubble.top, bubble.right, bubble.bottom))
+        > WHITE_BUBBLE_OVERLAP_RATIO
+    )
+
+
+def _has_usable_left_text_bubble(
+    bubbles: Sequence[ChatBubble],
+    bounds: tuple[int, int, int, int],
+) -> bool:
+    return any(
+        bubble.side == "left"
+        and bubble.message_type == "text"
+        and bubble.text.strip()
+        and not is_garbled_ocr_text(bubble.text)
+        and _bubble_overlaps_bounds(bubble, bounds)
+        for bubble in bubbles
+    )
+
+
+def apply_incoming_white_bubble_fallback(
+    bubbles: Sequence[ChatBubble],
+    image: Any,
+    *,
+    media_regions: Sequence[MediaRegion] = (),
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    max_ocr_bubbles: int = WHITE_BUBBLE_FALLBACK_MAX,
+) -> list[ChatBubble]:
+    detected = detect_left_white_text_bubbles(image, media_regions=media_regions)
+    missing = [bounds for bounds in detected if not _has_usable_left_text_bubble(bubbles, bounds)]
+    missing.sort(key=lambda item: item[3], reverse=True)
+    recovered: list[ChatBubble] = []
+    remaining_ocr = max(max_ocr_bubbles, 0)
+    for bounds in missing:
+        cropped = _crop_white_bubble_image(image, bounds)
+        if cropped is None:
+            continue
+        cache_key = _white_bubble_cache_key(cropped)
+        cached = _cached_white_bubble_ocr(cache_key)
+        if cached is None:
+            if remaining_ocr <= 0:
+                continue
+            cached = _ocr_padded_white_bubble(cropped, runner=runner)
+            _cache_white_bubble_ocr(cache_key, cached)
+            remaining_ocr -= 1
+        if not cached:
+            continue
+        recovered.append(
+            ChatBubble(
+                text=cached,
+                left=bounds[0],
+                top=bounds[1],
+                right=bounds[2],
+                bottom=bounds[3],
+                side="left",
+                message_type="text",
+            )
+        )
+    if not recovered:
+        return list(bubbles)
+    kept = [
+        bubble
+        for bubble in bubbles
+        if not (
+            bubble.side == "left"
+            and bubble.message_type == "text"
+            and is_garbled_ocr_text(bubble.text)
+            and any(_bubble_overlaps_bounds(bubble, bounds) for bounds in missing)
+        )
+    ]
+    kept.extend(recovered)
+    kept.sort(key=lambda item: (item.top, item.left))
+    return kept
+
+
 def parse_visual_chat_bubbles(
     png: bytes,
     *,
     tsv: str | None = None,
     media_regions: Sequence[MediaRegion] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    enable_bubble_fallback: bool = True,
 ) -> tuple[list[ChatBubble], tuple[int, int]]:
     image = _load_rgb_image(png)
     if image is None:
         return [], (0, 0)
     width, height = image.size
     regions = list(media_regions) if media_regions is not None else media_regions_from_png(png)
+    explicit_tsv = tsv is not None
     if tsv is None:
         tsv, bounds, _size = ocr_image_tsv(
             png,
@@ -1047,15 +1374,20 @@ def parse_visual_chat_bubbles(
         lines = parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1])
     else:
         lines = parse_tesseract_tsv(tsv)
-    return (
-        cluster_ocr_bubbles(
-            lines,
-            screen_width=width,
-            media_regions=regions,
-            image=image,
-        ),
-        (width, height),
+    bubbles = cluster_ocr_bubbles(
+        lines,
+        screen_width=width,
+        media_regions=regions,
+        image=image,
     )
+    if enable_bubble_fallback and not explicit_tsv:
+        bubbles = apply_incoming_white_bubble_fallback(
+            bubbles,
+            image,
+            media_regions=regions,
+            runner=runner,
+        )
+    return bubbles, (width, height)
 
 
 def latest_inbound_video_bubble(
