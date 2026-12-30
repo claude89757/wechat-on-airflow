@@ -9,7 +9,9 @@ Keep Shenzhen tennis-court WeChat alerts on the existing Host Core outbox and
 the unauthenticated `POST /v1/wechat/send` Sender contract. Add a separate
 Raspberry Pi / Android-host service, `wechat-bridge`, that:
 
-- reads allowlisted personal WeChat chats for inbound text and video;
+- reads exact-allowlist private chats and `Zacks*` group chats; group text is
+  relayed only on an `@Zacks` mention, and group videos pair with that mention
+  from the same sender inside a short window;
 - shares `/run/wechat-device/device-<serial>.lock` with the Sender and yields
   immediately when the phone is busy, so court alerts keep priority;
 - persists inbound events in a local SQLite ledger, uploads exported videos to

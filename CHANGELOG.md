@@ -7,6 +7,10 @@ and operational changes.
 
 ### Added
 
+- WeChat bridge now watches `Zacks*` group chats by prefix, relays group text
+  only when the bot is mentioned, and pairs a nearby group video from the same
+  sender with that `@Zacks` instruction before Drive upload and webhook
+  delivery. Private allowlisted chats keep the previous inbound behavior.
 - WeChat bridge Google Drive uploads can use a personal-account OAuth refresh
   token when a consumer Drive folder cannot grant a service account storage
   quota. Service-account mode remains available.

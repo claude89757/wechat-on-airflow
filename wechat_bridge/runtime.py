@@ -80,12 +80,14 @@ class BridgeRuntime:
 
     def tick(self) -> None:
         self._sweep_phone()
+        self.reader.pair_group_videos()
+        self.reader.expire_unpaired_group_videos()
         self._upload_videos()
         self._deliver_webhooks()
         self.replies.dispatch_due()
 
     def _sweep_phone(self) -> None:
-        if not self.settings.device_name or not self.settings.allowlisted_chats:
+        if not self.settings.device_name or not self.settings.chats_configured:
             return
         lock = DeviceLock(self.settings.device_name, self.settings.lock_dir)
         try:

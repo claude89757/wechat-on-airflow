@@ -5,6 +5,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from wechat_bridge.matching import (
+    canonical_chat_name,
+    chat_is_allowlisted,
+    chat_is_group,
+    strip_unread_prefix,
+)
+
 VIDEO_MARKERS = ("[视频]", "[Video]", "视频", "[video]")
 TITLE_PATTERN = re.compile(r"android\.title(?:String)?=([^\n]+)")
 TEXT_PATTERN = re.compile(r"android\.text(?:String)?=([^\n]+)")
@@ -19,6 +26,7 @@ class ChatNotification:
     message_type: str
     sender: str
     posted_at: str = ""
+    is_group: bool = False
 
 
 def _clean(value: str) -> str:
@@ -31,7 +39,7 @@ def _clean(value: str) -> str:
 
 
 def classify_message_type(text: str) -> str:
-    stripped = text.strip()
+    stripped = strip_unread_prefix(text)
     if stripped in VIDEO_MARKERS or stripped.startswith("[视频]"):
         return "video"
     return "text"
@@ -42,8 +50,8 @@ def parse_wechat_notifications(
     *,
     allowlisted_chats: tuple[str, ...],
     self_display_names: tuple[str, ...] = (),
+    group_prefixes: tuple[str, ...] = (),
 ) -> list[ChatNotification]:
-    allowlist = set(allowlisted_chats)
     self_names = set(self_display_names)
     records = re.split(r"NotificationRecord\(", dumpsys_output)
     found: list[ChatNotification] = []
@@ -55,10 +63,17 @@ def parse_wechat_notifications(
         text_match = TEXT_PATTERN.search(record)
         if not title_match or not text_match:
             continue
-        chat_name = _clean(title_match.group(1))
-        body = _clean(text_match.group(1))
-        if chat_name not in allowlist or not body:
+        raw_title = _clean(title_match.group(1))
+        body = strip_unread_prefix(_clean(text_match.group(1)))
+        if not chat_is_allowlisted(raw_title, allowlisted_chats, group_prefixes) or not body:
             continue
+        chat_name = canonical_chat_name(raw_title)
+        is_group = chat_is_group(
+            raw_title,
+            group_prefixes=group_prefixes,
+            title=raw_title,
+            allowlisted_chats=allowlisted_chats,
+        )
         sender = chat_name
         message_text = body
         if ":" in body:
@@ -68,7 +83,7 @@ def parse_wechat_notifications(
             if maybe_sender and remainder and len(maybe_sender) <= 64:
                 sender = maybe_sender
                 message_text = remainder
-        if sender in self_names or chat_name in self_names:
+        if sender in self_names or chat_name in self_names or raw_title in self_names:
             continue
         message_type = classify_message_type(message_text)
         when_match = WHEN_PATTERN.search(record)
@@ -84,6 +99,7 @@ def parse_wechat_notifications(
                 message_type=message_type,
                 sender=sender,
                 posted_at=posted_at,
+                is_group=is_group,
             )
         )
     return found
