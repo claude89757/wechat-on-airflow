@@ -28,13 +28,17 @@ from wechat_bridge.video_export import export_video
 from wechat_bridge.visual_chat import (
     SAVE_VIDEO_LABELS,
     ChatBubble,
+    MediaRegion,
     classify_visual_text,
     find_ocr_label,
+    header_matches_chat_name,
     is_duration_badge,
+    is_garbled_ocr_text,
     latest_inbound_video_bubble,
     ocr_image_tsv,
     parse_tesseract_tsv,
     parse_visual_chat_bubbles,
+    verify_chat_header,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -132,11 +136,13 @@ class AppiumChatSurface:
     ) -> list[IncomingMessage]:
         messages: list[IncomingMessage] = []
         received_at = utc_now()
+        self._ensure_wechat_foreground()
         for chat_name in self._target_chats(allowlisted_chats, group_prefixes):
             try:
-                opened = self.operator.is_contact_in_recent_chats(chat_name)
-                if not opened:
-                    self.operator._search_and_open_chat(chat_name)
+                if not self.open_chat(chat_name):
+                    LOGGER.warning("chat was not opened chat=%s", chat_name)
+                    self._return_to_chats()
+                    continue
                 messages.extend(
                     self._read_open_chat(
                         chat_name,
@@ -146,14 +152,80 @@ class AppiumChatSurface:
                         group_prefixes,
                     )
                 )
-                self.operator.return_to_chats()
+                self._return_to_chats()
             except Exception as exc:
                 LOGGER.warning("chat sweep failed chat=%s error=%s", chat_name, type(exc).__name__)
-                try:
-                    self.operator.return_to_chats()
-                except Exception:
-                    pass
+                self._return_to_chats()
         return messages
+
+    def _ensure_wechat_foreground(self) -> None:
+        driver = getattr(self.operator, "driver", None)
+        if driver is None:
+            return
+        try:
+            package = str(getattr(driver, "current_package", "") or "")
+        except Exception:
+            package = ""
+        if package == "com.tencent.mm":
+            return
+        try:
+            driver.activate_app("com.tencent.mm")
+            time.sleep(0.8)
+            return
+        except Exception:
+            LOGGER.info("activate WeChat skipped")
+        try:
+            driver.start_activity("com.tencent.mm", ".ui.LauncherUI")
+            time.sleep(0.8)
+        except Exception:
+            LOGGER.warning("unable to bring WeChat to the foreground")
+
+    def _return_to_chats(self) -> None:
+        try:
+            self.operator.return_to_chats()
+        except Exception:
+            LOGGER.info("return to chat list skipped")
+
+    def open_chat(self, chat_name: str) -> bool:
+        """Bring WeChat forward and open chat_name using the Sender navigation flow."""
+        self._ensure_wechat_foreground()
+        try:
+            if self.operator.is_target_chat_open(chat_name) and self._header_matches(chat_name):
+                return True
+        except Exception:
+            LOGGER.info("target chat open probe skipped chat=%s", chat_name)
+        try:
+            if not self.operator.is_at_main_page():
+                self.operator.return_to_chats()
+            opened = self.operator.is_contact_in_recent_chats(chat_name)
+            if not opened:
+                self.operator._search_and_open_chat(chat_name)
+        except Exception as exc:
+            LOGGER.warning(
+                "chat navigation failed chat=%s error=%s",
+                chat_name,
+                type(exc).__name__,
+            )
+            return False
+        if self._header_matches(chat_name):
+            return True
+        LOGGER.warning("opened chat failed header verification chat=%s", chat_name)
+        return False
+
+    def _header_matches(self, chat_name: str) -> bool:
+        png = self._screenshot_png()
+        if not png:
+            LOGGER.warning("chat header screenshot missing chat=%s", chat_name)
+            return False
+        matched, observed = verify_chat_header(png, chat_name)
+        if matched:
+            return True
+        LOGGER.warning(
+            "chat header mismatch requested=%s observed=%s",
+            chat_name,
+            observed or "<empty>",
+        )
+        return False
 
     def _target_chats(
         self,
@@ -198,12 +270,24 @@ class AppiumChatSurface:
         allowlisted_chats: tuple[str, ...],
         group_prefixes: tuple[str, ...],
     ) -> list[IncomingMessage]:
+        png = self._screenshot_png()
+        if not png:
+            LOGGER.warning("chat screenshot missing; refusing unverified read chat=%s", chat_name)
+            return []
+        matched, observed = verify_chat_header(png, chat_name)
+        if not matched:
+            LOGGER.warning(
+                "chat header mismatch requested=%s observed=%s; returning no messages",
+                chat_name,
+                observed or "<empty>",
+            )
+            return []
         source = ""
         try:
             source = self.operator.driver.page_source or ""
         except Exception:
             source = ""
-        title = parse_open_chat_title(source, chat_name=chat_name)
+        title = parse_open_chat_title(source, chat_name=chat_name) or observed or chat_name
         is_group = chat_is_group(
             chat_name,
             group_prefixes=group_prefixes,
@@ -219,12 +303,16 @@ class AppiumChatSurface:
             return [
                 item
                 for item in parsed
-                if not item.outgoing and item.sender not in self_display_names
+                if not item.outgoing
+                and item.sender not in self_display_names
+                and not is_garbled_ocr_text(item.text)
             ]
         return self._visual_chat_messages(
             chat_name,
             received_at,
             is_group=is_group,
+            png=png,
+            header_verified=True,
         )
 
     def _screenshot_png(self) -> bytes:
@@ -241,23 +329,23 @@ class AppiumChatSurface:
         received_at: str,
         *,
         is_group: bool,
+        png: bytes | None = None,
+        header_verified: bool = False,
     ) -> list[IncomingMessage]:
-        png = self._screenshot_png()
-        if not png:
+        screenshot = png if png is not None else self._screenshot_png()
+        if not screenshot:
             return []
-        bubbles, size = parse_visual_chat_bubbles(png)
-        return visual_bubbles_to_messages(
-            bubbles,
+        return verified_visual_messages(
+            screenshot,
             chat_name=chat_name,
             received_at=received_at,
             is_group=is_group,
-            screen_width=size[0],
+            header_verified=header_verified,
         )
 
     def save_latest_video(self, chat_name: str) -> None:
-        opened = self.operator.is_contact_in_recent_chats(chat_name)
-        if not opened:
-            self.operator._search_and_open_chat(chat_name)
+        if not self.open_chat(chat_name):
+            raise RuntimeError(f"chat header was not verified for {chat_name}")
         driver = self.operator.driver
         size = driver.get_window_size()
         tap = self._latest_video_tap(size)
@@ -294,8 +382,8 @@ class AppiumChatSurface:
     def _latest_video_tap(self, size: dict[str, int]) -> tuple[int, int]:
         png = self._screenshot_png()
         if png:
-            bubbles, _parsed_size = parse_visual_chat_bubbles(png)
-            video = latest_inbound_video_bubble(bubbles)
+            bubbles, parsed_size = parse_visual_chat_bubbles(png)
+            video = latest_inbound_video_bubble(bubbles, screen_width=parsed_size[0])
             if video is not None:
                 return video.tap_point
         LOGGER.warning("left-side video bubble was not detected; using visual fallback tap")
@@ -350,22 +438,23 @@ def parse_recent_chat_names(source: str) -> list[str]:
 
 def parse_open_chat_title(source: str, *, chat_name: str) -> str:
     if not source.strip():
-        return chat_name
+        return ""
     import xml.etree.ElementTree as ET
 
     try:
         root = ET.fromstring(source)
     except ET.ParseError:
-        return chat_name
+        return ""
     canonical = canonical_chat_name(chat_name)
     for node in root.iter():
         text = (node.attrib.get("text") or node.attrib.get("content-desc") or "").strip()
         if not text:
             continue
-        if canonical_chat_name(text) == canonical or title_has_member_count(text):
-            if canonical_chat_name(text) == canonical or text.startswith(canonical):
-                return text
-    return chat_name
+        if header_matches_chat_name(text, chat_name) or (
+            title_has_member_count(text) and canonical_chat_name(text) == canonical
+        ):
+            return text
+    return ""
 
 
 def parse_chat_page_source(
@@ -435,6 +524,40 @@ def parse_chat_page_source(
     return messages[-8:]
 
 
+def verified_visual_messages(
+    png: bytes,
+    *,
+    chat_name: str,
+    received_at: str,
+    is_group: bool,
+    header_text: str | None = None,
+    header_verified: bool = False,
+    tsv: str | None = None,
+    media_regions: list[MediaRegion] | None = None,
+) -> list[IncomingMessage]:
+    if not header_verified:
+        matched, observed = verify_chat_header(png, chat_name, header_text=header_text)
+        if not matched:
+            LOGGER.warning(
+                "chat header mismatch requested=%s observed=%s; returning no messages",
+                chat_name,
+                observed or "<empty>",
+            )
+            return []
+    bubbles, size = parse_visual_chat_bubbles(
+        png,
+        tsv=tsv,
+        media_regions=media_regions,
+    )
+    return visual_bubbles_to_messages(
+        bubbles,
+        chat_name=chat_name,
+        received_at=received_at,
+        is_group=is_group,
+        screen_width=size[0],
+    )
+
+
 def visual_bubbles_to_messages(
     bubbles: list[ChatBubble],
     *,
@@ -447,6 +570,8 @@ def visual_bubbles_to_messages(
     pending_sender = chat_name
     for bubble in bubbles:
         if bubble.side != "left":
+            continue
+        if is_garbled_ocr_text(bubble.text):
             continue
         if (
             is_group
@@ -495,36 +620,78 @@ class InboundReader:
 
     def sweep(self, *, deadline: float) -> list[str]:
         recorded: list[str] = []
-        messages = self.notification_surface.collect(
-            self.settings.allowlisted_chats,
-            self.settings.self_display_names,
-            self.settings.group_prefixes,
-        )
         surface: ChatSurface | None = None
         try:
+            surface = self._export_pending_if_due(surface, deadline=deadline, reason="sweep_start")
+            messages = self.notification_surface.collect(
+                self.settings.allowlisted_chats,
+                self.settings.self_display_names,
+                self.settings.group_prefixes,
+            )
             needs_ui = (not messages) or any(
                 item.message_type == "video" and not item.is_group for item in messages
             )
-            if needs_ui and self.chat_surface_factory and time.monotonic() < deadline:
-                surface = self.chat_surface_factory()
-                ui_messages = surface.collect(
-                    self.settings.allowlisted_chats,
-                    self.settings.self_display_names,
-                    self.settings.group_prefixes,
-                )
-                messages = _merge_messages(messages, ui_messages)
+            if needs_ui and self.chat_surface_factory:
+                if time.monotonic() >= deadline:
+                    LOGGER.info("chat scan deferred; lock budget exhausted after video export")
+                else:
+                    if surface is None:
+                        surface = self.chat_surface_factory()
+                    ui_messages = surface.collect(
+                        self.settings.allowlisted_chats,
+                        self.settings.self_display_names,
+                        self.settings.group_prefixes,
+                    )
+                    messages = _merge_messages(messages, ui_messages)
             recorded.extend(self._persist(messages))
             self.pair_group_videos()
             self.expire_unpaired_group_videos()
-            pending_video = self.ledger.due_inbound(("pending_export",), limit=1)
-            if pending_video and self.chat_surface_factory and time.monotonic() < deadline:
-                if surface is None:
-                    surface = self.chat_surface_factory()
-                self.export_pending(surface, deadline=deadline)
+            surface = self._export_pending_if_due(
+                surface, deadline=deadline, reason="after_chat_scan"
+            )
         finally:
             if surface is not None:
                 surface.close()
         return recorded
+
+    def _export_pending_if_due(
+        self,
+        surface: ChatSurface | None,
+        *,
+        deadline: float,
+        reason: str,
+    ) -> ChatSurface | None:
+        pending_video = self.ledger.due_inbound(("pending_export",), limit=1)
+        if not pending_video:
+            return surface
+        event_id = str(pending_video[0].get("event_id") or "")
+        chat_name = str(pending_video[0].get("chat_name") or "")
+        if not self.chat_surface_factory:
+            LOGGER.info(
+                "video export deferred; chat surface unavailable event_id=%s chat=%s reason=%s",
+                event_id[:12],
+                chat_name,
+                reason,
+            )
+            return surface
+        if time.monotonic() >= deadline:
+            LOGGER.info(
+                "video export deferred due to lock budget event_id=%s chat=%s reason=%s",
+                event_id[:12],
+                chat_name,
+                reason,
+            )
+            return surface
+        LOGGER.info(
+            "starting pending video export event_id=%s chat=%s reason=%s",
+            event_id[:12],
+            chat_name,
+            reason,
+        )
+        if surface is None:
+            surface = self.chat_surface_factory()
+        self.export_pending(surface, deadline=deadline)
+        return surface
 
     def _persist(self, messages: list[IncomingMessage]) -> list[str]:
         recorded: list[str] = []
@@ -676,13 +843,23 @@ class InboundReader:
 
     def export_pending(self, surface: ChatSurface, *, deadline: float) -> None:
         for row in self.ledger.due_inbound(("pending_export",), limit=3):
+            event_id = str(row.get("event_id") or "")
             if time.monotonic() >= deadline:
-                LOGGER.info("video export yielded phone lock for tennis-court alerts")
+                LOGGER.info(
+                    "video export deferred due to lock budget event_id=%s chat=%s",
+                    event_id[:12],
+                    row.get("chat_name"),
+                )
                 return
             self._export_video(row, surface)
 
     def _export_video(self, row: dict, surface: ChatSurface) -> None:
         event_id = row["event_id"]
+        LOGGER.info(
+            "video export started event_id=%s chat=%s",
+            event_id[:12],
+            row.get("chat_name"),
+        )
         try:
             local_path = export_video(
                 device_name=self.settings.device_name,
@@ -708,6 +885,12 @@ class InboundReader:
             local_file_path=str(local_path),
             delivery_status=next_status,
             last_error=None,
+        )
+        LOGGER.info(
+            "video export completed event_id=%s chat=%s status=%s",
+            event_id[:12],
+            row.get("chat_name"),
+            next_status,
         )
 
 

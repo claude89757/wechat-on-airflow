@@ -99,16 +99,28 @@ class BridgeRuntime:
             LOGGER.info("skipping reader sweep; phone is owned by another worker")
             return
         deadline = time.monotonic() + self.settings.max_lock_seconds
-        surface = None
         try:
             self.reader.sweep(deadline=deadline)
             pending_video = self.ledger.due_inbound(("pending_export",), limit=1)
-            if pending_video and time.monotonic() < deadline:
-                surface = self._chat_surface()
-                self.reader.export_pending(surface, deadline=deadline)
+            if pending_video:
+                event_id = str(pending_video[0].get("event_id") or "")
+                if time.monotonic() >= deadline:
+                    LOGGER.info(
+                        "video export deferred due to lock budget event_id=%s chat=%s",
+                        event_id[:12],
+                        pending_video[0].get("chat_name"),
+                    )
+                else:
+                    LOGGER.info(
+                        "pending video remained after sweep; retrying export event_id=%s",
+                        event_id[:12],
+                    )
+                    surface = self._chat_surface()
+                    try:
+                        self.reader.export_pending(surface, deadline=deadline)
+                    finally:
+                        surface.close()
         finally:
-            if surface is not None:
-                surface.close()
             held = lock.held_seconds()
             lock.release()
             if held > self.settings.max_lock_seconds:
