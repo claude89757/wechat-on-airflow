@@ -13,11 +13,14 @@ from wechat_bridge.ledger import BridgeLedger
 from wechat_bridge.reader import AppiumChatSurface, InboundReader, verified_visual_messages
 from wechat_bridge.settings import BridgeSettings
 from wechat_bridge.visual_chat import (
+    CHAT_HEADER_VIEWPORT,
+    CHAT_TEXT_OCR_X,
     HEADER_OCR_FALLBACK_PSM,
     HEADER_OCR_FALLBACK_SCALE,
     HEADER_OCR_PSM,
     MediaRegion,
     chat_header_bounds,
+    chat_text_ocr_bounds,
     chat_viewport_bounds,
     cluster_ocr_bubbles,
     detect_left_media_regions,
@@ -25,6 +28,7 @@ from wechat_bridge.visual_chat import (
     is_garbled_ocr_text,
     is_plausible_inbound_video_bounds,
     latest_inbound_video_bubble,
+    media_regions_from_png,
     parse_visual_chat_bubbles,
     verify_chat_header,
 )
@@ -133,7 +137,9 @@ def test_header_matches_private_and_group_titles():
 
 
 def test_chat_header_bounds_exclude_status_bar_and_chat_area():
+    assert CHAT_HEADER_VIEWPORT == (0.20, 0.045, 0.80, 0.095)
     left, top, right, bottom = chat_header_bounds(1080, 2340)
+    assert (left, top, right, bottom) == (216, 105, 864, 222)
     assert top >= 100
     assert bottom <= 230
     assert left <= 514
@@ -272,8 +278,13 @@ def test_verified_header_keeps_short_chinese_and_english_messages():
 def test_garbled_ocr_noise_is_dropped_without_losing_valid_short_text():
     assert is_garbled_ocr_text("二 =ew rr bone a a es攻 -=a y")
     assert is_garbled_ocr_text("订场列表 x+— 查找场馆列表")
+    assert is_garbled_ocr_text("a Le ce ea |°")
+    assert is_garbled_ocr_text("下 Zs+6 bS|")
     assert not is_garbled_ocr_text("这个视频换背景音乐")
     assert not is_garbled_ocr_text("换BGM")
+    assert not is_garbled_ocr_text("1")
+    assert not is_garbled_ocr_text("ok")
+    assert not is_garbled_ocr_text("@Zacks 剪一下")
     png = _png()
     tsv = _chat_tsv(
         _tsv_line(
@@ -296,6 +307,69 @@ def test_garbled_ocr_noise_is_dropped_without_losing_valid_short_text():
         media_regions=[],
     )
     assert [item.text for item in messages] == ["换BGM"]
+
+
+def test_avatar_columns_are_excluded_from_chat_text_ocr():
+    width, height = 1080, 2340
+    assert CHAT_TEXT_OCR_X == (0.145, 0.855)
+    text_bounds = chat_text_ocr_bounds(width, height)
+    viewport = chat_viewport_bounds(width, height)
+    assert text_bounds[0] == round(width * 0.145)
+    assert text_bounds[2] == round(width * 0.855)
+    assert text_bounds[1] == viewport[1]
+    assert text_bounds[3] == viewport[3]
+    assert text_bounds[0] > round(width * 0.14)
+
+    image = Image.new("RGB", (width, height), (237, 237, 237))
+    for y in range(1478, 2018):
+        for x in range(172, 472):
+            image.putpixel((x, y), (36 + (x % 20), 48, 62 + (y % 25)))
+    for y in range(1718, 1778):
+        for x in range(292, 352):
+            image.putpixel((x, y), (245, 245, 245))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    png = buffer.getvalue()
+
+    captured: dict[str, object] = {}
+
+    def fake_run(command, **kwargs):
+        with Image.open(command[1]) as cropped:
+            captured["size"] = cropped.size
+        # Crop-relative coords: avatar noise is outside the crop; bubble text starts near x=180.
+        tsv = _chat_tsv(
+            _tsv_line(
+                "这个视频换背景音乐",
+                left=180 - text_bounds[0],
+                top=420 - text_bounds[1],
+                width=280,
+                height=36,
+                line_num=1,
+            )
+        )
+        return subprocess.CompletedProcess(command, 0, tsv, "")
+
+    bubbles, size = parse_visual_chat_bubbles(png, runner=fake_run)
+    assert size == (width, height)
+    assert captured["size"] == (text_bounds[2] - text_bounds[0], text_bounds[3] - text_bounds[1])
+    text_bubbles = [item for item in bubbles if item.message_type == "text"]
+    assert [item.text for item in text_bubbles] == ["这个视频换背景音乐"]
+    assert text_bubbles[0].left == 180
+    assert text_bubbles[0].side == "left"
+    assert text_bubbles[0].left >= text_bounds[0]
+
+    regions = media_regions_from_png(png)
+    assert regions
+    region = regions[0]
+    assert region.left >= 172 - 8
+    assert region.left <= 180
+    assert region.right >= 460
+    assert region.top >= 1470
+    assert region.bottom <= 2030
+    video = latest_inbound_video_bubble(bubbles, screen_width=width)
+    assert video is not None
+    assert video.message_type == "video"
+    assert video.left >= width * 0.145
 
 
 def test_avatar_icon_is_not_classified_as_inbound_video():

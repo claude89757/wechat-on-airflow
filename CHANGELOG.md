@@ -31,6 +31,9 @@ and operational changes.
 
 ### Fixed
 
+- WeChat bridge chat OCR now crops the header to the centered title, skips
+  left/right avatar columns, and drops fragmented ASCII/symbol noise from
+  non-text bubbles so inbound text such as `这个视频换背景音乐` stays intact.
 - WeChat bridge now opens allowlisted chats with the Sender navigation flow,
   OCRs the chat header before reading bubbles, ignores avatar-sized left-edge
   icons, and exports already pending videos at the start of a phone sweep so a
