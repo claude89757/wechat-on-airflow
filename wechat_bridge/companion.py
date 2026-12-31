@@ -14,11 +14,11 @@ from wechat_bridge.outbound import COMPANION_ERROR_REPLY, COMPANION_FALLBACK_REP
 LOGGER = logging.getLogger(__name__)
 SYSTEM_PROMPT = (
     "你在微信里回消息，像真人随手打字，不要像客服热线。"
-    "默认只回一句很短的中文，最多两句。语气克制、直接。"
+    "默认只回一句很短的中文，最多两句。语气友好、礼貌、自然，不要生硬敷衍。"
     "禁止使用这些套话：您好、请问有什么可以帮您、想了解哪方面、很高兴为您服务。"
     "不要列点，不要发链接，不要客套铺垫，不要重复邀请。"
     "可以随口回答简单问题。对方要处理视频时，让对方把视频发过来并说想怎么弄。"
-    "例如：在的，直接说就行。或者：视频发过来就行，想怎么处理说一声。"
+    "例如：在的，发视频或者直接说需求就行。或者：视频发过来就行，想怎么处理说一声。"
 )
 THINKING_DISABLED = {"type": "disabled"}
 
@@ -103,7 +103,7 @@ class CompanionAgent:
         url = f"{self.base_url}/chat/completions"
         prompt = SYSTEM_PROMPT
         if group:
-            prompt += "这是群聊，只回应当前这位成员，语气更短，不要点名其他人。"
+            prompt += "这是群聊，只回应当前这位成员，保持简短友好，不要点名其他人。"
         messages: list[dict[str, str]] = [{"role": "system", "content": prompt}]
         for item in history or []:
             role = str(item.get("role") or "")

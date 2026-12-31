@@ -8,6 +8,7 @@ import re
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -188,6 +189,7 @@ class AppiumChatSurface:
             if self._should_skip_backed_off_chat(chat_name, allowlisted_chats):
                 LOGGER.info("skipping backed-off chat=%s reason=open_failure_backoff", chat_name)
                 continue
+            started = time.monotonic()
             try:
                 if not self.open_chat(chat_name):
                     LOGGER.warning("chat was not opened chat=%s", chat_name)
@@ -209,6 +211,12 @@ class AppiumChatSurface:
                 LOGGER.warning("chat sweep failed chat=%s error=%s", chat_name, type(exc).__name__)
                 self._record_chat_open_failure(chat_name, allowlisted_chats, type(exc).__name__)
                 self._return_to_chats()
+            finally:
+                LOGGER.info(
+                    "chat_read_ms chat=%s duration_ms=%s",
+                    chat_name,
+                    int((time.monotonic() - started) * 1000),
+                )
         return messages
 
     def _ensure_wechat_foreground(self) -> None:
@@ -268,11 +276,14 @@ class AppiumChatSurface:
     def _should_skip_backed_off_chat(
         self, chat_name: str, allowlisted_chats: tuple[str, ...]
     ) -> bool:
-        if self.ledger is None:
+        ledger = getattr(self, "ledger", None)
+        if ledger is None:
             return False
         if chat_is_allowlisted(chat_name, allowlisted_chats, ()):
             return False
-        return not self.ledger.chat_open_allowed(chat_name, now=self.clock())
+        clock = getattr(self, "clock", None)
+        now = clock() if callable(clock) else None
+        return not ledger.chat_open_allowed(chat_name, now=now)
 
     def _record_chat_open_failure(
         self,
@@ -335,21 +346,24 @@ class AppiumChatSurface:
                 and key not in seen
                 and chat_is_allowlisted(name, allowlisted_chats, group_prefixes)
             ):
+                if self._should_skip_backed_off_chat(canonical, allowlisted_chats):
+                    LOGGER.info(
+                        "skipping backed-off chat=%s reason=open_failure_backoff",
+                        canonical,
+                    )
+                    seen.add(key)
+                    continue
                 seen.add(key)
                 targets.append(canonical)
         return targets
 
     def _recent_chat_names(self, group_prefixes: tuple[str, ...] = ()) -> list[str]:
-        source = ""
         try:
             if not self.operator.is_at_main_page():
                 self.operator.return_to_chats()
-            source = self.operator.driver.page_source or ""
         except Exception:
-            source = ""
-        names = parse_recent_chat_names(source)
-        if names:
-            return names
+            LOGGER.info("chat list main-page probe skipped")
+        # WeChat 8.0.80 often returns an empty or very slow accessibility tree.
         return self._ocr_recent_group_chat_names(group_prefixes)
 
     def _ocr_recent_group_chat_names(self, group_prefixes: tuple[str, ...]) -> list[str]:
@@ -395,39 +409,13 @@ class AppiumChatSurface:
                 observed or "<empty>",
             )
             return []
-        source = ""
-        try:
-            source = self.operator.driver.page_source or ""
-        except Exception:
-            source = ""
-        title = parse_open_chat_title(source, chat_name=chat_name) or observed or chat_name
+        title = observed or chat_name
         is_group = chat_is_group(
             chat_name,
             group_prefixes=group_prefixes,
             title=title,
             allowlisted_chats=allowlisted_chats,
         )
-        parsed = parse_chat_page_source(
-            source,
-            chat_name=chat_name,
-            is_group=is_group,
-        )
-        if parsed:
-            kept: list[IncomingMessage] = []
-            for item in parsed:
-                if item.outgoing:
-                    LOGGER.info(
-                        "dropped inbound chat=%s reason=outgoing_direction text=%s",
-                        chat_name,
-                        item.text[:80],
-                    )
-                    continue
-                if names_contain(item.sender, self_display_names) and item.outgoing:
-                    continue
-                if is_garbled_ocr_text(item.text):
-                    continue
-                kept.append(item)
-            return kept
         return self._visual_chat_messages(
             chat_name,
             received_at,
@@ -588,8 +576,9 @@ def parse_recent_chat_names(source: str) -> list[str]:
         if not text or text in skip or len(text) > 64:
             continue
         canonical = canonical_chat_name(text)
-        if canonical and canonical not in seen:
-            seen.add(canonical)
+        key = canonical.casefold()
+        if canonical and key not in seen:
+            seen.add(key)
             names.append(text)
     return names
 
@@ -991,14 +980,13 @@ class InboundReader:
         skipped = self._scroll_shift_duplicates(messages)
         visual_seen: dict[str, list[IncomingMessage]] = {}
         for item in messages:
+            if _is_visual_message(item) and not item.outgoing:
+                visual_seen.setdefault(item.chat_name, []).append(item)
             prepared = self._prepare_inbound(item)
             if prepared is None:
                 continue
             if id(item) in skipped or id(prepared) in skipped:
-                visual_seen.setdefault(prepared.chat_name, []).append(prepared)
                 continue
-            if _is_visual_message(prepared):
-                visual_seen.setdefault(prepared.chat_name, []).append(prepared)
             event_id = build_event_id(
                 chat_name=prepared.chat_name,
                 sender=prepared.sender,
@@ -1041,20 +1029,22 @@ class InboundReader:
                 prepared.mentioned_bot,
             )
         for chat_name, bubbles in visual_seen.items():
-            self.ledger.set_visual_snapshot(
-                chat_name,
-                [
-                    {
-                        "text": bubble.text,
-                        "message_type": bubble.message_type,
-                        "left": bubble.left,
-                        "right": bubble.right,
-                        "top": bubble.top,
-                        "bottom": bubble.bottom,
-                    }
-                    for bubble in bubbles
-                ],
-            )
+            snapshot = [
+                {
+                    "text": bubble.text,
+                    "message_type": bubble.message_type,
+                    "sender": bubble.sender,
+                    "left": bubble.left,
+                    "right": bubble.right,
+                    "top": bubble.top,
+                    "bottom": bubble.bottom,
+                }
+                for bubble in bubbles
+            ]
+            if not snapshot:
+                continue
+            self.ledger.set_visual_snapshot(chat_name, snapshot)
+            self.ledger.append_visual_history(chat_name, snapshot)
         return recorded
 
     def _prepare_inbound(self, item: IncomingMessage) -> IncomingMessage | None:
@@ -1253,21 +1243,13 @@ class InboundReader:
         skipped: set[int] = set()
         by_chat: dict[str, list[IncomingMessage]] = {}
         for item in messages:
-            if not _is_visual_message(item) or item.message_type not in {"text", "video"}:
+            if not _is_visual_message(item) or item.outgoing:
                 continue
             by_chat.setdefault(item.chat_name, []).append(item)
         for chat_name, bubbles in by_chat.items():
             previous = self.ledger.get_visual_snapshot(chat_name)
-            unmatched_previous = list(previous)
-            for bubble in sorted(bubbles, key=lambda item: (item.top, item.left)):
-                if bubble.message_type == "video":
-                    match_index = _match_shifted_video_bubble(bubble, unmatched_previous)
-                else:
-                    match_index = _match_shifted_bubble(bubble, unmatched_previous)
-                if match_index is None:
-                    continue
-                unmatched_previous.pop(match_index)
-                skipped.add(id(bubble))
+            history = self.ledger.get_visual_history(chat_name)
+            skipped.update(_align_visual_duplicates(bubbles, previous, history))
         return skipped
 
     def pair_group_videos(self) -> list[str]:
@@ -1408,9 +1390,6 @@ class InboundReader:
 
 
 _BOUNDS_PATTERN = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
-_X_SHIFT_TOLERANCE = 36
-_Y_STAY_TOLERANCE = 24
-_VIDEO_SIZE_TOLERANCE = 64
 
 
 def _bounds_value(bounds: str, index: int) -> int:
@@ -1420,61 +1399,39 @@ def _bounds_value(bounds: str, index: int) -> int:
     return int(match.group(index + 1))
 
 
-def _match_shifted_bubble(
-    bubble: IncomingMessage,
-    previous: list[dict],
-) -> int | None:
-    for index, item in enumerate(previous):
-        if str(item.get("message_type") or "text") != bubble.message_type:
-            continue
-        if str(item.get("text") or "") != bubble.text:
-            continue
-        left = int(item.get("left") or 0)
-        right = int(item.get("right") or 0)
-        if abs(left - bubble.left) > _X_SHIFT_TOLERANCE:
-            continue
-        if abs(right - bubble.right) > _X_SHIFT_TOLERANCE:
-            continue
-        return index
-    return None
+def normalize_visual_text(text: str) -> str:
+    return " ".join((text or "").split()).casefold()
 
 
-def _match_shifted_video_bubble(
-    bubble: IncomingMessage,
+def _visual_identity(message_type: str, text: str) -> tuple[str, str]:
+    return (message_type or "text", normalize_visual_text(text))
+
+
+def _snapshot_identity(item: dict) -> tuple[str, str]:
+    return _visual_identity(str(item.get("message_type") or "text"), str(item.get("text") or ""))
+
+
+def _align_visual_duplicates(
+    bubbles: list[IncomingMessage],
     previous: list[dict],
-) -> int | None:
-    for index, item in enumerate(previous):
-        if str(item.get("message_type") or "") != "video":
-            continue
-        previous_text = str(item.get("text") or "")
-        if (
-            is_duration_badge(previous_text)
-            and is_duration_badge(bubble.text)
-            and previous_text != bubble.text
-        ):
-            continue
-        left = int(item.get("left") or 0)
-        right = int(item.get("right") or 0)
-        top = int(item.get("top") or 0)
-        bottom = int(item.get("bottom") or 0)
-        if abs(left - bubble.left) > _X_SHIFT_TOLERANCE:
-            continue
-        if abs(right - bubble.right) > _X_SHIFT_TOLERANCE:
-            continue
-        previous_width = max(right - left, 1)
-        previous_height = max(bottom - top, 1)
-        current_width = max(bubble.right - bubble.left, 1)
-        current_height = max(bubble.bottom - bubble.top, 1)
-        size_ok = (
-            abs(previous_width - current_width) <= _VIDEO_SIZE_TOLERANCE
-            and abs(previous_height - current_height) <= _VIDEO_SIZE_TOLERANCE
-        )
-        moved_up = bubble.top + _Y_STAY_TOLERANCE < top
-        if bubble.top > top + _Y_STAY_TOLERANCE:
-            continue
-        if size_ok or moved_up:
-            return index
-    return None
+    history: list[dict],
+) -> set[int]:
+    current = sorted(bubbles, key=lambda item: (item.top, item.left))
+    previous_ordered = sorted(
+        previous,
+        key=lambda item: (int(item.get("top") or 0), int(item.get("left") or 0)),
+    )
+    skipped: set[int] = set()
+    baseline = previous_ordered or history
+    if not baseline:
+        return skipped
+    remaining = Counter(_snapshot_identity(item) for item in baseline)
+    for bubble in current:
+        identity = _visual_identity(bubble.message_type, bubble.text)
+        if remaining[identity] > 0:
+            remaining[identity] -= 1
+            skipped.add(id(bubble))
+    return skipped
 
 
 def _message_text_key(item: IncomingMessage) -> tuple[str, str, str, str]:

@@ -101,12 +101,8 @@ def extract_user_reply_text(text: str) -> str:
     if quoted and quoted.group(2).strip():
         return quoted.group(2).strip()
     lines = [line.strip() for line in stripped.splitlines() if line.strip()]
-    if len(lines) >= 2 and (
-        lines[0].startswith("引用")
-        or "的聊天记录" in lines[0]
-        or (lines[0].startswith("@") and mentions_bot(lines[0], (DEFAULT_BOT_MENTION_NAME,)))
-    ):
-        return lines[-1]
+    if len(lines) >= 2 and (lines[0].startswith("引用") or "的聊天记录" in lines[0]):
+        return "\n".join(lines[1:]).strip() or lines[-1]
     return stripped
 
 
