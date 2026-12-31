@@ -117,6 +117,9 @@ class BridgeSettings:
     worker_dispatch_enabled: bool = False
     worker_claim_ttl_seconds: int = 300
     worker_queue_path: Path | None = None
+    drive_upload_chunk_bytes: int = 2 * 1024 * 1024
+    drive_upload_chunk_timeout_seconds: float = 60.0
+    drive_upload_chunk_attempts: int = 3
 
     @property
     def chats_configured(self) -> bool:
@@ -295,6 +298,24 @@ def load_settings() -> BridgeSettings:
             maximum=3600,
         ),
         worker_queue_path=_worker_queue_path(ledger),
+        drive_upload_chunk_bytes=_env_int(
+            "GOOGLE_DRIVE_UPLOAD_CHUNK_BYTES",
+            2 * 1024 * 1024,
+            minimum=256 * 1024,
+            maximum=16 * 1024 * 1024,
+        ),
+        drive_upload_chunk_timeout_seconds=_env_float(
+            "GOOGLE_DRIVE_UPLOAD_TIMEOUT_SECONDS",
+            60.0,
+            minimum=10.0,
+            maximum=300.0,
+        ),
+        drive_upload_chunk_attempts=_env_int(
+            "GOOGLE_DRIVE_UPLOAD_CHUNK_ATTEMPTS",
+            3,
+            minimum=1,
+            maximum=10,
+        ),
     )
 
 
