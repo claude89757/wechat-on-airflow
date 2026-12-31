@@ -322,6 +322,7 @@ class BridgeLedger:
                     local_file_path TEXT,
                     google_drive_file_id TEXT,
                     google_drive_web_view_link TEXT,
+                    drive_upload_session_uri TEXT,
                     delivery_status TEXT NOT NULL,
                     fingerprint TEXT NOT NULL DEFAULT '',
                     attempt_count INTEGER NOT NULL DEFAULT 0,
@@ -478,6 +479,7 @@ class BridgeLedger:
             "bubble_right": "INTEGER NOT NULL DEFAULT 0",
             "bubble_bottom": "INTEGER NOT NULL DEFAULT 0",
             "duration_seconds": "INTEGER",
+            "drive_upload_session_uri": "TEXT",
         }
         for name, declaration in additions.items():
             if name not in existing:
@@ -773,6 +775,7 @@ class BridgeLedger:
             "local_file_path",
             "google_drive_file_id",
             "google_drive_web_view_link",
+            "drive_upload_session_uri",
             "delivery_status",
             "attempt_count",
             "next_attempt_at",

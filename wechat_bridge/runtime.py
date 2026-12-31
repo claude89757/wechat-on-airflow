@@ -90,6 +90,10 @@ class BridgeRuntime:
             self.drive = DriveClient(
                 self.settings.drive_credentials_path,
                 self.settings.drive_folder_id,
+                timeout=self.settings.http_timeout_seconds,
+                chunk_size=self.settings.drive_upload_chunk_bytes,
+                chunk_timeout=self.settings.drive_upload_chunk_timeout_seconds,
+                chunk_attempts=self.settings.drive_upload_chunk_attempts,
             )
         video_sender = NativeVideoSender(
             device_name=self.settings.device_name,
@@ -106,7 +110,10 @@ class BridgeRuntime:
         self.leases = leases or TaskLeaseService(self.settings, self.ledger, self.callbacks)
         self.worker_queue = worker_queue or WorkerQueueService.from_runtime(self)
         self._stop = threading.Event()
+        self._upload_wake = threading.Event()
+        self._upload_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._upload_thread: threading.Thread | None = None
         self._last_media_cleanup = 0.0
         self.cleanup_media()
         self.callbacks.cleanup_stale_local()
@@ -124,34 +131,66 @@ class BridgeRuntime:
         return AppiumVideoSurface(self.settings.appium_url, self.settings.device_name)
 
     def start(self) -> None:
-        if self._thread is not None:
-            return
-        self._thread = threading.Thread(target=self.run_forever, name="wechat-bridge", daemon=True)
-        self._thread.start()
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self.run_forever, name="wechat-bridge", daemon=True
+            )
+            self._thread.start()
+        if self._upload_thread is None:
+            self._upload_thread = threading.Thread(
+                target=self.run_upload_forever, name="wechat-bridge-upload", daemon=True
+            )
+            self._upload_thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self._upload_wake.set()
         if self._thread is not None:
             self._thread.join(timeout=5)
             self._thread = None
+        if self._upload_thread is not None:
+            self._upload_thread.join(timeout=5)
+            self._upload_thread = None
 
     def run_forever(self) -> None:
         LOGGER.info("wechat bridge loop started")
         while not self._stop.is_set():
             try:
-                self.tick()
+                self.tick(include_uploads=False)
             except Exception:
                 LOGGER.exception("wechat bridge tick failed")
             self._stop.wait(self.settings.poll_interval_seconds)
 
-    def tick(self) -> None:
+    def run_upload_forever(self) -> None:
+        LOGGER.info("wechat bridge upload worker started")
+        wait_seconds = min(self.settings.poll_interval_seconds, 5.0)
+        while not self._stop.is_set():
+            self._upload_wake.clear()
+            try:
+                self._upload_videos()
+            except Exception:
+                LOGGER.exception("wechat bridge upload tick failed")
+            if self._stop.is_set():
+                break
+            self._upload_wake.wait(wait_seconds)
+
+    def tick(self, *, include_uploads: bool | None = None) -> None:
         self._dispatch_queued_phone_work()
         self._sweep_phone()
         self.reader.pair_group_videos()
         self.reader.expire_unpaired_group_videos()
         self.ledger.expire_stale_task_leases()
         self._dispatch_queued_phone_work()
-        self._upload_videos()
+        if include_uploads is None:
+            include_uploads = not (
+                self._upload_thread is not None and self._upload_thread.is_alive()
+            )
+        if include_uploads:
+            self._upload_videos()
+        elif self.drive is None:
+            self._upload_videos()
+        else:
+            self._upload_wake.set()
         self._deliver_webhooks()
         self._dispatch_queued_phone_work()
         self._cleanup_media_if_due()
@@ -303,19 +342,26 @@ class BridgeRuntime:
             self.reader._export_video(row, surface)
 
     def _upload_videos(self) -> None:
-        if self.drive is None:
-            for row in self.ledger.due_inbound(("pending_upload",), limit=10):
-                self.ledger.update_inbound(row["event_id"], delivery_status="pending_webhook")
+        if not self._upload_lock.acquire(blocking=False):
             return
-        for row in self.ledger.due_inbound(("pending_upload",), limit=3):
-            try:
-                self._upload_one_video(row)
-            except Exception:
-                LOGGER.exception(
-                    "video upload isolated failure event_id=%s",
-                    str(row.get("event_id") or "")[:12],
-                )
-                self._backoff_inbound(row, status="pending_upload", error="upload_isolated_failure")
+        try:
+            if self.drive is None:
+                for row in self.ledger.due_inbound(("pending_upload",), limit=10):
+                    self.ledger.update_inbound(row["event_id"], delivery_status="pending_webhook")
+                return
+            for row in self.ledger.due_inbound(("pending_upload",), limit=3):
+                try:
+                    self._upload_one_video(row)
+                except Exception:
+                    LOGGER.exception(
+                        "video upload isolated failure event_id=%s",
+                        str(row.get("event_id") or "")[:12],
+                    )
+                    self._backoff_inbound(
+                        row, status="pending_upload", error="upload_isolated_failure"
+                    )
+        finally:
+            self._upload_lock.release()
 
     def _upload_one_video(self, row: dict) -> None:
         local = row.get("local_file_path")
@@ -323,6 +369,7 @@ class BridgeRuntime:
             self.ledger.update_inbound(
                 row["event_id"],
                 delivery_status="pending_export",
+                drive_upload_session_uri=None,
                 last_error="local_video_missing",
             )
             return
@@ -336,36 +383,50 @@ class BridgeRuntime:
             event_id=str(row["event_id"]),
             suffix=Path(local).suffix or ".mp4",
         )
+        event_id = str(row["event_id"])
+        persisted_session_uri = str(row.get("drive_upload_session_uri") or "").strip() or None
+
+        def save_session_uri(uri: str | None) -> None:
+            self.ledger.update_inbound(event_id, drive_upload_session_uri=uri)
+
         try:
             uploaded = upload_with_retry(
                 self.drive,
                 Path(local),
-                attempts=self.settings.drive_max_attempts,
+                attempts=min(self.settings.drive_max_attempts, 2),
                 remote_name=remote_name,
+                session_uri=persisted_session_uri,
+                on_session_uri=save_session_uri,
             )
         except DriveUploadError as exc:
+            next_attempt_count = int(row["attempt_count"]) + 1
             retry_at = None
             status = "failed" if not exc.retryable else "pending_upload"
+            fields: dict[str, object] = {
+                "delivery_status": status,
+                "last_error": str(exc),
+                "next_attempt_at": retry_at,
+                "attempt_count": next_attempt_count,
+            }
             if exc.retryable:
-                retry_at = (
-                    (datetime.now(UTC) + timedelta(seconds=30))
+                backoff_seconds = min(30 * (2 ** min(next_attempt_count - 1, 3)), 180)
+                fields["next_attempt_at"] = (
+                    (datetime.now(UTC) + timedelta(seconds=backoff_seconds))
                     .replace(microsecond=0)
                     .isoformat()
                     .replace("+00:00", "Z")
                 )
-            self.ledger.update_inbound(
-                row["event_id"],
-                delivery_status=status,
-                last_error=str(exc),
-                next_attempt_at=retry_at,
-                attempt_count=int(row["attempt_count"]) + 1,
-            )
+            else:
+                fields["drive_upload_session_uri"] = None
+            self.ledger.update_inbound(event_id, **fields)
             return
         self.ledger.update_inbound(
-            row["event_id"],
+            event_id,
             google_drive_file_id=uploaded["file_id"],
             google_drive_web_view_link=uploaded["web_view_link"],
+            drive_upload_session_uri=None,
             delivery_status="pending_webhook",
+            next_attempt_at=None,
             last_error=None,
         )
 
