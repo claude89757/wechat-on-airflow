@@ -161,6 +161,7 @@ class ChatBubble:
     side: str
     message_type: str
     role: str = "message"
+    is_downloading: bool = False
 
     @property
     def tap_point(self) -> tuple[int, int]:
@@ -195,6 +196,7 @@ class MediaRegion:
     right: int
     bottom: int
     has_play_button: bool = False
+    is_downloading: bool = False
 
     @property
     def tap_point(self) -> tuple[int, int]:
@@ -1786,7 +1788,7 @@ def cluster_ocr_bubbles(
             media_ok = (
                 media_hit
                 and media_region is not None
-                and media_region.has_play_button
+                and (media_region.has_play_button or media_region.is_downloading)
                 and is_plausible_inbound_video_bounds(
                     left,
                     top,
@@ -1820,6 +1822,11 @@ def cluster_ocr_bubbles(
                 bottom=bottom,
                 side=side,
                 message_type=message_type,
+                is_downloading=bool(
+                    message_type == "video"
+                    and media_region is not None
+                    and media_region.is_downloading
+                ),
             )
         )
 
@@ -1858,7 +1865,7 @@ def cluster_ocr_bubbles(
             for bubble in bubbles
         ):
             continue
-        if region.has_play_button:
+        if region.has_play_button or region.is_downloading:
             bubbles.append(
                 ChatBubble(
                     text="[视频]",
@@ -1868,6 +1875,7 @@ def cluster_ocr_bubbles(
                     bottom=region.bottom,
                     side="left",
                     message_type="video",
+                    is_downloading=region.is_downloading,
                 )
             )
             continue
@@ -1927,7 +1935,7 @@ def _collapse_ocr_lines_into_media_cards(
         inside = [line for line in remaining if _line_inside_media_region(line, region)]
         remaining = [line for line in remaining if line not in inside]
         duration_hit = any(is_duration_badge(item.text) for item in inside)
-        is_video = bool(region.has_play_button or duration_hit)
+        is_video = bool(region.has_play_button or region.is_downloading or duration_hit)
         bubbles.append(
             ChatBubble(
                 text="[视频]" if is_video else "[图片]",
@@ -1937,6 +1945,7 @@ def _collapse_ocr_lines_into_media_cards(
                 bottom=region.bottom,
                 side="left",
                 message_type="video" if is_video else "image",
+                is_downloading=bool(is_video and region.is_downloading),
             )
         )
     return bubbles, remaining
@@ -2186,19 +2195,155 @@ def detect_left_media_regions(
             continue
         if right - left < min_size or bottom - top < min_size:
             continue
+        is_downloading = _region_has_download_progress_ring(
+            pixels, width=width, height=height, bounds=(left, top, right, bottom)
+        )
+        has_play_button = (
+            False
+            if is_downloading
+            else _region_has_play_button(
+                pixels, width=width, height=height, bounds=(left, top, right, bottom)
+            )
+        )
         regions.append(
             MediaRegion(
                 left=left,
                 top=top,
                 right=right,
                 bottom=bottom,
-                has_play_button=_region_has_play_button(
-                    pixels, width=width, height=height, bounds=(left, top, right, bottom)
-                ),
+                has_play_button=has_play_button,
+                is_downloading=is_downloading,
             )
         )
     regions.sort(key=lambda item: item.top)
     return regions
+
+
+def _region_has_download_progress_ring(
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+    bounds: tuple[int, int, int, int],
+) -> bool:
+    """Detect WeChat's centered circular progress ring + pause bars (||) on downloading videos."""
+    left, top, right, bottom = bounds
+    min_dim = min(right - left, bottom - top)
+    if min_dim < 48:
+        return False
+    cx = (left + right) // 2
+    cy = (top + bottom) // 2
+    outer_r = max(min_dim // 8, 6)
+    outer_bright = 0
+    outer_total = 0
+    for y in range(max(cy - outer_r, 0), min(cy + outer_r, height)):
+        row_off = y * width
+        for x in range(max(cx - outer_r, 0), min(cx + outer_r, width)):
+            red, green, blue = pixels[row_off + x]
+            outer_total += 1
+            if red >= 200 and green >= 200 and blue >= 200:
+                outer_bright += 1
+    if outer_total <= 0 or (outer_bright / outer_total) >= 0.70:
+        return False
+
+    bar_half_h = max(min(int(min_dim * 0.08), 22), 5)
+    scan_r = max(min(int(min_dim * 0.09), 24), 5)
+    y_lo = max(cy - bar_half_h, 0)
+    y_hi = min(cy + bar_half_h + 1, height)
+    bar_rows = y_hi - y_lo
+    if bar_rows < 6:
+        return False
+
+    col_ratios: dict[int, float] = {}
+    for dx in range(-scan_r, scan_r + 1):
+        x = cx + dx
+        if x < 0 or x >= width:
+            continue
+        bright = 0
+        for y in range(y_lo, y_hi):
+            red, green, blue = pixels[y * width + x]
+            if red >= 185 and green >= 185 and blue >= 185:
+                bright += 1
+        col_ratios[dx] = bright / bar_rows
+
+    left_cols = [dx for dx, ratio in col_ratios.items() if dx < 0 and ratio >= 0.55]
+    right_cols = [dx for dx, ratio in col_ratios.items() if dx > 0 and ratio >= 0.55]
+    if not left_cols or not right_cols:
+        return False
+    max_bar_width = max(6, scan_r // 2 + 1)
+    if len(left_cols) > max_bar_width or len(right_cols) > max_bar_width:
+        return False
+    left_center = sum(left_cols) / len(left_cols)
+    right_center = sum(right_cols) / len(right_cols)
+    if abs(abs(left_center) - abs(right_center)) > max(3, scan_r // 3):
+        return False
+
+    gap_lo = max(left_cols) + 1
+    gap_hi = min(right_cols) - 1
+    if gap_lo > gap_hi:
+        return False
+    gap_ratios = [col_ratios[dx] for dx in range(gap_lo, gap_hi + 1) if dx in col_ratios]
+    if not gap_ratios:
+        return False
+    min_gap = min(gap_ratios)
+    bar_peak = min(
+        max(col_ratios[dx] for dx in left_cols), max(col_ratios[dx] for dx in right_cols)
+    )
+    if min_gap > 0.30 or (bar_peak - min_gap) < 0.35:
+        return False
+
+    # Confirm the two bars are vertically bounded (not full-height white stripes on a photo).
+    pad = max(3, bar_half_h // 3)
+    cap_band = max(3, bar_half_h // 2)
+    cap_bright = 0
+    cap_total = 0
+    bar_sample_xs = [cx + round(left_center), cx + round(right_center)]
+    for x in bar_sample_xs:
+        if x < 0 or x >= width:
+            continue
+        for y_start, y_end in (
+            (max(y_lo - pad - cap_band, top), max(y_lo - pad, top)),
+            (min(y_hi + pad, bottom), min(y_hi + pad + cap_band, bottom)),
+        ):
+            for y in range(y_start, y_end):
+                if 0 <= y < height:
+                    red, green, blue = pixels[y * width + x]
+                    cap_total += 1
+                    if red >= 185 and green >= 185 and blue >= 185:
+                        cap_bright += 1
+    if cap_total > 0 and (cap_bright / cap_total) > 0.40:
+        return False
+
+    # Check for surrounding circular progress ring or arc (white or light-gray track).
+    r_lo = max(int(min_dim * 0.11), scan_r + 2)
+    r_hi = max(int(min_dim * 0.24), r_lo + 4)
+    r_lo_sq = r_lo * r_lo
+    r_hi_sq = r_hi * r_hi
+    quadrants = [0, 0, 0, 0]
+    ring_hits = 0
+    for y in range(max(cy - r_hi, 0), min(cy + r_hi + 1, height)):
+        dy = y - cy
+        dy_sq = dy * dy
+        row_off = y * width
+        for x in range(max(cx - r_hi, 0), min(cx + r_hi + 1, width)):
+            dx = x - cx
+            dist_sq = dx * dx + dy_sq
+            if r_lo_sq <= dist_sq <= r_hi_sq:
+                red, green, blue = pixels[row_off + x]
+                is_bright_ring = red >= 180 and green >= 180 and blue >= 180
+                is_gray_track = (
+                    red >= 150
+                    and green >= 150
+                    and blue >= 150
+                    and max(red, green, blue) - min(red, green, blue) <= 35
+                )
+                if is_bright_ring or is_gray_track:
+                    ring_hits += 1
+                    if abs(dy) >= abs(dx):
+                        quadrants[0 if dy < 0 else 1] += 1
+                    else:
+                        quadrants[2 if dx < 0 else 3] += 1
+    return ring_hits >= 6 and any(hits >= 3 for hits in quadrants)
 
 
 def _region_has_play_button(
@@ -2671,7 +2816,10 @@ def _upgrade_media_bubbles_with_duration_badge(
 ) -> list[ChatBubble]:
     updated: list[ChatBubble] = []
     for bubble in bubbles:
-        if bubble.side == "left" and bubble.message_type == "image":
+        if bubble.side == "left" and (
+            bubble.message_type == "image"
+            or (bubble.message_type == "video" and bubble.text == "[视频]")
+        ):
             badge = _ocr_media_duration_badge(
                 image,
                 (bubble.left, bubble.top, bubble.right, bubble.bottom),
@@ -2688,6 +2836,7 @@ def _upgrade_media_bubbles_with_duration_badge(
                         side=bubble.side,
                         message_type="video",
                         role=bubble.role,
+                        is_downloading=bubble.is_downloading,
                     )
                 )
                 continue
@@ -2755,6 +2904,10 @@ def parse_visual_chat_bubbles(
 
 class VideoBubbleAmbiguityError(RuntimeError):
     """Raised when the target inbound video cannot be uniquely identified."""
+
+
+class VideoDownloadingError(RuntimeError):
+    """Raised when the target inbound video is still downloading in WeChat."""
 
 
 def inbound_video_bubbles(
