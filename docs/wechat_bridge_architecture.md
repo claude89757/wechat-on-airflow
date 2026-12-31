@@ -90,7 +90,7 @@ Each bridge tick is: short phone sweep under the shared lock, group-video pairin
 4. Outgoing **green bubbles** stay classified as the bot's own messages even when a wrapped OCR box sits on the left half of the screen.
 5. Fragments of a reply sent in the last 10 minutes are dropped as self-echoes.
 6. After a reply scroll, visual text bubbles that match the previous snapshot by text and horizontal bounds (`x` tolerance 36) are treated as **scroll-shift duplicates** and are not recorded again. Incoming video bubbles use the same snapshot: matching `message_type == "video"` plus horizontal bounds and size, and requiring the bubble to stay or move upward, so a scrolled video is not recorded again while a later video at the bottom still is.
-7. Allowlist: exact private names such as `Tt`, plus groups whose display name starts with `Zacks`. Group text is kept only when it mentions `@Zacks` / `WECHAT_BRIDGE_MENTION_NAMES`. A group video stays `pending_pair` until the same sender's `@Zacks` text appears inside 180 seconds; unpaired group videos are ignored and never uploaded.
+7. Allowlist: exact private names such as `Tt`, plus groups whose display name starts with `Zacks`. Prefix, allowlist, and `@` mention matching ignore case. When the chat-list accessibility tree is empty, OCR discovers prefix groups from the main list. Group text is kept only when it mentions `@Zacks` / `WECHAT_BRIDGE_MENTION_NAMES`. A group video stays `pending_pair` until the same sender's `@Zacks` text appears inside 180 seconds; unpaired group videos are ignored and never uploaded.
 
 ### 2.2 Branch A: text only, no active video session
 
@@ -249,8 +249,8 @@ Key environment variables (`/etc/wechat-bridge/bridge.env`, never commit values)
 | --- | --- |
 | `WECHAT_ALLOWED_DEVICE_NAME` | Exact `adb devices` serial |
 | `WECHAT_APPIUM_URL` | Usually `http://127.0.0.1:6002` |
-| `WECHAT_BRIDGE_ALLOWLIST` | Exact private chat names, live value `Tt` |
-| `WECHAT_BRIDGE_GROUP_PREFIXES` | Live value `Zacks` |
+| `WECHAT_BRIDGE_ALLOWLIST` | Exact private chat names, live value `Tt`; matching ignores case |
+| `WECHAT_BRIDGE_GROUP_PREFIXES` | Live value `Zacks`; matching ignores case |
 | `WECHAT_BRIDGE_SELF_NAMES` | Bot display names treated as outgoing |
 | `WECHAT_BRIDGE_MENTION_NAMES` | Group `@` names; default includes `Zacks` |
 | `WECHAT_REPLY_API_TOKEN` | Bearer for reply and quota |

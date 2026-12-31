@@ -26,6 +26,8 @@ VISUAL_OCR_TIMEOUT_SECONDS = 20
 CHAT_VIEWPORT = (0.0, 0.105, 1.0, 0.925)
 # Exclude the unread-count badge, back arrow, "..." menu, status bar, and chat content.
 CHAT_HEADER_VIEWPORT = (0.20, 0.045, 0.80, 0.095)
+# Main chat list: skip avatars/unread badges, timestamps, search, and the tab bar.
+CHAT_LIST_VIEWPORT = (0.16, 0.13, 0.78, 0.91)
 # Drop left/right avatar columns from chat text OCR; origin_x keeps full-screen coordinates.
 CHAT_TEXT_OCR_X = (0.145, 0.855)
 HEADER_OCR_PSM = "7"
@@ -165,6 +167,14 @@ def chat_text_ocr_bounds(width: int, height: int) -> tuple[int, int, int, int]:
     _left, top, _right, bottom = chat_viewport_bounds(width, height)
     left = round(width * CHAT_TEXT_OCR_X[0])
     right = round(width * CHAT_TEXT_OCR_X[1])
+    return (left, top, max(right, left + 1), max(bottom, top + 1))
+
+
+def chat_list_ocr_bounds(width: int, height: int) -> tuple[int, int, int, int]:
+    left = round(width * CHAT_LIST_VIEWPORT[0])
+    top = round(height * CHAT_LIST_VIEWPORT[1])
+    right = round(width * CHAT_LIST_VIEWPORT[2])
+    bottom = round(height * CHAT_LIST_VIEWPORT[3])
     return (left, top, max(right, left + 1), max(bottom, top + 1))
 
 
@@ -719,6 +729,14 @@ def _load_rgb_image(png: bytes) -> Any | None:
     except Exception as exc:
         LOGGER.warning("chat screenshot decode failed error=%s", type(exc).__name__)
         return None
+
+
+def png_image_size(png: bytes) -> tuple[int, int] | None:
+    image = _load_rgb_image(png)
+    if image is None:
+        return None
+    width, height = image.size
+    return (int(width), int(height))
 
 
 def ocr_image_tsv(

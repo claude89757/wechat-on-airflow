@@ -8,7 +8,7 @@ import re
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -19,7 +19,9 @@ from wechat_bridge.matching import (
     canonical_chat_name,
     chat_is_allowlisted,
     chat_is_group,
+    matches_group_prefix,
     mentions_bot,
+    strip_unread_prefix,
     title_has_member_count,
 )
 from wechat_bridge.notifications import (
@@ -35,6 +37,8 @@ from wechat_bridge.visual_chat import (
     SAVE_VIDEO_LABELS,
     ChatBubble,
     MediaRegion,
+    OcrBox,
+    chat_list_ocr_bounds,
     classify_visual_text,
     find_ocr_label_in_word_lines,
     header_matches_chat_name,
@@ -43,8 +47,10 @@ from wechat_bridge.visual_chat import (
     is_outgoing_video_bounds,
     latest_inbound_video_bubble,
     ocr_image_tsv,
+    parse_tesseract_tsv,
     parse_tesseract_word_lines,
     parse_visual_chat_bubbles,
+    png_image_size,
     verify_chat_header,
 )
 
@@ -53,6 +59,16 @@ ECHO_LOOKBACK = timedelta(minutes=10)
 ECHO_REPLY_LIMIT = 10
 ECHO_MIN_NORMALIZED_LENGTH = 2
 _ECHO_LEADING_ARTIFACTS = frozenset("@©①②③④⑤⑥⑦⑧⑨⑩")
+CHAT_LIST_SKIP_TEXTS = frozenset({"微信", "通讯录", "发现", "我", "搜索"})
+CHAT_LIST_UNREAD_PATTERN = re.compile(r"^\d{1,3}\+?$")
+CHAT_LIST_TIME_PATTERN = re.compile(
+    r"^(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|"
+    r"(?:上午|下午|晚上|凌晨|中午)?\s*\d{1,2}[:：]\d{2})$"
+)
+CHAT_LIST_TRAILING_TIME_PATTERN = re.compile(
+    r"\s+(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|"
+    r"(?:上午|下午|晚上|凌晨|中午)?\s*\d{1,2}[:：]\d{2})$"
+)
 
 
 @dataclass(frozen=True)
@@ -251,31 +267,59 @@ class AppiumChatSurface:
         seen: set[str] = set()
         for name in allowlisted_chats:
             canonical = canonical_chat_name(name)
-            if canonical and canonical not in seen:
-                seen.add(canonical)
+            key = canonical.casefold()
+            if canonical and key not in seen:
+                seen.add(key)
                 targets.append(canonical)
         if not group_prefixes:
             return targets
-        for name in self._recent_chat_names():
+        for name in self._recent_chat_names(group_prefixes):
             canonical = canonical_chat_name(name)
+            key = canonical.casefold()
             if (
                 canonical
-                and canonical not in seen
+                and key not in seen
                 and chat_is_allowlisted(name, allowlisted_chats, group_prefixes)
             ):
-                seen.add(canonical)
+                seen.add(key)
                 targets.append(canonical)
         return targets
 
-    def _recent_chat_names(self) -> list[str]:
+    def _recent_chat_names(self, group_prefixes: tuple[str, ...] = ()) -> list[str]:
         source = ""
         try:
             if not self.operator.is_at_main_page():
                 self.operator.return_to_chats()
             source = self.operator.driver.page_source or ""
         except Exception:
+            source = ""
+        names = parse_recent_chat_names(source)
+        if names:
+            return names
+        return self._ocr_recent_group_chat_names(group_prefixes)
+
+    def _ocr_recent_group_chat_names(self, group_prefixes: tuple[str, ...]) -> list[str]:
+        if not group_prefixes:
             return []
-        return parse_recent_chat_names(source)
+        png = self._screenshot_png()
+        if not png:
+            return []
+        size = png_image_size(png)
+        if size is None:
+            return []
+        width, height = size
+        tsv, bounds, _size = ocr_image_tsv(
+            png,
+            crop_chat_viewport=False,
+            crop_bounds=chat_list_ocr_bounds(width, height),
+        )
+        if not tsv.strip():
+            return []
+        lines = parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1])
+        names = parse_chat_list_ocr_titles(lines, group_prefixes)
+        if names:
+            LOGGER.info("chat-list OCR discovered prefix groups count=%s", len(names))
+        return names
 
     def _read_open_chat(
         self,
@@ -487,6 +531,63 @@ def parse_recent_chat_names(source: str) -> list[str]:
         if canonical and canonical not in seen:
             seen.add(canonical)
             names.append(text)
+    return names
+
+
+def _chat_list_line_is_noise(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or stripped in CHAT_LIST_SKIP_TEXTS:
+        return True
+    if CHAT_LIST_UNREAD_PATTERN.fullmatch(stripped):
+        return True
+    if CHAT_LIST_TIME_PATTERN.fullmatch(stripped):
+        return True
+    if stripped.startswith("[") and stripped.endswith("条]"):
+        return True
+    return False
+
+
+def _clean_chat_list_title(text: str) -> str:
+    cleaned = strip_unread_prefix(text)
+    return CHAT_LIST_TRAILING_TIME_PATTERN.sub("", cleaned).strip()
+
+
+def parse_chat_list_ocr_titles(
+    lines: Sequence[OcrBox],
+    group_prefixes: tuple[str, ...],
+) -> list[str]:
+    usable: list[OcrBox] = []
+    for line in lines:
+        raw = line.text.strip()
+        cleaned = _clean_chat_list_title(raw)
+        if (
+            not cleaned
+            or _chat_list_line_is_noise(raw)
+            or _chat_list_line_is_noise(cleaned)
+            or is_garbled_ocr_text(cleaned)
+            or len(cleaned) > 64
+        ):
+            continue
+        usable.append(
+            OcrBox(
+                text=cleaned,
+                left=line.left,
+                top=line.top,
+                right=line.right,
+                bottom=line.bottom,
+            )
+        )
+    usable.sort(key=lambda item: (item.top, item.left))
+    names: list[str] = []
+    seen: set[str] = set()
+    for line in usable:
+        title = line.text
+        if not matches_group_prefix(title, group_prefixes):
+            continue
+        key = canonical_chat_name(title).casefold()
+        if key and key not in seen:
+            seen.add(key)
+            names.append(title)
     return names
 
 
