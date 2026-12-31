@@ -968,9 +968,94 @@ def _prepare_ocr_image(image: Any) -> Any:
         return image
 
 
+EMPTY_CHAT_LIST_PREVIEW_DIGEST = hashlib.sha256(b"").hexdigest()[:16]
+
+
 def chat_list_preview_digest(preview_text: str, timestamp_text: str = "") -> str:
     normalized = " ".join(f"{preview_text} {timestamp_text}".split()).casefold()
+    if not normalized:
+        return ""
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+
+def _quantized_band_luma(
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+    bounds: tuple[int, int, int, int],
+    cols: int,
+    rows: int,
+    bucket_size: int = 20,
+) -> list[int]:
+    left = max(min(bounds[0], width), 0)
+    top = max(min(bounds[1], height), 0)
+    right = max(min(bounds[2], width), left)
+    bottom = max(min(bounds[3], height), top)
+    band_w = right - left
+    band_h = bottom - top
+    if band_w <= 0 or band_h <= 0:
+        return []
+    out: list[int] = []
+    for row_idx in range(rows):
+        y0 = top + (row_idx * band_h) // rows
+        y1 = max(y0 + 1, top + ((row_idx + 1) * band_h) // rows)
+        step_y = max((y1 - y0) // 4, 1)
+        for col_idx in range(cols):
+            x0 = left + (col_idx * band_w) // cols
+            x1 = max(x0 + 1, left + ((col_idx + 1) * band_w) // cols)
+            step_x = max((x1 - x0) // 4, 1)
+            total = 0
+            count = 0
+            for y in range(y0, min(y1, height), step_y):
+                row_off = y * width
+                for x in range(x0, min(x1, width), step_x):
+                    px = pixels[row_off + x]
+                    total += (int(px[0]) + int(px[1]) + int(px[2])) // 3
+                    count += 1
+            mean_luma = (total // count) if count else 0
+            out.append(min(mean_luma // bucket_size, 255))
+    return out
+
+
+def chat_list_row_visual_digest(
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+    row_bounds: tuple[int, int, int, int],
+    title_top: int | None = None,
+) -> str:
+    if width <= 0 or height <= 0 or len(pixels) < width * height:
+        return ""
+    _left, top, _right, bottom = row_bounds
+    top = max(min(top, height), 0)
+    bottom = max(min(bottom, height), top)
+    row_h = bottom - top
+    if row_h < 16:
+        return ""
+    anchor = max(top, min(title_top, bottom - 4)) if title_top is not None else top
+    preview_top = min(max(anchor + round(row_h * 0.32), top), max(bottom - 6, top))
+    preview_bounds = (
+        round(width * 0.18),
+        preview_top,
+        round(width * 0.96),
+        max(bottom - 2, preview_top + 1),
+    )
+    ts_top = max(anchor - 6, top)
+    ts_bottom = min(max(anchor + round(row_h * 0.45), ts_top + 4), bottom)
+    ts_bounds = (
+        round(width * 0.74),
+        ts_top,
+        round(width * 0.97),
+        ts_bottom,
+    )
+    buckets = _quantized_band_luma(
+        pixels, width=width, height=height, bounds=preview_bounds, cols=16, rows=4
+    ) + _quantized_band_luma(pixels, width=width, height=height, bounds=ts_bounds, cols=6, rows=2)
+    if not buckets:
+        return ""
+    return "visual:" + hashlib.sha256(bytes(buckets)).hexdigest()[:16]
 
 
 def chat_list_row_has_unread(
@@ -2126,16 +2211,58 @@ def _region_has_play_button(
     left, top, right, bottom = bounds
     cx = (left + right) // 2
     cy = (top + bottom) // 2
-    radius = max(min(right - left, bottom - top) // 8, 6)
+    min_dim = min(right - left, bottom - top)
+    radius = max(min_dim // 8, 6)
     bright = 0
     total = 0
     for y in range(max(cy - radius, 0), min(cy + radius, height)):
+        row_off = y * width
         for x in range(max(cx - radius, 0), min(cx + radius, width)):
-            red, green, blue = pixels[y * width + x]
+            red, green, blue = pixels[row_off + x]
             total += 1
             if red >= 200 and green >= 200 and blue >= 200:
                 bright += 1
-    return total > 0 and bright / total >= 0.18
+    if total <= 0:
+        return False
+    outer_ratio = bright / total
+    if outer_ratio >= 0.18:
+        return True
+    # WeChat renders a hollow white circle around a centered white play triangle;
+    # on dark or colored thumbnails the outer square bright ratio is ~0.12-0.15,
+    # while the tight inner core has a distinct bright triangle and a surrounding ring.
+    inner_r = max(min(min_dim // 12, 24), 5)
+    inner_bright = 0
+    inner_total = 0
+    for y in range(max(cy - inner_r, 0), min(cy + inner_r, height)):
+        row_off = y * width
+        for x in range(max(cx - inner_r, 0), min(cx + inner_r, width)):
+            red, green, blue = pixels[row_off + x]
+            inner_total += 1
+            if red >= 190 and green >= 190 and blue >= 190:
+                inner_bright += 1
+    if inner_total <= 0 or (inner_bright / inner_total) < 0.18:
+        return False
+    r_lo = max(int(min_dim * 0.11), inner_r + 2)
+    r_hi = max(int(min_dim * 0.21), r_lo + 3)
+    r_lo_sq = r_lo * r_lo
+    r_hi_sq = r_hi * r_hi
+    quadrants = [0, 0, 0, 0]  # top, bottom, left, right
+    for y in range(max(cy - r_hi, 0), min(cy + r_hi + 1, height)):
+        dy = y - cy
+        dy_sq = dy * dy
+        row_off = y * width
+        for x in range(max(cx - r_hi, 0), min(cx + r_hi + 1, width)):
+            dx = x - cx
+            dist_sq = dx * dx + dy_sq
+            if r_lo_sq <= dist_sq <= r_hi_sq:
+                red, green, blue = pixels[row_off + x]
+                if red >= 180 and green >= 180 and blue >= 180:
+                    if abs(dy) >= abs(dx):
+                        quadrants[0 if dy < 0 else 1] += 1
+                    else:
+                        quadrants[2 if dx < 0 else 3] += 1
+    ring_quadrants = sum(1 for hits in quadrants if hits >= 3)
+    return ring_quadrants >= 3 and outer_ratio < 0.70
 
 
 def media_regions_from_png(png: bytes) -> list[MediaRegion]:
@@ -2468,6 +2595,106 @@ def apply_incoming_white_bubble_fallback(
     return kept
 
 
+def _ocr_media_duration_badge(
+    image: Any,
+    bounds: tuple[int, int, int, int],
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> str | None:
+    left, top, right, bottom = bounds
+    bw = right - left
+    bh = bottom - top
+    if bw < 60 or bh < 40:
+        return None
+    crop_box = (
+        max(left + int(bw * 0.45), 0),
+        max(top + int(bh * 0.70), 0),
+        min(right, image.width),
+        min(bottom, image.height),
+    )
+    if crop_box[2] - crop_box[0] < 16 or crop_box[3] - crop_box[1] < 10:
+        return None
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    cropped = image.crop(crop_box).convert("L")
+    sample_pixels = list(cropped.getdata())
+    if not sample_pixels:
+        return None
+    bright_ratio = sum(1 for value in sample_pixels if value >= 175) / len(sample_pixels)
+    if bright_ratio < 0.004 or bright_ratio > 0.55:
+        return None
+    upscaled = cropped.resize(
+        (max(cropped.width * 3, 1), max(cropped.height * 3, 1)),
+        Image.Resampling.LANCZOS,
+    )
+    binary = upscaled.point(lambda p: 0 if p >= 175 else 255)
+    buffer = io.BytesIO()
+    binary.save(buffer, format="PNG")
+    try:
+        result = runner(
+            [
+                "tesseract",
+                "stdin",
+                "stdout",
+                "--oem",
+                VISUAL_OCR_OEM,
+                "--psm",
+                "7",
+                "-c",
+                "tessedit_char_whitelist=0123456789:",
+            ],
+            input=buffer.getvalue(),
+            capture_output=True,
+            timeout=min(VISUAL_OCR_TIMEOUT_SECONDS, 5),
+            env={**os.environ, "OMP_THREAD_LIMIT": VISUAL_OCR_OMP_THREAD_LIMIT},
+            check=False,
+        )
+    except Exception:
+        return None
+    if getattr(result, "returncode", 1) != 0:
+        return None
+    raw = result.stdout
+    text = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw or "")
+    for token in re.findall(r"\d{1,2}:\d{2}", text):
+        if is_duration_badge(token) and video_duration_seconds_from_text(token) is not None:
+            return token
+    return None
+
+
+def _upgrade_media_bubbles_with_duration_badge(
+    bubbles: Sequence[ChatBubble],
+    image: Any,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[ChatBubble]:
+    updated: list[ChatBubble] = []
+    for bubble in bubbles:
+        if bubble.side == "left" and bubble.message_type == "image":
+            badge = _ocr_media_duration_badge(
+                image,
+                (bubble.left, bubble.top, bubble.right, bubble.bottom),
+                runner=runner,
+            )
+            if badge is not None:
+                updated.append(
+                    ChatBubble(
+                        text=badge,
+                        left=bubble.left,
+                        top=bubble.top,
+                        right=bubble.right,
+                        bottom=bubble.bottom,
+                        side=bubble.side,
+                        message_type="video",
+                        role=bubble.role,
+                    )
+                )
+                continue
+        updated.append(bubble)
+    return updated
+
+
 def parse_visual_chat_bubbles(
     png: bytes,
     *,
@@ -2498,6 +2725,11 @@ def parse_visual_chat_bubbles(
         image=image,
     )
     if enable_bubble_fallback and not explicit_tsv:
+        bubbles = _upgrade_media_bubbles_with_duration_badge(
+            bubbles,
+            image,
+            runner=runner,
+        )
         bubbles = apply_incoming_white_bubble_fallback(
             bubbles,
             image,

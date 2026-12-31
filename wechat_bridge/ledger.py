@@ -1868,10 +1868,10 @@ class BridgeLedger:
         return str(row["last_reply_text"] or "")
 
     def get_visual_snapshot(self, chat_name: str) -> list[dict[str, Any]]:
-        keys = [chat_name]
         folded = _chat_open_key(chat_name)
-        if folded not in keys:
-            keys.append(folded)
+        keys = [folded] if folded else []
+        if chat_name and chat_name not in keys:
+            keys.append(chat_name)
         row = None
         with self.connection() as database:
             for key in keys:
@@ -1892,6 +1892,7 @@ class BridgeLedger:
         return [item for item in payload if isinstance(item, dict)]
 
     def set_visual_snapshot(self, chat_name: str, bubbles: list[dict[str, Any]]) -> None:
+        folded = _chat_open_key(chat_name)
         with self.connection() as database:
             database.execute(
                 """
@@ -1901,8 +1902,13 @@ class BridgeLedger:
                     bubbles_json=excluded.bubbles_json,
                     updated_at=excluded.updated_at
                 """,
-                (_chat_open_key(chat_name), json.dumps(bubbles, ensure_ascii=False), utc_now()),
+                (folded, json.dumps(bubbles, ensure_ascii=False), utc_now()),
             )
+            if chat_name and chat_name != folded:
+                database.execute(
+                    "DELETE FROM chat_visual_snapshots WHERE chat_name=?",
+                    (chat_name,),
+                )
 
     def get_visual_history(self, chat_name: str) -> list[dict[str, Any]]:
         with self.connection() as database:
