@@ -137,7 +137,13 @@ class VideoCallbackService:
 
     def dispatch_due(self) -> None:
         for row in self.ledger.due_video_callbacks():
-            self.dispatch(row["idempotency_key"])
+            try:
+                self.dispatch(row["idempotency_key"])
+            except Exception:
+                LOGGER.exception(
+                    "callback dispatch isolated failure key=%s",
+                    str(row.get("idempotency_key") or "")[:12],
+                )
 
     def dispatch(self, idempotency_key: str) -> dict[str, Any]:
         row = self.ledger.get_video_callback(idempotency_key)
@@ -166,6 +172,7 @@ class VideoCallbackService:
             )
         local_path: Path | None = None
         remote_path = ""
+        destination = self._callback_temp_path(row)
         try:
             local_path = self._download(row)
             self.ledger.mark_video_callback(
@@ -195,7 +202,10 @@ class VideoCallbackService:
                 self.ledger.close_video_session_for_task(task_id)
                 self.ledger.consume_task_lease(task_id, idempotency_key=idempotency_key)
             elif sender:
-                self.ledger.close_video_session(chat_name=str(row["receiver"]), sender=sender)
+                LOGGER.info(
+                    "callback completed without task binding receiver=%s; leaving sessions open",
+                    row["receiver"],
+                )
             else:
                 LOGGER.info(
                     "callback completed without task binding receiver=%s; leaving other sessions open",
@@ -230,9 +240,11 @@ class VideoCallbackService:
         finally:
             if remote_path:
                 self.sender.cleanup_remote(remote_path)
-            if local_path is not None:
+            for path in {local_path, destination}:
+                if path is None:
+                    continue
                 try:
-                    local_path.unlink(missing_ok=True)
+                    path.unlink(missing_ok=True)
                 except OSError:
                     LOGGER.warning("local callback video cleanup failed")
 
@@ -322,17 +334,28 @@ class VideoCallbackService:
                 except OSError:
                     LOGGER.warning("stale callback file cleanup failed name=%s", path.name)
 
+    def _callback_temp_path(self, row: dict[str, Any]) -> Path:
+        suffix = Path(str(row.get("filename") or "video.mp4")).suffix or ".mp4"
+        digest = hashlib.sha256(str(row["idempotency_key"]).encode()).hexdigest()
+        return self.temp_dir / f"{digest}{suffix}"
+
     def _download(self, row: dict[str, Any]) -> Path:
         if self.drive is None:
             raise DriveDownloadError("drive_not_configured", retryable=False)
-        suffix = Path(str(row.get("filename") or "video.mp4")).suffix or ".mp4"
-        destination = self.temp_dir / f"{row['idempotency_key'][:16]}{suffix}"
+        destination = self._callback_temp_path(row)
         max_bytes = self.settings.callback_max_mb * 1024 * 1024
         usage = shutil.disk_usage(self.settings.media_dir)
         if usage.free < max_bytes:
             raise DriveDownloadError("disk_space_low", retryable=True)
         self.ledger.mark_video_callback(row["idempotency_key"], "downloading")
-        return self.drive.download(row["file_id"], destination, max_bytes=max_bytes)
+        try:
+            return self.drive.download(row["file_id"], destination, max_bytes=max_bytes)
+        except Exception:
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError:
+                LOGGER.warning("partial callback download cleanup failed")
+            raise
 
     def _send_with_lock(self, receiver: str, local_path: Path) -> str:
         if not self.settings.device_name:

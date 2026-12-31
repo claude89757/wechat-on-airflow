@@ -15,9 +15,22 @@ ASCII_IDENTIFIER_CONTINUE = frozenset(
 )
 
 
+UNKNOWN_SENDER_NAMES = frozenset({"", "unknown"})
+CANCEL_PHRASES = ("取消任务", "结束任务", "不用了", "取消")
+
+
 def canonical_chat_name(name: str) -> str:
     stripped = MEMBER_COUNT_PATTERN.sub("", name.strip()).strip()
     return stripped or name.strip()
+
+
+def is_unknown_sender(sender: str | None) -> bool:
+    return (sender or "").strip().casefold() in UNKNOWN_SENDER_NAMES
+
+
+def is_ephemeral_group_identity(*, is_group: bool, sender: str | None) -> bool:
+    """Unknown group members must never share history, pairing, tasks, or quota."""
+    return bool(is_group) and is_unknown_sender(sender)
 
 
 def strip_unread_prefix(text: str) -> str:
@@ -104,6 +117,42 @@ def extract_user_reply_text(text: str) -> str:
     if len(lines) >= 2 and (lines[0].startswith("引用") or "的聊天记录" in lines[0]):
         return "\n".join(lines[1:]).strip() or lines[-1]
     return stripped
+
+
+def strip_bot_mentions(text: str, mention_names: tuple[str, ...]) -> str:
+    """Drop leading or trailing @bot mentions so group cancel phrases still match."""
+    value = (text or "").replace(FULLWIDTH_AT, "@").strip()
+    names = sorted(
+        {name.strip() for name in mention_names if name.strip()},
+        key=len,
+        reverse=True,
+    )
+    if not value or not names:
+        return value
+    changed = True
+    while changed and value:
+        changed = False
+        folded = value.casefold()
+        for name in names:
+            needle = "@" + name.replace(FULLWIDTH_AT, "@").casefold()
+            if folded.startswith(needle):
+                end = len(needle)
+                if end == len(folded) or not _is_ascii_identifier_continue(folded[end]):
+                    value = value[end:].lstrip(" \u2005:：,，")
+                    changed = True
+                    break
+            if folded.endswith(needle):
+                start = len(folded) - len(needle)
+                if start == 0 or folded[start - 1] not in EMAIL_LOCAL_CHARS:
+                    value = value[:start].rstrip(" \u2005:：,，")
+                    changed = True
+                    break
+    return value.strip()
+
+
+def is_cancel_phrase(text: str, mention_names: tuple[str, ...] = ()) -> bool:
+    cleaned = strip_bot_mentions(extract_user_reply_text(text), mention_names)
+    return cleaned in CANCEL_PHRASES
 
 
 def mentions_bot(text: str, mention_names: tuple[str, ...]) -> bool:

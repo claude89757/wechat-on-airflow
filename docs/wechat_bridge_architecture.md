@@ -80,7 +80,7 @@ Ownership rules:
 
 ## 2. End-to-end data flow
 
-Each bridge tick is: short phone sweep under the shared lock, group-video pairing, Drive upload, webhook or 售前客服 reply, text-reply dispatch, video-callback dispatch, then media cleanup. Default poll interval is 15 seconds. Lock hold budget is 20 seconds.
+Each bridge tick dispatches due replies and video callbacks first, then sweeps the phone with the shared lock acquired and released **per chat**, then group-video pairing, Drive upload, webhook or 售前客服 reply, and media cleanup. Default poll interval is 15 seconds. Lock hold budget is 20 seconds per chat, with a brief yield between chats so Sender and callbacks can take the phone.
 
 ### 2.1 Inbound recognition
 
@@ -112,13 +112,13 @@ When a video is admitted, unconsumed texts from the same user within 180 seconds
 
 Private videos enter `pending_export` immediately. Group videos enter `pending_export` only after pairing.
 
-1. Quota key is `private:<chat>` or `group:<sender>`. Default free limit is 1 (`WECHAT_BRIDGE_FREE_VIDEO_LIMIT`).
+1. Quota key is `private:<chat>` or `group:<chat>:<sender>`. Unknown group senders use an ephemeral per-event bucket and never share quota. Default free limit is 1 (`WECHAT_BRIDGE_FREE_VIDEO_LIMIT`).
 2. Consume is idempotent on `event_id`. Replay of the same event does not spend a second credit.
 3. If remaining free + paid credits is 0, the event becomes `quota_blocked` and the user gets one brief notice: `你的免费视频分析已经用过啦，付费开通很快就来，先发文字问我也行。`
 4. `PaidUnlockProvider` is currently `StubPaidUnlockProvider` (`available() == False`). Admin `POST /v1/wechat/quota` with `action=grant` can still add `paid_credits`.
 5. On first successful consume the bridge opens a video session (TTL default 7200s), issues a one-time Task Lease (TTL default 1800s), and sends `收到视频了，我先看一下。`
-6. The phone saves the video; the Pi copies it into the media cache. Failed exports stay `pending_export` with 30/60/120/300s backoff.
-7. Drive upload uses canonical names such as `私聊-Tt_<event8>.mp4` or `群聊-<发送者>_<event8>.mp4`.
+6. The phone saves the **target** inbound video bubble for that event (sender, bounds, duration). Ambiguous matches refuse export instead of saving another user's video. Failed exports stay `pending_export` with 30/60/120/300s backoff and become `export_failed` after `WECHAT_BRIDGE_VIDEO_EXPORT_MAX_ATTEMPTS` (default 3). After Save, the Pi picks the newest MP4 by `mtime`.
+7. Drive upload uses canonical names such as `私聊-Tt_<event16>.mp4` or `群聊-<发送者>_<event16>.mp4`.
 8. After webhook success, the local Pi copy is deleted only when `WECHAT_BRIDGE_CLEANUP_LOCAL_AFTER_DELIVERY` is true. Otherwise TTL/size cleanup applies (12h / 256MB by default). Callback temp files are always deleted immediately.
 9. Webhook JSON includes `gpt_project_name`, `session_title`, `drive_filename`, Drive file id and view link, plus `task_id`, `task_lease_token`, `task_lease_expires_at`, `callback_path`, and `callback_url`.
 

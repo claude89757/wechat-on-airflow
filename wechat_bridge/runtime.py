@@ -8,11 +8,12 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from wechat_bridge.companion import CompanionAgent, desk_context_key, desk_group_key
+from wechat_bridge.companion import CompanionAgent, desk_context_key
 from wechat_bridge.device_lock import DeviceLock
 from wechat_bridge.drive import DriveClient, DriveUploadError, upload_with_retry
 from wechat_bridge.http import ensure_loopback_no_proxy
 from wechat_bridge.ledger import BridgeLedger, coalesce_pending_text_rows, event_payload
+from wechat_bridge.matching import is_cancel_phrase, is_ephemeral_group_identity
 from wechat_bridge.media_cleanup import (
     PROTECTED_MEDIA_STATUSES,
     cleanup_media_directory,
@@ -36,8 +37,8 @@ from wechat_bridge.video_send import AppiumVideoSurface, NativeVideoSender
 from wechat_bridge.webhook import WebhookError, deliver_with_retry
 
 LOGGER = logging.getLogger(__name__)
-CANCEL_PHRASES = ("取消任务", "结束任务", "不用了", "取消")
 NON_VIDEO_MEDIA_TYPES = frozenset({"image", "voice", "sticker", "file", "link"})
+CHAT_LOCK_YIELD_SECONDS = 0.05
 
 
 class BridgeRuntime:
@@ -140,15 +141,26 @@ class BridgeRuntime:
             self._stop.wait(self.settings.poll_interval_seconds)
 
     def tick(self) -> None:
+        self._dispatch_queued_phone_work()
         self._sweep_phone()
         self.reader.pair_group_videos()
         self.reader.expire_unpaired_group_videos()
         self.ledger.expire_stale_task_leases()
+        self._dispatch_queued_phone_work()
         self._upload_videos()
         self._deliver_webhooks()
-        self.replies.dispatch_due()
-        self.callbacks.dispatch_due()
+        self._dispatch_queued_phone_work()
         self._cleanup_media_if_due()
+
+    def _dispatch_queued_phone_work(self) -> None:
+        try:
+            self.replies.dispatch_due()
+        except Exception:
+            LOGGER.exception("reply dispatch tick failed")
+        try:
+            self.callbacks.dispatch_due()
+        except Exception:
+            LOGGER.exception("video callback dispatch tick failed")
 
     def cleanup_media(self) -> list[Path]:
         protected = protected_media_paths(self.ledger.inbound_file_paths(PROTECTED_MEDIA_STATUSES))
@@ -167,46 +179,116 @@ class BridgeRuntime:
             return
         self.cleanup_media()
 
-    def _sweep_phone(self) -> None:
-        if not self.settings.device_name or not self.settings.chats_configured:
-            return
+    def _acquire_phone_lock(self) -> DeviceLock | None:
         lock = DeviceLock(self.settings.device_name, self.settings.lock_dir)
         try:
             acquired = lock.acquire(timeout=0)
         except FileNotFoundError:
             LOGGER.warning("shared phone lock directory is unavailable")
-            return
+            return None
         if not acquired:
             LOGGER.info("skipping reader sweep; phone is owned by another worker")
+            return None
+        return lock
+
+    def _release_phone_lock(self, lock: DeviceLock) -> None:
+        held = lock.held_seconds()
+        lock.release()
+        if held > self.settings.max_lock_seconds:
+            LOGGER.warning("reader held phone lock for %.1fs", held)
+
+    def _sweep_phone(self) -> None:
+        if not self.settings.device_name or not self.settings.chats_configured:
             return
-        deadline = time.monotonic() + self.settings.max_lock_seconds
+        lock = self._acquire_phone_lock()
+        if lock is None:
+            return
+        surface = None
+        messages: list = []
+        chats: list[str] = []
         try:
-            self.reader.sweep(deadline=deadline)
-            self._promote_paired_private_video_leases()
-            pending_video = self.ledger.due_inbound(("pending_export",), limit=1)
-            if pending_video:
-                event_id = str(pending_video[0].get("event_id") or "")
-                if time.monotonic() >= deadline:
-                    LOGGER.info(
-                        "video export deferred due to lock budget event_id=%s chat=%s",
-                        event_id[:12],
-                        pending_video[0].get("chat_name"),
+            messages = self.reader.collect_notifications()
+            if self.reader.chat_surface_factory:
+                surface = self.reader.chat_surface_factory()
+                target_chats = getattr(surface, "target_chats", None)
+                if callable(target_chats):
+                    chats = list(
+                        target_chats(
+                            self.settings.allowlisted_chats,
+                            self.settings.group_prefixes,
+                        )
                     )
                 else:
-                    LOGGER.info(
-                        "pending video remained after sweep; retrying export event_id=%s",
-                        event_id[:12],
+                    ui_messages = surface.collect(
+                        self.settings.allowlisted_chats,
+                        self.settings.self_display_names,
+                        self.settings.group_prefixes,
                     )
-                    surface = self._chat_surface()
+                    messages = [*messages, *ui_messages]
+        finally:
+            self._release_phone_lock(lock)
+        self.reader.persist_messages(messages)
+        self._dispatch_queued_phone_work()
+        collect_chat = getattr(surface, "collect_chat", None) if surface is not None else None
+        try:
+            if callable(collect_chat):
+                for chat_name in chats:
+                    chat_lock = self._acquire_phone_lock()
+                    if chat_lock is None:
+                        LOGGER.info("chat sweep deferred; phone is busy chat=%s", chat_name)
+                        break
                     try:
+                        deadline = time.monotonic() + self.settings.max_lock_seconds
+                        ui_messages = collect_chat(
+                            chat_name,
+                            self.settings.allowlisted_chats,
+                            self.settings.self_display_names,
+                            self.settings.group_prefixes,
+                        )
+                        self.reader.persist_messages(ui_messages)
+                        self.reader.pair_group_videos()
+                        self._promote_paired_private_video_leases()
+                        self._export_pending_for_chat(surface, chat_name, deadline=deadline)
+                    finally:
+                        self._release_phone_lock(chat_lock)
+                    self._dispatch_queued_phone_work()
+                    time.sleep(CHAT_LOCK_YIELD_SECONDS)
+            else:
+                export_lock = self._acquire_phone_lock()
+                if export_lock is not None:
+                    try:
+                        deadline = time.monotonic() + self.settings.max_lock_seconds
+                        self.reader.pair_group_videos()
+                        self._promote_paired_private_video_leases()
+                        pending_video = self.ledger.due_inbound(("pending_export",), limit=1)
+                        if pending_video and surface is not None:
+                            self.reader.export_pending(surface, deadline=deadline)
+                    finally:
+                        self._release_phone_lock(export_lock)
+            if surface is not None:
+                remain_lock = self._acquire_phone_lock()
+                if remain_lock is not None:
+                    try:
+                        deadline = time.monotonic() + self.settings.max_lock_seconds
                         self.reader.export_pending(surface, deadline=deadline)
                     finally:
-                        surface.close()
+                        self._release_phone_lock(remain_lock)
         finally:
-            held = lock.held_seconds()
-            lock.release()
-            if held > self.settings.max_lock_seconds:
-                LOGGER.warning("reader held phone lock for %.1fs", held)
+            if surface is not None:
+                surface.close()
+
+    def _export_pending_for_chat(self, surface, chat_name: str, *, deadline: float) -> None:
+        for row in self.ledger.due_inbound(("pending_export",), limit=3):
+            if str(row.get("chat_name") or "") != chat_name:
+                continue
+            if time.monotonic() >= deadline:
+                LOGGER.info(
+                    "video export deferred due to lock budget event_id=%s chat=%s",
+                    str(row.get("event_id") or "")[:12],
+                    chat_name,
+                )
+                return
+            self.reader._export_video(row, surface)
 
     def _upload_videos(self) -> None:
         if self.drive is None:
@@ -214,56 +296,81 @@ class BridgeRuntime:
                 self.ledger.update_inbound(row["event_id"], delivery_status="pending_webhook")
             return
         for row in self.ledger.due_inbound(("pending_upload",), limit=3):
-            local = row.get("local_file_path")
-            if not local or not Path(local).is_file():
-                self.ledger.update_inbound(
-                    row["event_id"],
-                    delivery_status="pending_export",
-                    last_error="local_video_missing",
-                )
-                continue
-            remote_name = drive_filename(
-                is_group=bool(row.get("is_group")),
-                username=username_for_event(
-                    chat_name=str(row["chat_name"]),
-                    sender=str(row["sender"]),
-                    is_group=bool(row.get("is_group")),
-                ),
-                event_id=str(row["event_id"]),
-                suffix=Path(local).suffix or ".mp4",
-            )
             try:
-                uploaded = upload_with_retry(
-                    self.drive,
-                    Path(local),
-                    attempts=self.settings.drive_max_attempts,
-                    remote_name=remote_name,
+                self._upload_one_video(row)
+            except Exception:
+                LOGGER.exception(
+                    "video upload isolated failure event_id=%s",
+                    str(row.get("event_id") or "")[:12],
                 )
-            except DriveUploadError as exc:
-                retry_at = None
-                status = "failed" if not exc.retryable else "pending_upload"
-                if exc.retryable:
-                    retry_at = (
-                        (datetime.now(UTC) + timedelta(seconds=30))
-                        .replace(microsecond=0)
-                        .isoformat()
-                        .replace("+00:00", "Z")
-                    )
-                self.ledger.update_inbound(
-                    row["event_id"],
-                    delivery_status=status,
-                    last_error=str(exc),
-                    next_attempt_at=retry_at,
-                    attempt_count=int(row["attempt_count"]) + 1,
-                )
-                continue
+                self._backoff_inbound(row, status="pending_upload", error="upload_isolated_failure")
+
+    def _upload_one_video(self, row: dict) -> None:
+        local = row.get("local_file_path")
+        if not local or not Path(local).is_file():
             self.ledger.update_inbound(
                 row["event_id"],
-                google_drive_file_id=uploaded["file_id"],
-                google_drive_web_view_link=uploaded["web_view_link"],
-                delivery_status="pending_webhook",
-                last_error=None,
+                delivery_status="pending_export",
+                last_error="local_video_missing",
             )
+            return
+        remote_name = drive_filename(
+            is_group=bool(row.get("is_group")),
+            username=username_for_event(
+                chat_name=str(row["chat_name"]),
+                sender=str(row["sender"]),
+                is_group=bool(row.get("is_group")),
+            ),
+            event_id=str(row["event_id"]),
+            suffix=Path(local).suffix or ".mp4",
+        )
+        try:
+            uploaded = upload_with_retry(
+                self.drive,
+                Path(local),
+                attempts=self.settings.drive_max_attempts,
+                remote_name=remote_name,
+            )
+        except DriveUploadError as exc:
+            retry_at = None
+            status = "failed" if not exc.retryable else "pending_upload"
+            if exc.retryable:
+                retry_at = (
+                    (datetime.now(UTC) + timedelta(seconds=30))
+                    .replace(microsecond=0)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+            self.ledger.update_inbound(
+                row["event_id"],
+                delivery_status=status,
+                last_error=str(exc),
+                next_attempt_at=retry_at,
+                attempt_count=int(row["attempt_count"]) + 1,
+            )
+            return
+        self.ledger.update_inbound(
+            row["event_id"],
+            google_drive_file_id=uploaded["file_id"],
+            google_drive_web_view_link=uploaded["web_view_link"],
+            delivery_status="pending_webhook",
+            last_error=None,
+        )
+
+    def _backoff_inbound(self, row: dict, *, status: str, error: str) -> None:
+        retry_at = (
+            (datetime.now(UTC) + timedelta(seconds=20))
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        self.ledger.update_inbound(
+            row["event_id"],
+            delivery_status=status,
+            last_error=error,
+            next_attempt_at=retry_at,
+            attempt_count=int(row.get("attempt_count") or 0) + 1,
+        )
 
     def _promote_paired_private_video_leases(self) -> None:
         for status in ("pending_export", "pending_upload", "pending_webhook"):
@@ -293,9 +400,18 @@ class BridgeRuntime:
                 continue
             message_type = str(row.get("message_type") or "")
             if message_type == "text":
+                chat_name = str(row.get("chat_name") or "")
+                sender = str(row.get("sender") or "")
+                if is_ephemeral_group_identity(
+                    is_group=bool(row.get("is_group")),
+                    sender=sender,
+                ):
+                    processed.add(event_id)
+                    self._deliver_text_turn(row, [row])
+                    continue
                 batch = self.ledger.pending_inbound_texts(
-                    chat_name=str(row.get("chat_name") or ""),
-                    sender=str(row.get("sender") or ""),
+                    chat_name=chat_name,
+                    sender=sender,
                 )
                 if not batch:
                     processed.add(event_id)
@@ -322,9 +438,29 @@ class BridgeRuntime:
                     message_type,
                 )
                 continue
-            self._deliver_webhook_row(row)
+            try:
+                self._deliver_webhook_row(row)
+            except Exception:
+                LOGGER.exception("webhook isolated failure event_id=%s", event_id[:12])
+                self._backoff_inbound(
+                    row, status="pending_webhook", error="webhook_isolated_failure"
+                )
 
     def _deliver_text_turn(self, combined: dict, batch: list[dict]) -> None:
+        try:
+            self._deliver_text_turn_inner(combined, batch)
+        except Exception:
+            LOGGER.exception(
+                "text turn isolated failure event_id=%s",
+                str(combined.get("event_id") or "")[:12],
+            )
+            self._backoff_inbound(
+                combined,
+                status="pending_webhook",
+                error="text_turn_isolated_failure",
+            )
+
+    def _deliver_text_turn_inner(self, combined: dict, batch: list[dict]) -> None:
         if self._maybe_cancel_active_task(combined, batch):
             return
         route = self.leases.route_follow_up_text(combined)
@@ -451,6 +587,11 @@ class BridgeRuntime:
         for row in self.ledger.pending_inbound_texts():
             chat_name = str(row.get("chat_name") or "")
             sender = str(row.get("sender") or "")
+            if is_ephemeral_group_identity(
+                is_group=bool(row.get("is_group")),
+                sender=sender,
+            ):
+                continue
             key = (chat_name, sender)
             if key in seen:
                 continue
@@ -481,15 +622,20 @@ class BridgeRuntime:
 
     def _maybe_cancel_active_task(self, combined: dict, batch: list[dict]) -> bool:
         text = str(combined.get("text") or "").strip()
-        if text not in CANCEL_PHRASES:
+        if not is_cancel_phrase(text, self.settings.mention_names):
             return False
         chat_name = str(combined.get("chat_name") or "")
         sender = str(combined.get("sender") or "")
+        if is_ephemeral_group_identity(
+            is_group=bool(combined.get("is_group")),
+            sender=sender,
+        ):
+            return False
         task = self.ledger.get_active_task_lease(chat_name=chat_name, sender=sender)
         if task is None:
             return False
         self.ledger.expire_task_lease(str(task["task_id"]), reason="user_cancelled")
-        self.ledger.close_video_session(chat_name=chat_name, sender=sender)
+        self.ledger.close_video_session_for_event(str(task["event_id"]))
         self.replies.enqueue(
             receiver=chat_name,
             messages=[brief_reply(TASK_CANCELLED_REPLY)],
@@ -558,27 +704,26 @@ class BridgeRuntime:
             return False
         chat_name = str(row.get("chat_name") or "")
         sender = str(row.get("sender") or "")
-        if self.ledger.get_active_task_lease(chat_name=chat_name, sender=sender):
+        is_group = bool(row.get("is_group"))
+        ephemeral = is_ephemeral_group_identity(is_group=is_group, sender=sender)
+        if not ephemeral and self.ledger.get_active_task_lease(chat_name=chat_name, sender=sender):
             return False
-        if self.ledger.has_active_video_session(chat_name=chat_name, sender=sender):
+        if not ephemeral and self.ledger.has_active_video_session(
+            chat_name=chat_name, sender=sender
+        ):
             latest = self.ledger.get_latest_task_lease(chat_name=chat_name, sender=sender)
             if latest is None:
                 return False
         text = str(row.get("text") or "")
-        is_group = bool(row.get("is_group"))
         context_key = desk_context_key(
             chat_name=chat_name,
             is_group=is_group,
             sender=sender,
         )
-        allowed = self.ledger.companion_allowed(
-            context_key,
-            cooldown_seconds=self.settings.companion_cooldown_seconds,
-            hourly_limit=self.settings.companion_hourly_limit,
-        )
-        if is_group:
-            allowed = allowed and self.ledger.companion_allowed(
-                desk_group_key(chat_name=chat_name),
+        allowed = True
+        if not ephemeral:
+            allowed = self.ledger.companion_allowed(
+                context_key,
                 cooldown_seconds=self.settings.companion_cooldown_seconds,
                 hourly_limit=self.settings.companion_hourly_limit,
             )
@@ -602,7 +747,7 @@ class BridgeRuntime:
                 retry_at,
             )
             return True
-        history = self.ledger.companion_history(context_key)
+        history = [] if ephemeral else self.ledger.companion_history(context_key)
         reply = None
         if self.settings.companion_enabled:
             reply = self.companion.reply(text, history=history, group=is_group)
@@ -615,11 +760,10 @@ class BridgeRuntime:
             idempotency_key=f"companion:{row['event_id']}",
         )
         if status in {200, 202}:
-            self.ledger.record_companion_reply(context_key, reply)
-            if is_group:
-                self.ledger.record_companion_reply(desk_group_key(chat_name=chat_name), reply)
-            self.ledger.append_companion_history(context_key, role="user", text=text)
-            self.ledger.append_companion_history(context_key, role="assistant", text=reply)
+            if not ephemeral:
+                self.ledger.record_companion_reply(context_key, reply)
+                self.ledger.append_companion_history(context_key, role="user", text=text)
+                self.ledger.append_companion_history(context_key, role="assistant", text=reply)
             self.ledger.update_inbound(
                 row["event_id"],
                 delivery_status="delivered",

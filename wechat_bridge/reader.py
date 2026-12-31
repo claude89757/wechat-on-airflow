@@ -21,6 +21,7 @@ from wechat_bridge.matching import (
     chat_is_allowlisted,
     chat_is_group,
     extract_user_reply_text,
+    is_ephemeral_group_identity,
     matches_group_prefix,
     mentions_bot,
     names_contain,
@@ -41,19 +42,21 @@ from wechat_bridge.visual_chat import (
     ChatBubble,
     MediaRegion,
     OcrBox,
+    VideoBubbleAmbiguityError,
     chat_list_ocr_bounds,
     find_ocr_label_in_word_lines,
     header_matches_chat_name,
     is_duration_badge,
     is_garbled_ocr_text,
     is_outgoing_video_bounds,
-    latest_inbound_video_bubble,
+    match_inbound_video_bubble,
     ocr_image_tsv,
     parse_tesseract_tsv,
     parse_tesseract_word_lines,
     parse_visual_chat_bubbles,
     png_image_size,
     verify_chat_header,
+    video_duration_seconds_from_text,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -93,6 +96,7 @@ class IncomingMessage:
     top: int = 0
     right: int = 0
     bottom: int = 0
+    duration_seconds: int | None = None
 
 
 class ChatSurface(Protocol):
@@ -104,6 +108,19 @@ class ChatSurface(Protocol):
     ) -> list[IncomingMessage]: ...
 
     def save_latest_video(self, chat_name: str) -> None: ...
+
+    def save_target_video(
+        self,
+        chat_name: str,
+        *,
+        sender: str = "",
+        is_group: bool = False,
+        left: int = 0,
+        top: int = 0,
+        right: int = 0,
+        bottom: int = 0,
+        duration_seconds: int | None = None,
+    ) -> None: ...
 
     def close(self) -> None: ...
 
@@ -137,6 +154,21 @@ class NotificationSurface:
         return messages
 
     def save_latest_video(self, chat_name: str) -> None:
+        raise AdbError(f"notification surface cannot save video for {chat_name}")
+
+    def save_target_video(
+        self,
+        chat_name: str,
+        *,
+        sender: str = "",
+        is_group: bool = False,
+        left: int = 0,
+        top: int = 0,
+        right: int = 0,
+        bottom: int = 0,
+        duration_seconds: int | None = None,
+    ) -> None:
+        _ = (sender, is_group, left, top, right, bottom, duration_seconds)
         raise AdbError(f"notification surface cannot save video for {chat_name}")
 
     def close(self) -> None:
@@ -185,39 +217,65 @@ class AppiumChatSurface:
         messages: list[IncomingMessage] = []
         received_at = utc_now()
         self._ensure_wechat_foreground()
-        for chat_name in self._target_chats(allowlisted_chats, group_prefixes):
-            if self._should_skip_backed_off_chat(chat_name, allowlisted_chats):
-                LOGGER.info("skipping backed-off chat=%s reason=open_failure_backoff", chat_name)
-                continue
-            started = time.monotonic()
-            try:
-                if not self.open_chat(chat_name):
-                    LOGGER.warning("chat was not opened chat=%s", chat_name)
-                    self._record_chat_open_failure(chat_name, allowlisted_chats, "open_failed")
-                    self._return_to_chats()
-                    continue
-                self._record_chat_open_success(chat_name)
-                messages.extend(
-                    self._read_open_chat(
-                        chat_name,
-                        self_display_names,
-                        received_at,
-                        allowlisted_chats,
-                        group_prefixes,
-                    )
-                )
-                self._return_to_chats()
-            except Exception as exc:
-                LOGGER.warning("chat sweep failed chat=%s error=%s", chat_name, type(exc).__name__)
-                self._record_chat_open_failure(chat_name, allowlisted_chats, type(exc).__name__)
-                self._return_to_chats()
-            finally:
-                LOGGER.info(
-                    "chat_read_ms chat=%s duration_ms=%s",
+        for chat_name in self.target_chats(allowlisted_chats, group_prefixes):
+            messages.extend(
+                self.collect_chat(
                     chat_name,
-                    int((time.monotonic() - started) * 1000),
+                    allowlisted_chats,
+                    self_display_names,
+                    group_prefixes,
+                    received_at=received_at,
                 )
+            )
         return messages
+
+    def target_chats(
+        self,
+        allowlisted_chats: tuple[str, ...],
+        group_prefixes: tuple[str, ...] = (),
+    ) -> list[str]:
+        return self._target_chats(allowlisted_chats, group_prefixes)
+
+    def collect_chat(
+        self,
+        chat_name: str,
+        allowlisted_chats: tuple[str, ...],
+        self_display_names: tuple[str, ...],
+        group_prefixes: tuple[str, ...] = (),
+        *,
+        received_at: str | None = None,
+    ) -> list[IncomingMessage]:
+        if self._should_skip_backed_off_chat(chat_name, allowlisted_chats):
+            LOGGER.info("skipping backed-off chat=%s reason=open_failure_backoff", chat_name)
+            return []
+        started = time.monotonic()
+        try:
+            if not self.open_chat(chat_name):
+                LOGGER.warning("chat was not opened chat=%s", chat_name)
+                self._record_chat_open_failure(chat_name, allowlisted_chats, "open_failed")
+                self._return_to_chats()
+                return []
+            self._record_chat_open_success(chat_name)
+            messages = self._read_open_chat(
+                chat_name,
+                self_display_names,
+                received_at or utc_now(),
+                allowlisted_chats,
+                group_prefixes,
+            )
+            self._return_to_chats()
+            return messages
+        except Exception as exc:
+            LOGGER.warning("chat sweep failed chat=%s error=%s", chat_name, type(exc).__name__)
+            self._record_chat_open_failure(chat_name, allowlisted_chats, type(exc).__name__)
+            self._return_to_chats()
+            return []
+        finally:
+            LOGGER.info(
+                "chat_read_ms chat=%s duration_ms=%s",
+                chat_name,
+                int((time.monotonic() - started) * 1000),
+            )
 
     def _ensure_wechat_foreground(self) -> None:
         driver = getattr(self.operator, "driver", None)
@@ -461,9 +519,97 @@ class AppiumChatSurface:
             raise RuntimeError(f"chat header was not verified for {chat_name}")
         driver = self.operator.driver
         size = driver.get_window_size()
+        tap = self._latest_video_tap(size)
+        self._save_opened_video(chat_name, tap)
+
+    def save_target_video(
+        self,
+        chat_name: str,
+        *,
+        sender: str = "",
+        is_group: bool = False,
+        left: int = 0,
+        top: int = 0,
+        right: int = 0,
+        bottom: int = 0,
+        duration_seconds: int | None = None,
+    ) -> None:
+        if not self.open_chat(chat_name):
+            raise RuntimeError(f"chat header was not verified for {chat_name}")
+        size = self.operator.driver.get_window_size()
+        tap = self._target_video_tap(
+            size,
+            chat_name=chat_name,
+            sender=sender,
+            is_group=is_group,
+            left=left,
+            top=top,
+            right=right,
+            bottom=bottom,
+            duration_seconds=duration_seconds,
+        )
+        self._save_opened_video(chat_name, tap)
+
+    def _latest_video_tap(self, size: dict[str, int]) -> tuple[int, int]:
+        return self._target_video_tap(size, chat_name="", sender="", is_group=False)
+
+    def _target_video_tap(
+        self,
+        size: dict[str, int],
+        *,
+        chat_name: str,
+        sender: str,
+        is_group: bool,
+        left: int = 0,
+        top: int = 0,
+        right: int = 0,
+        bottom: int = 0,
+        duration_seconds: int | None = None,
+    ) -> tuple[int, int]:
+        png = self._screenshot_png()
+        if png:
+            bubbles, parsed_size = parse_visual_chat_bubbles(
+                png,
+                enable_bubble_fallback=False,
+            )
+            messages = visual_bubbles_to_messages(
+                bubbles,
+                chat_name=chat_name or "chat",
+                received_at="",
+                is_group=is_group,
+                screen_width=parsed_size[0],
+            )
+            attributed = {
+                (item.left, item.top, item.right, item.bottom): item.sender
+                for item in messages
+                if item.message_type == "video"
+            }
+            try:
+                video = match_inbound_video_bubble(
+                    bubbles,
+                    screen_width=parsed_size[0],
+                    sender=sender,
+                    is_group=is_group,
+                    left=left,
+                    top=top,
+                    right=right,
+                    bottom=bottom,
+                    duration_seconds=duration_seconds,
+                    attributed_senders=attributed,
+                )
+                return video.tap_point
+            except VideoBubbleAmbiguityError:
+                has_target = bool(sender or left or top or right or bottom or duration_seconds)
+                if has_target or is_group:
+                    raise
+        LOGGER.warning("left-side video bubble was not detected; using visual fallback tap")
+        return (int(size["width"] * 0.32), int(size["height"] * 0.62))
+
+    def _save_opened_video(self, chat_name: str, tap: tuple[int, int]) -> None:
+        driver = self.operator.driver
+        size = driver.get_window_size()
         width = int(size["width"])
         height = int(size["height"])
-        tap = self._latest_video_tap(size)
         driver.tap([tap])
         time.sleep(1.5)
         try:
@@ -486,19 +632,6 @@ class AppiumChatSurface:
             except Exception:
                 pass
         self.operator.return_to_chats()
-
-    def _latest_video_tap(self, size: dict[str, int]) -> tuple[int, int]:
-        png = self._screenshot_png()
-        if png:
-            bubbles, parsed_size = parse_visual_chat_bubbles(
-                png,
-                enable_bubble_fallback=False,
-            )
-            video = latest_inbound_video_bubble(bubbles, screen_width=parsed_size[0])
-            if video is not None:
-                return video.tap_point
-        LOGGER.warning("left-side video bubble was not detected; using visual fallback tap")
-        return (int(size["width"] * 0.32), int(size["height"] * 0.62))
 
     def _click_save_video_accessibility(self) -> bool:
         driver = self.operator.driver
@@ -770,6 +903,7 @@ def parse_chat_page_source(
                 top=_bounds_value(bounds, 1),
                 right=_bounds_value(bounds, 2),
                 bottom=_bounds_value(bounds, 3),
+                duration_seconds=video_duration_seconds_from_text(reply_text),
             )
         )
         previous_bottom = bottom
@@ -873,6 +1007,7 @@ def visual_bubbles_to_messages(
                 top=bubble.top,
                 right=bubble.right,
                 bottom=bubble.bottom,
+                duration_seconds=video_duration_seconds_from_text(reply_text),
             )
         )
         previous_bottom = bubble.bottom
@@ -900,6 +1035,16 @@ class InboundReader:
         self.clock = clock or (lambda: datetime.now(UTC))
         self.quota = quota
         self.reply_enqueue = reply_enqueue
+
+    def persist_messages(self, messages: list[IncomingMessage]) -> list[str]:
+        return self._persist(messages)
+
+    def collect_notifications(self) -> list[IncomingMessage]:
+        return self.notification_surface.collect(
+            self.settings.allowlisted_chats,
+            self.settings.self_display_names,
+            self.settings.group_prefixes,
+        )
 
     def sweep(self, *, deadline: float) -> list[str]:
         recorded: list[str] = []
@@ -1013,6 +1158,11 @@ class InboundReader:
                     "is_group": prepared.is_group,
                     "mentioned_bot": prepared.mentioned_bot,
                     "paired_text": prepared.paired_text or None,
+                    "bubble_left": prepared.left,
+                    "bubble_top": prepared.top,
+                    "bubble_right": prepared.right,
+                    "bubble_bottom": prepared.bottom,
+                    "duration_seconds": prepared.duration_seconds,
                 }
             )
             if outcome == "duplicate":
@@ -1162,6 +1312,7 @@ class InboundReader:
             chat_name=str(current["chat_name"]),
             sender=str(current["sender"]),
             is_group=bool(current.get("is_group")),
+            event_id=str(current["event_id"]),
         )
         result = self.quota.consume(user_key, str(current["event_id"]))
         if not result.allowed:
@@ -1195,6 +1346,16 @@ class InboundReader:
         return True
 
     def _attach_or_supersede_pre_video_texts(self, row: dict) -> None:
+        if is_ephemeral_group_identity(
+            is_group=bool(row.get("is_group")),
+            sender=str(row.get("sender") or ""),
+        ):
+            LOGGER.info(
+                "skipped unknown-sender video pairing chat=%s event_id=%s",
+                row.get("chat_name"),
+                str(row.get("event_id") or "")[:12],
+            )
+            return
         window = self.settings.group_video_pair_window_seconds
         paired = self.ledger.consume_recent_pre_video_texts(
             chat_name=str(row["chat_name"]),
@@ -1267,6 +1428,11 @@ class InboundReader:
         now = self.clock()
         pending_videos = self.ledger.due_inbound(("pending_pair",), limit=50)
         for video in pending_videos:
+            if is_ephemeral_group_identity(
+                is_group=True,
+                sender=str(video.get("sender") or ""),
+            ):
+                continue
             mention = self._matching_mention(video, window_seconds=window, now=now)
             if mention is None:
                 continue
@@ -1360,13 +1526,30 @@ class InboundReader:
                 destination_dir=self.settings.media_dir,
                 event_id=event_id,
                 timeout_seconds=min(self.settings.video_export_timeout_seconds, 20.0),
-                save_video=lambda: surface.save_latest_video(row["chat_name"]),
+                save_video=lambda: self._save_target_video(surface, row),
             )
         except Exception as exc:
             LOGGER.error(
                 "video export failed event_id=%s error=%s", event_id[:12], type(exc).__name__
             )
             attempt_count = int(row.get("attempt_count") or 0) + 1
+            unrecoverable = isinstance(exc, VideoBubbleAmbiguityError)
+            exhausted = attempt_count >= self.settings.video_export_max_attempts
+            if unrecoverable or exhausted:
+                self.ledger.update_inbound(
+                    event_id,
+                    last_error=type(exc).__name__,
+                    delivery_status="export_failed",
+                    attempt_count=attempt_count,
+                    next_attempt_at=None,
+                )
+                LOGGER.info(
+                    "video export failed permanently event_id=%s attempt=%s reason=%s",
+                    event_id[:12],
+                    attempt_count,
+                    type(exc).__name__,
+                )
+                return
             retry_at = video_export_retry_at(attempt_count)
             self.ledger.update_inbound(
                 event_id,
@@ -1396,6 +1579,24 @@ class InboundReader:
             row.get("chat_name"),
             next_status,
         )
+
+    def _save_target_video(self, surface: ChatSurface, row: dict) -> None:
+        save_target = getattr(surface, "save_target_video", None)
+        duration = row.get("duration_seconds")
+        duration_seconds = int(duration) if duration not in {None, ""} else None
+        if callable(save_target):
+            save_target(
+                str(row["chat_name"]),
+                sender=str(row.get("sender") or ""),
+                is_group=bool(row.get("is_group")),
+                left=int(row.get("bubble_left") or 0),
+                top=int(row.get("bubble_top") or 0),
+                right=int(row.get("bubble_right") or 0),
+                bottom=int(row.get("bubble_bottom") or 0),
+                duration_seconds=duration_seconds,
+            )
+            return
+        surface.save_latest_video(str(row["chat_name"]))
 
 
 _BOUNDS_PATTERN = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")

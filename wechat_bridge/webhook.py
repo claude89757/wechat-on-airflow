@@ -30,8 +30,17 @@ def sign_body(secret: str, timestamp: str, body: bytes) -> str:
     return f"sha256={digest}"
 
 
-def webhook_headers(secret: str, body: bytes, *, timestamp: str | None = None) -> dict[str, str]:
+def webhook_headers(
+    secret: str,
+    body: bytes,
+    *,
+    timestamp: str | None = None,
+    idempotency_key: str = "",
+) -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
+    cleaned_key = (idempotency_key or "").strip()
+    if cleaned_key:
+        headers["X-Idempotency-Key"] = cleaned_key
     if not secret:
         return headers
     stamp = timestamp or str(int(time.time()))
@@ -59,7 +68,11 @@ def post_event(
         response = client.post(
             url,
             data=body,
-            headers=webhook_headers(secret, body),
+            headers=webhook_headers(
+                secret,
+                body,
+                idempotency_key=str(payload.get("event_id") or ""),
+            ),
             timeout=timeout,
         )
     except requests.RequestException as exc:

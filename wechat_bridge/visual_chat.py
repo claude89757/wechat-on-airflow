@@ -2366,11 +2366,15 @@ def parse_visual_chat_bubbles(
     return bubbles, (width, height)
 
 
-def latest_inbound_video_bubble(
+class VideoBubbleAmbiguityError(RuntimeError):
+    """Raised when the target inbound video cannot be uniquely identified."""
+
+
+def inbound_video_bubbles(
     bubbles: Iterable[ChatBubble],
     *,
     screen_width: int = 0,
-) -> ChatBubble | None:
+) -> list[ChatBubble]:
     videos = []
     for item in bubbles:
         if item.side != "left" or item.message_type != "video":
@@ -2395,9 +2399,127 @@ def latest_inbound_video_bubble(
         ):
             continue
         videos.append(item)
+    return videos
+
+
+def latest_inbound_video_bubble(
+    bubbles: Iterable[ChatBubble],
+    *,
+    screen_width: int = 0,
+) -> ChatBubble | None:
+    videos = inbound_video_bubbles(bubbles, screen_width=screen_width)
     if not videos:
         return None
     return max(videos, key=lambda item: item.bottom)
+
+
+def video_duration_seconds_from_text(text: str) -> int | None:
+    stripped = (text or "").strip()
+    if not is_duration_badge(stripped):
+        return None
+    minutes, seconds = stripped.split(":")
+    return int(minutes) * 60 + int(seconds)
+
+
+def _bounds_iou(
+    left_a: int,
+    top_a: int,
+    right_a: int,
+    bottom_a: int,
+    left_b: int,
+    top_b: int,
+    right_b: int,
+    bottom_b: int,
+) -> float:
+    inter_left = max(left_a, left_b)
+    inter_top = max(top_a, top_b)
+    inter_right = min(right_a, right_b)
+    inter_bottom = min(bottom_a, bottom_b)
+    inter_w = max(inter_right - inter_left, 0)
+    inter_h = max(inter_bottom - inter_top, 0)
+    intersection = inter_w * inter_h
+    if intersection <= 0:
+        return 0.0
+    area_a = max(right_a - left_a, 1) * max(bottom_a - top_a, 1)
+    area_b = max(right_b - left_b, 1) * max(bottom_b - top_b, 1)
+    return intersection / float(area_a + area_b - intersection)
+
+
+def _has_target_bounds(left: int, top: int, right: int, bottom: int) -> bool:
+    return right > left and bottom > top
+
+
+def match_inbound_video_bubble(
+    bubbles: Iterable[ChatBubble],
+    *,
+    screen_width: int = 0,
+    sender: str = "",
+    is_group: bool = False,
+    left: int = 0,
+    top: int = 0,
+    right: int = 0,
+    bottom: int = 0,
+    duration_seconds: int | None = None,
+    attributed_senders: dict[tuple[int, int, int, int], str] | None = None,
+) -> ChatBubble:
+    """Pick the inbound video bubble that belongs to one recorded event.
+
+    Group chats match a left-side bubble attributed to ``sender`` and, when
+    available, stored bounds or duration. Private chats match by bounds,
+    duration, then vertical rank. Multiple remaining candidates raise
+    ``VideoBubbleAmbiguityError`` instead of exporting the wrong video.
+    """
+    candidates = inbound_video_bubbles(bubbles, screen_width=screen_width)
+    if not candidates:
+        raise VideoBubbleAmbiguityError("inbound video bubble was not found")
+    sender_map = attributed_senders or {}
+    target_sender = (sender or "").strip()
+    if is_group and target_sender and target_sender.casefold() != "unknown":
+        attributed = []
+        for item in candidates:
+            observed = sender_map.get((item.left, item.top, item.right, item.bottom), "")
+            if observed.strip().casefold() == target_sender.casefold():
+                attributed.append(item)
+        if not attributed:
+            raise VideoBubbleAmbiguityError(
+                "no inbound video bubble matched the target group sender"
+            )
+        candidates = attributed
+    bounds_known = _has_target_bounds(left, top, right, bottom)
+    if bounds_known:
+        overlapping = [
+            item
+            for item in candidates
+            if _bounds_iou(left, top, right, bottom, item.left, item.top, item.right, item.bottom)
+            >= 0.25
+        ]
+        if overlapping:
+            candidates = overlapping
+        elif len(candidates) > 1:
+            raise VideoBubbleAmbiguityError(
+                "stored video bounds did not uniquely match a visible bubble"
+            )
+    if duration_seconds is not None:
+        duration_matches = [
+            item
+            for item in candidates
+            if video_duration_seconds_from_text(item.text) == int(duration_seconds)
+        ]
+        if duration_matches:
+            candidates = duration_matches
+        elif len(candidates) > 1:
+            raise VideoBubbleAmbiguityError(
+                "stored video duration did not uniquely match a visible bubble"
+            )
+    if len(candidates) == 1:
+        return candidates[0]
+    if not is_group and not bounds_known and duration_seconds is None:
+        ranked = sorted(candidates, key=lambda item: item.bottom)
+        if len(ranked) == 1:
+            return ranked[0]
+    raise VideoBubbleAmbiguityError(
+        "multiple inbound video bubbles are visible and the target event is ambiguous"
+    )
 
 
 def find_ocr_label(

@@ -8,7 +8,7 @@ from typing import Any
 import requests
 
 from wechat_bridge.http import outbound_session
-from wechat_bridge.matching import canonical_chat_name
+from wechat_bridge.matching import canonical_chat_name, is_unknown_sender
 from wechat_bridge.outbound import COMPANION_ERROR_REPLY, COMPANION_FALLBACK_REPLY, brief_reply
 
 LOGGER = logging.getLogger(__name__)
@@ -28,6 +28,8 @@ def desk_context_key(*, chat_name: str, is_group: bool, sender: str = "") -> str
     identity = canonical_chat_name(chat_name)
     if is_group:
         member = (sender or "unknown").strip() or "unknown"
+        if is_unknown_sender(member):
+            return f"group:{identity}:unknown:ephemeral"
         return f"group:{identity}:{member}"
     return f"private:{identity}"
 

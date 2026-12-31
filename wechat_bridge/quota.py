@@ -6,13 +6,23 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from wechat_bridge.ledger import BridgeLedger
-from wechat_bridge.matching import canonical_chat_name
+from wechat_bridge.matching import canonical_chat_name, is_unknown_sender
 
 
-def normalize_user_key(*, chat_name: str, sender: str, is_group: bool) -> str:
+def normalize_user_key(
+    *,
+    chat_name: str,
+    sender: str,
+    is_group: bool,
+    event_id: str = "",
+) -> str:
     if is_group:
-        identity = canonical_chat_name(sender or chat_name)
-        return f"group:{identity.casefold()}"
+        chat = canonical_chat_name(chat_name).casefold()
+        member = canonical_chat_name(sender or "unknown").casefold() or "unknown"
+        if is_unknown_sender(member):
+            suffix = (event_id or "").strip() or "ephemeral"
+            return f"group:{chat}:unknown:{suffix}"
+        return f"group:{chat}:{member}"
     identity = canonical_chat_name(chat_name or sender)
     return f"private:{identity.casefold()}"
 
