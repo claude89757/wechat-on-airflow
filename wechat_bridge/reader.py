@@ -19,8 +19,10 @@ from wechat_bridge.matching import (
     canonical_chat_name,
     chat_is_allowlisted,
     chat_is_group,
+    extract_user_reply_text,
     matches_group_prefix,
     mentions_bot,
+    names_contain,
     strip_unread_prefix,
     title_has_member_count,
 )
@@ -39,7 +41,6 @@ from wechat_bridge.visual_chat import (
     MediaRegion,
     OcrBox,
     chat_list_ocr_bounds,
-    classify_visual_text,
     find_ocr_label_in_word_lines,
     header_matches_chat_name,
     is_duration_badge,
@@ -69,6 +70,10 @@ CHAT_LIST_TRAILING_TIME_PATTERN = re.compile(
     r"\s+(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|"
     r"(?:上午|下午|晚上|凌晨|中午)?\s*\d{1,2}[:：]\d{2})$"
 )
+SENDER_LABEL_MAX_GAP = 80
+SENDER_INHERIT_MAX_GAP = 120
+UNKNOWN_SENDER = "unknown"
+NON_VIDEO_MEDIA_TYPES = frozenset({"image", "voice", "sticker", "file", "link"})
 
 
 @dataclass(frozen=True)
@@ -153,11 +158,22 @@ def _from_notification(item: ChatNotification, received_at: str) -> IncomingMess
 class AppiumChatSurface:
     """Open allowlisted chats through the existing Sender Appium stack."""
 
-    def __init__(self, appium_url: str, device_name: str):
+    def __init__(
+        self,
+        appium_url: str,
+        device_name: str,
+        *,
+        ledger: BridgeLedger | None = None,
+        allowlisted_chats: tuple[str, ...] = (),
+        clock: Callable[[], datetime] | None = None,
+    ):
         from wechat_sender.appium_text_sender import TextWeChatOperator
 
         self.operator = TextWeChatOperator(appium_url, device_name)
         self.device_name = device_name
+        self.ledger = ledger
+        self.allowlisted_chats = allowlisted_chats
+        self.clock = clock or (lambda: datetime.now(UTC))
 
     def collect(
         self,
@@ -169,11 +185,16 @@ class AppiumChatSurface:
         received_at = utc_now()
         self._ensure_wechat_foreground()
         for chat_name in self._target_chats(allowlisted_chats, group_prefixes):
+            if self._should_skip_backed_off_chat(chat_name, allowlisted_chats):
+                LOGGER.info("skipping backed-off chat=%s reason=open_failure_backoff", chat_name)
+                continue
             try:
                 if not self.open_chat(chat_name):
                     LOGGER.warning("chat was not opened chat=%s", chat_name)
+                    self._record_chat_open_failure(chat_name, allowlisted_chats, "open_failed")
                     self._return_to_chats()
                     continue
+                self._record_chat_open_success(chat_name)
                 messages.extend(
                     self._read_open_chat(
                         chat_name,
@@ -186,6 +207,7 @@ class AppiumChatSurface:
                 self._return_to_chats()
             except Exception as exc:
                 LOGGER.warning("chat sweep failed chat=%s error=%s", chat_name, type(exc).__name__)
+                self._record_chat_open_failure(chat_name, allowlisted_chats, type(exc).__name__)
                 self._return_to_chats()
         return messages
 
@@ -242,6 +264,38 @@ class AppiumChatSurface:
             return True
         LOGGER.warning("opened chat failed header verification chat=%s", chat_name)
         return False
+
+    def _should_skip_backed_off_chat(
+        self, chat_name: str, allowlisted_chats: tuple[str, ...]
+    ) -> bool:
+        if self.ledger is None:
+            return False
+        if chat_is_allowlisted(chat_name, allowlisted_chats, ()):
+            return False
+        return not self.ledger.chat_open_allowed(chat_name, now=self.clock())
+
+    def _record_chat_open_failure(
+        self,
+        chat_name: str,
+        allowlisted_chats: tuple[str, ...],
+        reason: str,
+    ) -> None:
+        if self.ledger is None:
+            return
+        if chat_is_allowlisted(chat_name, allowlisted_chats, ()):
+            return
+        retry_at = self.ledger.record_chat_open_failure(chat_name, reason=reason, now=self.clock())
+        LOGGER.info(
+            "chat open backing off chat=%s reason=%s next_attempt_at=%s",
+            chat_name,
+            reason,
+            retry_at,
+        )
+
+    def _record_chat_open_success(self, chat_name: str) -> None:
+        if self.ledger is None:
+            return
+        self.ledger.record_chat_open_success(chat_name)
 
     def _header_matches(self, chat_name: str) -> bool:
         png = self._screenshot_png()
@@ -359,13 +413,21 @@ class AppiumChatSurface:
             is_group=is_group,
         )
         if parsed:
-            return [
-                item
-                for item in parsed
-                if not item.outgoing
-                and item.sender not in self_display_names
-                and not is_garbled_ocr_text(item.text)
-            ]
+            kept: list[IncomingMessage] = []
+            for item in parsed:
+                if item.outgoing:
+                    LOGGER.info(
+                        "dropped inbound chat=%s reason=outgoing_direction text=%s",
+                        chat_name,
+                        item.text[:80],
+                    )
+                    continue
+                if names_contain(item.sender, self_display_names) and item.outgoing:
+                    continue
+                if is_garbled_ocr_text(item.text):
+                    continue
+                kept.append(item)
+            return kept
         return self._visual_chat_messages(
             chat_name,
             received_at,
@@ -514,8 +576,6 @@ class AppiumChatSurface:
 def parse_recent_chat_names(source: str) -> list[str]:
     if not source.strip():
         return []
-    import xml.etree.ElementTree as ET
-
     try:
         root = ET.fromstring(source)
     except ET.ParseError:
@@ -594,8 +654,6 @@ def parse_chat_list_ocr_titles(
 def parse_open_chat_title(source: str, *, chat_name: str) -> str:
     if not source.strip():
         return ""
-    import xml.etree.ElementTree as ET
-
     try:
         root = ET.fromstring(source)
     except ET.ParseError:
@@ -633,10 +691,9 @@ def parse_chat_page_source(
             except (IndexError, ValueError):
                 pass
             break
-    messages: list[IncomingMessage] = []
     received_at = utc_now()
-    pending_sender = chat_name
     skip = {chat_name, canonical_chat_name(chat_name), "微信", "通讯录", "发现", "我"}
+    nodes: list[tuple[str, str, int, int, int, int, bool]] = []
     for node in root.iter():
         text = (node.attrib.get("text") or node.attrib.get("content-desc") or "").strip()
         if not text or text in skip or title_has_member_count(text):
@@ -655,18 +712,48 @@ def parse_chat_page_source(
             outgoing = left > width * 0.55
         except (IndexError, ValueError):
             outgoing = False
+        nodes.append((text, bounds, left, top, right, bottom, outgoing))
+    messages: list[IncomingMessage] = []
+    pending_sender = UNKNOWN_SENDER if is_group else chat_name
+    pending_sender_bottom: int | None = None
+    previous_bottom: int | None = None
+    for index, (text, bounds, left, top, right, bottom, outgoing) in enumerate(nodes):
+        height = max(bottom - top, 1)
+        following = nodes[index + 1] if index + 1 < len(nodes) else None
         if (
             is_group
             and not outgoing
-            and left < width * 0.28
+            and classify_message_type(text) == "text"
+            and following is not None
+            and not following[6]
+            and height <= 36
             and len(text) <= 32
-            and classify_message_type(text) != "video"
+            and 0 <= following[3] - bottom <= SENDER_LABEL_MAX_GAP
+            and following[5] - following[3] >= height
         ):
             pending_sender = text
+            pending_sender_bottom = bottom
+            previous_bottom = bottom
             continue
-        sender = pending_sender if is_group else chat_name
-        message_type = classify_message_type(text)
-        if message_type != "video" and is_duration_badge(text):
+        if previous_bottom is not None and top - previous_bottom > SENDER_INHERIT_MAX_GAP:
+            pending_sender = UNKNOWN_SENDER if is_group else chat_name
+            pending_sender_bottom = None
+        sender = chat_name
+        if is_group:
+            if (
+                pending_sender_bottom is not None
+                and top - pending_sender_bottom <= SENDER_LABEL_MAX_GAP
+            ):
+                sender = pending_sender
+            elif pending_sender != UNKNOWN_SENDER and (
+                previous_bottom is None or top - previous_bottom <= SENDER_INHERIT_MAX_GAP
+            ):
+                sender = pending_sender
+            else:
+                sender = UNKNOWN_SENDER
+        reply_text = extract_user_reply_text(text)
+        message_type = classify_message_type(reply_text)
+        if message_type != "video" and is_duration_badge(reply_text):
             message_type = "video"
         if message_type == "video" and is_outgoing_video_bounds(
             left,
@@ -681,9 +768,9 @@ def parse_chat_page_source(
                 chat_name=chat_name,
                 sender=sender,
                 message_type=message_type,
-                text=text,
+                text=reply_text,
                 received_at=received_at,
-                fingerprint=f"ui:{bounds}:{text}",
+                fingerprint=f"ui:{bounds}:{reply_text}",
                 outgoing=outgoing,
                 is_group=is_group,
                 left=_bounds_value(bounds, 0),
@@ -692,6 +779,7 @@ def parse_chat_page_source(
                 bottom=_bounds_value(bounds, 3),
             )
         )
+        previous_bottom = bottom
     return messages[-8:]
 
 
@@ -738,7 +826,9 @@ def visual_bubbles_to_messages(
     screen_width: int,
 ) -> list[IncomingMessage]:
     messages: list[IncomingMessage] = []
-    pending_sender = chat_name
+    pending_sender = UNKNOWN_SENDER if is_group else chat_name
+    pending_sender_bottom: int | None = None
+    previous_bottom: int | None = None
     for bubble in bubbles:
         if bubble.side != "left":
             continue
@@ -752,26 +842,38 @@ def visual_bubbles_to_messages(
             screen_width=screen_width,
         ):
             continue
-        if (
-            is_group
-            and bubble.message_type == "text"
-            and bubble.left < screen_width * 0.28
-            and len(bubble.text) <= 32
-            and classify_visual_text(bubble.text) != "video"
-        ):
+        if bubble.role == "sender_label":
             pending_sender = bubble.text
+            pending_sender_bottom = bubble.bottom
+            previous_bottom = bubble.bottom
             continue
-        sender = pending_sender if is_group else chat_name
+        if previous_bottom is not None and bubble.top - previous_bottom > SENDER_INHERIT_MAX_GAP:
+            pending_sender = UNKNOWN_SENDER if is_group else chat_name
+            pending_sender_bottom = None
+        sender = chat_name
+        if is_group:
+            if (
+                pending_sender_bottom is not None
+                and bubble.top - pending_sender_bottom <= SENDER_LABEL_MAX_GAP
+            ):
+                sender = pending_sender
+            elif pending_sender != UNKNOWN_SENDER and (
+                previous_bottom is None or bubble.top - previous_bottom <= SENDER_INHERIT_MAX_GAP
+            ):
+                sender = pending_sender
+            else:
+                sender = UNKNOWN_SENDER
+        reply_text = extract_user_reply_text(bubble.text)
         messages.append(
             IncomingMessage(
                 chat_name=chat_name,
                 sender=sender,
                 message_type=bubble.message_type,
-                text=bubble.text[:500],
+                text=reply_text[:500],
                 received_at=received_at,
                 fingerprint=(
                     f"ocr:{chat_name}:{bubble.left},{bubble.top},"
-                    f"{bubble.right},{bubble.bottom}:{bubble.text[:80]}"
+                    f"{bubble.right},{bubble.bottom}:{reply_text[:80]}"
                 ),
                 is_group=is_group,
                 left=bubble.left,
@@ -780,6 +882,7 @@ def visual_bubbles_to_messages(
                 bottom=bubble.bottom,
             )
         )
+        previous_bottom = bubble.bottom
     return messages[-8:]
 
 
@@ -815,21 +918,24 @@ class InboundReader:
                 self.settings.self_display_names,
                 self.settings.group_prefixes,
             )
-            needs_ui = (not messages) or any(
-                item.message_type == "video" and not item.is_group for item in messages
-            )
-            if needs_ui and self.chat_surface_factory:
+            if self.chat_surface_factory:
                 if time.monotonic() >= deadline:
                     LOGGER.info("chat scan deferred; lock budget exhausted after video export")
                 else:
-                    if surface is None:
-                        surface = self.chat_surface_factory()
-                    ui_messages = surface.collect(
-                        self.settings.allowlisted_chats,
-                        self.settings.self_display_names,
-                        self.settings.group_prefixes,
-                    )
-                    messages = _merge_messages(messages, ui_messages)
+                    try:
+                        if surface is None:
+                            surface = self.chat_surface_factory()
+                        ui_messages = surface.collect(
+                            self.settings.allowlisted_chats,
+                            self.settings.self_display_names,
+                            self.settings.group_prefixes,
+                        )
+                        messages = _merge_messages(messages, ui_messages)
+                    except Exception as exc:
+                        LOGGER.warning(
+                            "chat scan skipped error=%s",
+                            type(exc).__name__,
+                        )
             recorded.extend(self._persist(messages))
             self.pair_group_videos()
             self.expire_unpaired_group_videos()
@@ -918,14 +1024,21 @@ class InboundReader:
                 }
             )
             if outcome == "duplicate":
+                LOGGER.info(
+                    "dropped inbound chat=%s reason=duplicate type=%s",
+                    prepared.chat_name,
+                    prepared.message_type,
+                )
                 continue
             recorded.append(event_id)
             self._after_recorded(prepared, event_id, status)
             LOGGER.info(
-                "recorded inbound event type=%s chat=%s group=%s",
+                "recorded inbound event type=%s chat=%s group=%s status=%s mentioned=%s",
                 prepared.message_type,
                 prepared.chat_name,
                 prepared.is_group,
+                status,
+                prepared.mentioned_bot,
             )
         for chat_name, bubbles in visual_seen.items():
             self.ledger.set_visual_snapshot(
@@ -945,15 +1058,18 @@ class InboundReader:
         return recorded
 
     def _prepare_inbound(self, item: IncomingMessage) -> IncomingMessage | None:
+        reply_text = extract_user_reply_text(item.text)
+        item = replace(item, text=reply_text or item.text)
         if item.outgoing:
-            return None
-        if item.sender in self.settings.self_display_names:
-            return None
-        if item.chat_name in self.settings.self_display_names:
-            return None
-        if item.message_type == "text" and self._is_recent_sent_echo(item):
             LOGGER.info(
-                "skipped self-echo chat=%s text=%s",
+                "dropped inbound chat=%s reason=outgoing_direction type=%s",
+                item.chat_name,
+                item.message_type,
+            )
+            return None
+        if self._is_self_echo(item):
+            LOGGER.info(
+                "dropped inbound chat=%s reason=self_echo text=%s",
                 item.chat_name,
                 item.text[:80],
             )
@@ -963,6 +1079,10 @@ class InboundReader:
             self.settings.allowlisted_chats,
             self.settings.group_prefixes,
         ):
+            LOGGER.info(
+                "dropped inbound chat=%s reason=not_allowlisted",
+                item.chat_name,
+            )
             return None
         is_group = item.is_group or chat_is_group(
             item.chat_name,
@@ -970,11 +1090,34 @@ class InboundReader:
             allowlisted_chats=self.settings.allowlisted_chats,
         )
         mentioned = mentions_bot(item.text, self.settings.mention_names)
-        if is_group and item.message_type == "text" and not mentioned:
+        if is_group and item.message_type != "video" and not mentioned:
+            LOGGER.info(
+                "dropped inbound chat=%s reason=group_without_mention type=%s",
+                item.chat_name,
+                item.message_type,
+            )
+            return None
+        if item.message_type != "video" and item.message_type not in NON_VIDEO_MEDIA_TYPES | {
+            "text"
+        }:
+            LOGGER.info(
+                "dropped inbound chat=%s reason=unsupported_type type=%s",
+                item.chat_name,
+                item.message_type,
+            )
             return None
         return replace(item, is_group=is_group, mentioned_bot=mentioned)
 
-    def _is_recent_sent_echo(self, item: IncomingMessage) -> bool:
+    def _is_self_echo(self, item: IncomingMessage) -> bool:
+        if item.outgoing:
+            return True
+        if item.left or item.right:
+            return False
+        if not names_contain(item.sender, self.settings.self_display_names):
+            return False
+        return self._is_exact_recent_sent_echo(item)
+
+    def _is_exact_recent_sent_echo(self, item: IncomingMessage) -> bool:
         since = (
             (self.clock() - ECHO_LOOKBACK).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         )
@@ -986,9 +1129,14 @@ class InboundReader:
         sent_texts: list[str] = []
         for row in rows:
             sent_texts.extend(reply_texts_from_row(row))
-        return is_recent_sent_echo(item.text, sent_texts)
+        inbound = normalize_echo_text(item.text)
+        if not inbound:
+            return False
+        return any(inbound == normalize_echo_text(reply) for reply in sent_texts)
 
     def _initial_status(self, item: IncomingMessage) -> str:
+        if item.message_type in NON_VIDEO_MEDIA_TYPES:
+            return "pending_webhook"
         if item.message_type != "video":
             return "pending_webhook"
         if item.is_group:
@@ -1013,7 +1161,7 @@ class InboundReader:
                 ttl_seconds=self.settings.video_session_ttl_seconds,
             )
             self._issue_task_lease(current)
-            self._supersede_stale_texts(current)
+            self._attach_or_supersede_pre_video_texts(current)
             return True
         user_key = normalize_user_key(
             chat_name=str(current["chat_name"]),
@@ -1041,7 +1189,7 @@ class InboundReader:
             ttl_seconds=self.settings.video_session_ttl_seconds,
         )
         self._issue_task_lease(current)
-        self._supersede_stale_texts(current)
+        self._attach_or_supersede_pre_video_texts(current)
         if not result.replayed:
             self._enqueue_notice(
                 receiver=str(current["chat_name"]),
@@ -1050,7 +1198,23 @@ class InboundReader:
             )
         return True
 
-    def _supersede_stale_texts(self, row: dict) -> None:
+    def _attach_or_supersede_pre_video_texts(self, row: dict) -> None:
+        window = self.settings.group_video_pair_window_seconds
+        paired = self.ledger.consume_recent_pre_video_texts(
+            chat_name=str(row["chat_name"]),
+            sender=str(row["sender"]),
+            video_event_id=str(row["event_id"]),
+            video_received_at=str(row.get("received_at") or ""),
+            window_seconds=window,
+            is_group=bool(row.get("is_group")),
+        )
+        if paired:
+            LOGGER.info(
+                "paired pre-video text chat=%s sender=%s chars=%s",
+                row.get("chat_name"),
+                row.get("sender"),
+                len(paired),
+            )
         superseded = self.ledger.supersede_pending_texts_before(
             chat_name=str(row["chat_name"]),
             sender=str(row["sender"]),
@@ -1115,17 +1279,10 @@ class InboundReader:
             mention = self._matching_mention(video, window_seconds=window, now=now)
             if mention is None:
                 continue
-            self.ledger.update_inbound(
-                video["event_id"],
-                delivery_status="pending_export",
-                paired_text=mention.get("text") or "",
-                paired_event_id=mention["event_id"],
-                mentioned_bot=1,
-                last_error=None,
-            )
-            self.ledger.update_inbound(
-                mention["event_id"],
-                paired_event_id=video["event_id"],
+            self.ledger.pair_group_video_with_mention(
+                video_event_id=str(video["event_id"]),
+                mention_event_id=str(mention["event_id"]),
+                paired_text=str(mention.get("text") or ""),
             )
             if not self._admit_video(video):
                 paired.append(video["event_id"])
@@ -1407,7 +1564,7 @@ def is_recent_sent_echo(inbound_text: str, sent_replies: list[str]) -> bool:
     if len(inbound) < ECHO_MIN_NORMALIZED_LENGTH:
         return False
     for reply in sent_replies:
-        if inbound in normalize_echo_text(reply):
+        if inbound == normalize_echo_text(reply):
             return True
     return False
 

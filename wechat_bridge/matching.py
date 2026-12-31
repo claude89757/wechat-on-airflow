@@ -6,9 +6,13 @@ import re
 
 MEMBER_COUNT_PATTERN = re.compile(r"\s*[\(（]\d+[\)）]\s*$")
 UNREAD_PREFIX_PATTERN = re.compile(r"^\[\d+条\]")
-MENTION_SEPARATORS = frozenset(" \t\r\n\u00a0\u2005\u2006\u2009\u3000")
 DEFAULT_BOT_MENTION_NAME = "Zacks"
 FULLWIDTH_AT = "＠"
+EMAIL_LOCAL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+IGNORED_MENTION_NAMES = frozenset({"所有人", "all"})
+ASCII_IDENTIFIER_CONTINUE = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+)
 
 
 def canonical_chat_name(name: str) -> str:
@@ -81,30 +85,63 @@ def chat_is_group(
     return False
 
 
+def names_contain(value: str, names: tuple[str, ...]) -> bool:
+    key = value.strip().casefold()
+    if not key:
+        return False
+    return any(item.strip().casefold() == key for item in names if item.strip())
+
+
+def extract_user_reply_text(text: str) -> str:
+    """Return the user's own reply, dropping a quoted snippet when it is obvious."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return ""
+    quoted = re.match(r"^[「\"“](.+?)[」\"”]\s*(.+)$", stripped, flags=re.DOTALL)
+    if quoted and quoted.group(2).strip():
+        return quoted.group(2).strip()
+    lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    if len(lines) >= 2 and (
+        lines[0].startswith("引用")
+        or "的聊天记录" in lines[0]
+        or (lines[0].startswith("@") and mentions_bot(lines[0], (DEFAULT_BOT_MENTION_NAME,)))
+    ):
+        return lines[-1]
+    return stripped
+
+
 def mentions_bot(text: str, mention_names: tuple[str, ...]) -> bool:
     if not text or not mention_names:
         return False
-    haystack = text.replace(FULLWIDTH_AT, "@").casefold()
+    haystack = text.replace(FULLWIDTH_AT, "@")
+    folded = haystack.casefold()
     ordered = sorted(
         {name.strip() for name in mention_names if name.strip()},
         key=len,
         reverse=True,
     )
     for name in ordered:
-        needle = "@" + name.replace(FULLWIDTH_AT, "@").casefold()
+        needle = name.replace(FULLWIDTH_AT, "@").casefold()
+        if not needle or needle in IGNORED_MENTION_NAMES:
+            continue
         start = 0
         while True:
-            index = haystack.find(needle, start)
+            index = folded.find("@", start)
             if index < 0:
                 break
-            end = index + len(needle)
-            if end == len(haystack) or _is_mention_boundary(haystack[end]):
-                return True
+            if index > 0 and haystack[index - 1] in EMAIL_LOCAL_CHARS:
+                start = index + 1
+                continue
+            cursor = index + 1
+            if cursor < len(folded) and folded[cursor] == " ":
+                cursor += 1
+            if folded.startswith(needle, cursor):
+                end = cursor + len(needle)
+                if end == len(folded) or not _is_ascii_identifier_continue(folded[end]):
+                    return True
             start = index + 1
     return False
 
 
-def _is_mention_boundary(character: str) -> bool:
-    if character in MENTION_SEPARATORS:
-        return True
-    return not character.isalnum()
+def _is_ascii_identifier_continue(character: str) -> bool:
+    return character in ASCII_IDENTIFIER_CONTINUE

@@ -92,6 +92,7 @@ def test_duplicate_inbound_event_is_recorded_once(tmp_path):
         "is_group",
         "mentioned_bot",
         "paired_text",
+        "event_type",
         "naming_prefix",
         "session_title",
         "task_label",

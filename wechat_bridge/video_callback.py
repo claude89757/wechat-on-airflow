@@ -78,6 +78,8 @@ class VideoCallbackService:
         caption: str | None = None,
         filename: str | None = None,
         idempotency_key: str | None = None,
+        task_id: str | None = None,
+        sender: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         key = callback_idempotency_key(
             receiver=receiver,
@@ -97,6 +99,8 @@ class VideoCallbackService:
             file_id=file_id,
             caption=caption,
             filename=filename,
+            task_id=task_id,
+            sender=sender,
         )
         if status == "conflict":
             return 409, {
@@ -185,8 +189,18 @@ class VideoCallbackService:
                 "native_video": True,
             }
             self.ledger.mark_video_callback(idempotency_key, "sent", result=result)
-            self.ledger.close_video_sessions_for_chat(row["receiver"])
-            self.ledger.complete_active_task_leases_for_chat(row["receiver"])
+            task_id = str(row.get("task_id") or "")
+            sender = str(row.get("sender") or "")
+            if task_id:
+                self.ledger.close_video_session_for_task(task_id)
+                self.ledger.consume_task_lease(task_id, idempotency_key=idempotency_key)
+            elif sender:
+                self.ledger.close_video_session(chat_name=str(row["receiver"]), sender=sender)
+            else:
+                LOGGER.info(
+                    "callback completed without task binding receiver=%s; leaving other sessions open",
+                    row["receiver"],
+                )
             return result
         except DriveDownloadError as exc:
             return self._mark_retryable_failure(

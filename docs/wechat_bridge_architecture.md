@@ -85,10 +85,10 @@ Each bridge tick is: short phone sweep under the shared lock, group-video pairin
 ### 2.1 Inbound recognition
 
 1. Fast path: ADB `dumpsys notification`.
-2. UI path when notifications are empty or a private video needs export: Appium opens the allowlisted chat and OCRs the viewport with `OMP_THREAD_LIMIT=1`.
+2. UI path always runs when a chat surface is available. Notifications never skip the scan of other chats. Appium opens the allowlisted chat and OCRs the viewport with `OMP_THREAD_LIMIT=1`.
 3. Isolated incoming **white bubbles** that full-viewport OCR misses are cropped and re-read, at most four uncached fallback OCR calls per sweep.
 4. Outgoing **green bubbles** stay classified as the bot's own messages even when a wrapped OCR box sits on the left half of the screen.
-5. Fragments of a reply sent in the last 10 minutes are dropped as self-echoes.
+5. Self-echo suppression uses message direction first. Incoming left-side user text is never dropped just because it is a substring of a recent bot reply.
 6. After a reply scroll, visual text bubbles that match the previous snapshot by text and horizontal bounds (`x` tolerance 36) are treated as **scroll-shift duplicates** and are not recorded again. Incoming video bubbles use the same snapshot: matching `message_type == "video"` plus horizontal bounds and size, and requiring the bubble to stay or move upward, so a scrolled video is not recorded again while a later video at the bottom still is.
 7. Allowlist: exact private names such as `Tt`, plus groups whose display name starts with `Zacks`. Prefix, allowlist, and `@` mention matching ignore case. When the chat-list accessibility tree is empty, OCR discovers prefix groups from the main list. Group text is kept only when it mentions `@Zacks` / `WECHAT_BRIDGE_MENTION_NAMES`. A group video stays `pending_pair` until the same sender's `@Zacks` text appears inside 180 seconds; unpaired group videos are ignored and never uploaded.
 
@@ -99,14 +99,14 @@ When 售前客服 replies are enabled (default) and there is no active task leas
 - If `WECHAT_BRIDGE_COMPANION_API_KEY` is set, it calls an OpenAI-compatible `/chat/completions` endpoint. Defaults: `https://api.deepseek.com/v1`, model `deepseek-flash`, `thinking: {"type": "disabled"}`, 8s timeout.
 - If the key is empty or the call fails, it uses a brief Chinese fallback.
 - Replies default to one short Chinese sentence and are clipped to at most two sentences / 80 characters, with URLs and lists stripped.
-- The current desk is stateless: each request sends only the latest user message. Rate-limit and echo state are keyed by `private:<chat>` for a private user and `group:<group name>` for a group. Private users never share state, groups never share state with each other, and a group never shares state with a private chat.
-- Per-context cooldown is 20 seconds and the hourly cap is 8. Rate-limited text is marked delivered without a webhook.
+- The desk keeps the last 6 turns per context. Rate-limit and history are keyed by `private:<chat>` for a private user and `group:<group name>:<sender>` for a group member, with an extra per-group rate limit. Private users never share state, group members never share state with each other, and a group never shares state with a private chat.
+- Per-context cooldown is 20 seconds and the hourly cap is 8. Rate-limited text is marked `rate_limited` with `next_attempt_at` instead of sitting forever as `pending_webhook`.
 - Pending texts for the same `(chat_name, sender)` are coalesced into one chronological turn before 售前客服 or webhook delivery. Identical lines are kept once, and every coalesced row is marked `delivered` after that single turn.
 - Live Pi on 2026-12-30: 售前客服 enabled, API key unset, so fallback copy is what users currently receive.
 
 If a task lease is active (`awaiting_option` or `processing`, unexpired, turns remaining), 售前客服 is skipped and the text is posted to the Grok Bot webhook so GPT can continue the analysis thread. After `completed` or `expired`, later text returns to 售前客服 / quota. A legacy `video_sessions` row without a task lease still keeps the previous webhook routing.
 
-When a video is admitted and a task lease is issued, pending texts for that chat and sender whose `received_at` is strictly earlier than the video are marked `superseded` and never forwarded. Texts from the same sweep or at/after the video timestamp still attach to the new task.
+When a video is admitted and a task lease is issued, unconsumed texts from the same user within 180 seconds before the video are attached as `paired_text` and marked `consumed`. Older pending texts are marked `superseded` and never forwarded. Group `@Zacks` pairing text is also marked `consumed` so it cannot be processed again as 售前客服 or follow-up.
 
 ### 2.3 Branch B: video message
 
