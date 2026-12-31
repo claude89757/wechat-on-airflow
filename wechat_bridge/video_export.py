@@ -13,6 +13,10 @@ LOGGER = logging.getLogger(__name__)
 VIDEO_SUFFIXES = (".mp4", ".mov", ".3gp", ".mkv")
 
 
+class VideoAlreadyExportedError(AdbError):
+    """Raised when a duplicate video save leaves the phone gallery unchanged."""
+
+
 def is_video_path(path: str) -> bool:
     lowered = path.lower()
     return lowered.endswith(VIDEO_SUFFIXES)
@@ -125,22 +129,30 @@ def export_video(
     lister: Callable[[str, str], list[str]] = list_remote_files,
     puller: Callable[[str, str, Path], Path] = pull,
     mtime_lister: Callable[[str, str], dict[str, float]] | None = None,
+    duplicate_probe: bool = False,
 ) -> Path:
     destination_dir.mkdir(parents=True, exist_ok=True)
     before = snapshot_videos(device_name, media_paths, lister=lister)
     started_at = time.time()
     LOGGER.info("saving inbound WeChat video event_id=%s", event_id[:12])
     save_video()
-    remote = wait_for_new_video(
-        device_name,
-        media_paths,
-        before,
-        timeout_seconds=timeout_seconds,
-        sleeper=sleeper,
-        lister=lister,
-        mtime_lister=mtime_lister,
-        started_at=started_at,
-    )
+    try:
+        remote = wait_for_new_video(
+            device_name,
+            media_paths,
+            before,
+            timeout_seconds=timeout_seconds,
+            sleeper=sleeper,
+            lister=lister,
+            mtime_lister=mtime_lister,
+            started_at=started_at,
+        )
+    except AdbError as exc:
+        if duplicate_probe and "timed out waiting for exported WeChat video" in str(exc):
+            raise VideoAlreadyExportedError(
+                "video already present in phone gallery; snapshot unchanged"
+            ) from exc
+        raise
     suffix = Path(remote).suffix or ".mp4"
     local_path = destination_dir / f"{event_id}{suffix}"
     try:

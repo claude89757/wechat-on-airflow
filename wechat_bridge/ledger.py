@@ -748,6 +748,69 @@ class BridgeLedger:
             canonical_chat_name(str(row["chat_name"] or "")).casefold() == key for row in rows
         )
 
+    def find_recent_exported_video(
+        self,
+        *,
+        chat_name: str,
+        sender: str,
+        exclude_event_id: str,
+        duration_seconds: int | None = None,
+        bubble_width: int = 0,
+        bubble_height: int = 0,
+        within_seconds: int = 7200,
+    ) -> dict[str, Any] | None:
+        cutoff = (
+            (datetime.now(UTC) - timedelta(seconds=max(int(within_seconds), 0)))
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        with self.connection() as database:
+            rows = database.execute(
+                """
+                SELECT * FROM inbound_events
+                WHERE message_type='video'
+                  AND chat_name=?
+                  AND sender=?
+                  AND event_id != ?
+                  AND created_at >= ?
+                  AND (
+                      delivery_status IN ('pending_upload', 'pending_webhook', 'delivered')
+                      OR COALESCE(local_file_path, '') != ''
+                      OR COALESCE(google_drive_file_id, '') != ''
+                  )
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 10
+                """,
+                (chat_name, sender, exclude_event_id, cutoff),
+            ).fetchall()
+        for raw in rows:
+            candidate = dict(raw)
+            cand_dur_raw = candidate.get("duration_seconds")
+            cand_dur = int(cand_dur_raw) if cand_dur_raw not in {None, ""} else None
+            if duration_seconds is not None and cand_dur is not None:
+                if duration_seconds == cand_dur:
+                    return candidate
+                continue
+            cand_w = max(
+                int(candidate.get("bubble_right") or 0) - int(candidate.get("bubble_left") or 0),
+                0,
+            )
+            cand_h = max(
+                int(candidate.get("bubble_bottom") or 0) - int(candidate.get("bubble_top") or 0),
+                0,
+            )
+            if (
+                bubble_width > 0
+                and bubble_height > 0
+                and cand_w > 0
+                and cand_h > 0
+                and abs(bubble_width - cand_w) <= 24
+                and abs(bubble_height - cand_h) <= 24
+            ):
+                return candidate
+        return None
+
     def due_inbound(self, statuses: tuple[str, ...], *, limit: int = 10) -> list[dict[str, Any]]:
         placeholders = ",".join("?" for _ in statuses)
         now = utc_now()

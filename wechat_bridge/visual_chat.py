@@ -124,6 +124,9 @@ _OCR_WORD_LIKE_TOKEN = re.compile(r"[A-Za-z0-9]{2,}")
 _OCR_ALNUM_CORE = re.compile(r"[A-Za-z0-9]+")
 _OCR_DASH_BOX_PATTERN = re.compile(r"[—–―−‐‑‒─━═]+")
 _SHORT_USER_REPLY_WORDS = frozenset({"ok", "yes", "bgm"})
+OCR_STRETCHED_ASCII_CHAR_ASPECT_MIN = 0.95
+OCR_STRETCHED_ASCII_MIN_HEIGHT = 18
+OCR_LOW_CONFIDENCE_ASCII_MAX = 45.0
 
 
 @dataclass(frozen=True)
@@ -133,6 +136,7 @@ class OcrBox:
     top: int
     right: int
     bottom: int
+    conf: float | None = None
 
     @property
     def center_x(self) -> float:
@@ -439,6 +443,37 @@ def is_garbled_ocr_text(text: str) -> bool:
     return _is_fragmented_ascii_ocr_noise(stripped, tokens, cjk)
 
 
+def is_suspicious_ascii_ocr_box(box: OcrBox) -> bool:
+    """Reject CJK/UI regions misread by OCR as stretched or low-confidence ASCII."""
+    stripped = box.text.strip()
+    if not stripped or stripped in {"[视频]", "[图片]", "[语音]"} or stripped.startswith("[语音]"):
+        return False
+    if is_duration_badge(stripped) or is_voice_duration(stripped) or stripped in VOICE_UI_LABELS:
+        return False
+    if voice_duration_seconds_from_ocr(stripped) is not None:
+        return False
+    if _is_genuine_short_user_reply(stripped):
+        return False
+    if _CJK_PATTERN.search(stripped):
+        return False
+    latin = sum(1 for character in stripped if character.isascii() and character.isalpha())
+    if latin < 2:
+        return False
+    if box.conf is not None and box.conf < OCR_LOW_CONFIDENCE_ASCII_MAX:
+        return True
+    tokens = _OCR_TOKEN_PATTERN.findall(stripped)
+    if (
+        len(tokens) == 1
+        and len(stripped) <= 10
+        and box.height >= OCR_STRETCHED_ASCII_MIN_HEIGHT
+        and box.width > 0
+    ):
+        char_aspect = box.width / (len(stripped) * box.height)
+        if char_aspect >= OCR_STRETCHED_ASCII_CHAR_ASPECT_MIN:
+            return True
+    return False
+
+
 def min_video_bubble_size(screen_width: int) -> int:
     return max(round(screen_width * MIN_VIDEO_BUBBLE_RATIO), 1)
 
@@ -609,6 +644,18 @@ def parse_tesseract_tsv(
         text = _join_ocr_tokens([row.get("text") or "" for row in rows])
         if not text:
             continue
+        confs: list[float] = []
+        for row in rows:
+            raw_conf = (row.get("conf") or "").strip()
+            if not raw_conf:
+                continue
+            try:
+                conf_val = float(raw_conf)
+            except ValueError:
+                continue
+            if conf_val >= 0:
+                confs.append(conf_val)
+        mean_conf = (sum(confs) / len(confs)) if confs else None
         lines.append(
             OcrBox(
                 text=text,
@@ -616,6 +663,7 @@ def parse_tesseract_tsv(
                 top=origin_y + top,
                 right=origin_x + right,
                 bottom=origin_y + bottom,
+                conf=mean_conf,
             )
         )
     lines.sort(key=lambda item: (item.top, item.left))
@@ -1674,7 +1722,11 @@ def cluster_ocr_bubbles(
             voice_hints.append(line)
             continue
         noisy_voice = voice_duration_seconds_from_ocr(text) is not None
-        if text in SKIP_TEXTS or (is_garbled_ocr_text(text) and not noisy_voice):
+        if (
+            text in SKIP_TEXTS
+            or (is_garbled_ocr_text(text) and not noisy_voice)
+            or (is_suspicious_ascii_ocr_box(line) and not noisy_voice)
+        ):
             continue
         side = _line_side(
             line,
@@ -2644,8 +2696,12 @@ def _ocr_padded_white_bubble(
         image_path = Path(tmp) / "bubble.png"
         _prepare_ocr_image(cropped).save(image_path)
         tsv = run_tesseract_tsv(image_path, runner=runner, psm="6")
-    lines = parse_tesseract_tsv(tsv)
-    text = " ".join(item.text.strip() for item in lines if item.text.strip()).strip()
+    lines = [
+        item
+        for item in parse_tesseract_tsv(tsv)
+        if item.text.strip() and not is_suspicious_ascii_ocr_box(item)
+    ]
+    text = " ".join(item.text.strip() for item in lines).strip()
     seconds = voice_duration_seconds_from_ocr(text)
     if seconds is not None and (
         is_garbled_ocr_text(text) or is_voice_duration(text) or len(compact_ocr_text(text)) <= 8

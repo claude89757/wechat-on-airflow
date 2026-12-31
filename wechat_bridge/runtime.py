@@ -551,6 +551,25 @@ class BridgeRuntime:
                     primary.get("last_error") or "unhandled",
                 )
             return
+        if route == "wait_for_video":
+            retry_at = (
+                (datetime.now(UTC) + timedelta(seconds=15))
+                .replace(microsecond=0)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            self.ledger.mark_inbound_events(
+                [str(item["event_id"]) for item in batch],
+                delivery_status="pending_webhook",
+                last_error="waiting_for_parent_video",
+                next_attempt_at=retry_at,
+            )
+            LOGGER.info(
+                "deferred video_follow_up event_id=%s reason=waiting_for_parent_video next_attempt_at=%s",
+                str(combined["event_id"])[:12],
+                retry_at,
+            )
+            return
         if route != "webhook" and route != "session":
             LOGGER.info(
                 "dropped text turn event_id=%s reason=route_%s",

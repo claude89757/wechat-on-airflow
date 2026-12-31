@@ -8,7 +8,6 @@ import re
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
-from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -43,7 +42,7 @@ from wechat_bridge.notifications import (
 from wechat_bridge.outbound import QUOTA_EXHAUSTED_REPLY, VIDEO_RECEIVED_ACK, brief_reply
 from wechat_bridge.quota import QuotaService, normalize_user_key
 from wechat_bridge.settings import BridgeSettings
-from wechat_bridge.video_export import export_video
+from wechat_bridge.video_export import VideoAlreadyExportedError, export_video
 from wechat_bridge.visual_chat import (
     EMPTY_CHAT_LIST_PREVIEW_DIGEST,
     SAVE_VIDEO_LABELS,
@@ -110,6 +109,7 @@ _FOCUSED_APP_LINE_PATTERN = re.compile(r"mFocusedApp")
 
 
 MAX_VIDEO_EXPORT_TIMEOUT_SECONDS = 120.0
+DUPLICATE_VIDEO_EXPORT_PROBE_TIMEOUT_SECONDS = 15.0
 LARGE_VIDEO_DURATION_BASELINE_SECONDS = 30
 LARGE_VIDEO_TIMEOUT_SECONDS_PER_DURATION_SECOND = 0.25
 
@@ -2090,6 +2090,12 @@ class InboundReader:
                 return
             self._export_video(row, surface)
 
+    def _cleanup_failed_video_context(self, event_id: str, *, reason: str) -> None:
+        self.ledger.close_video_session_for_event(event_id)
+        task = self.ledger.get_task_lease_by_event(event_id)
+        if task is not None and str(task.get("state") or "") in {"awaiting_option", "processing"}:
+            self.ledger.expire_task_lease(str(task["task_id"]), reason=reason)
+
     def _export_video(self, row: dict, surface: ChatSurface) -> None:
         event_id = row["event_id"]
         LOGGER.info(
@@ -2103,6 +2109,25 @@ class InboundReader:
             self.settings.video_export_timeout_seconds,
             duration_seconds=duration_seconds,
         )
+        bubble_width = max(int(row.get("bubble_right") or 0) - int(row.get("bubble_left") or 0), 0)
+        bubble_height = max(int(row.get("bubble_bottom") or 0) - int(row.get("bubble_top") or 0), 0)
+        duplicate = self.ledger.find_recent_exported_video(
+            chat_name=str(row.get("chat_name") or ""),
+            sender=str(row.get("sender") or ""),
+            exclude_event_id=event_id,
+            duration_seconds=duration_seconds,
+            bubble_width=bubble_width,
+            bubble_height=bubble_height,
+        )
+        duplicate_probe = duplicate is not None
+        if duplicate_probe:
+            timeout_seconds = min(timeout_seconds, DUPLICATE_VIDEO_EXPORT_PROBE_TIMEOUT_SECONDS)
+            LOGGER.info(
+                "video export matched recent exported video event_id=%s duplicate_of=%s probe_timeout=%ss",
+                event_id[:12],
+                str(duplicate["event_id"])[:12],
+                timeout_seconds,
+            )
         try:
             local_path = export_video(
                 device_name=self.settings.device_name,
@@ -2111,7 +2136,24 @@ class InboundReader:
                 event_id=event_id,
                 timeout_seconds=timeout_seconds,
                 save_video=lambda: self._save_target_video(surface, row),
+                duplicate_probe=duplicate_probe,
             )
+        except VideoAlreadyExportedError:
+            duplicate_id = str(duplicate["event_id"])[:12] if duplicate is not None else "unknown"
+            self.ledger.update_inbound(
+                event_id,
+                last_error=f"duplicate_of:{duplicate_id}",
+                delivery_status="ignored",
+                next_attempt_at=None,
+            )
+            self._cleanup_failed_video_context(event_id, reason="duplicate_video_export")
+            LOGGER.info(
+                "skipped duplicate video export event_id=%s duplicate_of=%s chat=%s",
+                event_id[:12],
+                duplicate_id,
+                row.get("chat_name"),
+            )
+            return
         except VideoDownloadingError:
             attempt_count = int(row.get("attempt_count") or 0) + 1
             max_wait_attempts = max(
@@ -2126,6 +2168,7 @@ class InboundReader:
                     attempt_count=attempt_count,
                     next_attempt_at=None,
                 )
+                self._cleanup_failed_video_context(event_id, reason="video_download_wait_cap")
                 LOGGER.info(
                     "video export failed after download wait cap event_id=%s attempt=%s",
                     event_id[:12],
@@ -2162,6 +2205,7 @@ class InboundReader:
                     attempt_count=attempt_count,
                     next_attempt_at=None,
                 )
+                self._cleanup_failed_video_context(event_id, reason="video_export_failed")
                 LOGGER.info(
                     "video export failed permanently event_id=%s attempt=%s reason=%s",
                     event_id[:12],
@@ -2240,6 +2284,26 @@ def _snapshot_identity(item: dict) -> tuple[str, str]:
     return _visual_identity(str(item.get("message_type") or "text"), str(item.get("text") or ""))
 
 
+def _video_placeholder_matches_duration(left_text: str, right_text: str) -> bool:
+    left_norm = normalize_visual_text(left_text)
+    right_norm = normalize_visual_text(right_text)
+    if left_norm == right_norm:
+        return False
+    return (left_norm == "[视频]" and is_duration_badge(right_norm)) or (
+        right_norm == "[视频]" and is_duration_badge(left_norm)
+    )
+
+
+def _video_bounds_compatible(bubble: IncomingMessage, snapshot: dict) -> bool:
+    bw = max(bubble.right - bubble.left, 0)
+    bh = max(bubble.bottom - bubble.top, 0)
+    sw = max(int(snapshot.get("right") or 0) - int(snapshot.get("left") or 0), 0)
+    sh = max(int(snapshot.get("bottom") or 0) - int(snapshot.get("top") or 0), 0)
+    if bw == 0 or bh == 0 or sw == 0 or sh == 0:
+        return True
+    return abs(bw - sw) <= 24 and abs(bh - sh) <= 24
+
+
 def _align_visual_duplicates(
     bubbles: list[IncomingMessage],
     previous: list[dict],
@@ -2254,11 +2318,34 @@ def _align_visual_duplicates(
     baseline = previous_ordered or history
     if not baseline:
         return skipped
-    remaining = Counter(_snapshot_identity(item) for item in baseline)
+    unmatched_baseline = list(baseline)
+    unmatched_current: list[IncomingMessage] = []
     for bubble in current:
         identity = _visual_identity(bubble.message_type, bubble.text)
-        if remaining[identity] > 0:
-            remaining[identity] -= 1
+        matched_idx: int | None = None
+        for idx, item in enumerate(unmatched_baseline):
+            if _snapshot_identity(item) == identity:
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            unmatched_baseline.pop(matched_idx)
+            skipped.add(id(bubble))
+        else:
+            unmatched_current.append(bubble)
+    for bubble in unmatched_current:
+        if bubble.message_type != "video":
+            continue
+        matched_idx = None
+        for idx, item in enumerate(unmatched_baseline):
+            if str(item.get("message_type") or "") != "video":
+                continue
+            if _video_placeholder_matches_duration(
+                bubble.text, str(item.get("text") or "")
+            ) and _video_bounds_compatible(bubble, item):
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            unmatched_baseline.pop(matched_idx)
             skipped.add(id(bubble))
     return skipped
 
