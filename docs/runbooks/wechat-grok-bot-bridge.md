@@ -38,7 +38,10 @@ not change tennis-court availability alerts, `POST /v1/wechat/send`, or
    inbound message is not re-emitted when OCR bounds switch between text and
    bubble geometry. Group sender nicknames above image or voice cards are labels,
    not standalone messages. Incoming voice bubbles are recorded as one
-   `voice` event. Outgoing WeChat
+   `voice` event, including WeChat 8.0.80 speaker-icon OCR noise such as
+   `*))2"@#x=` and a visual fallback from the unread red dot or `转文字` pill.
+   Discovered-group open failures back off case-insensitively at 2/5/15/60
+   minutes. Outgoing WeChat
    bubbles keep their light-green fill, so a wrapped line whose OCR box sits on
    the left half of the screen is still classified as the bot's own message.
    Fragments of a reply sent in the last 10 minutes are also dropped as

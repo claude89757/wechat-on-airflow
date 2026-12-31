@@ -283,7 +283,7 @@ class AppiumChatSurface:
             return False
         clock = getattr(self, "clock", None)
         now = clock() if callable(clock) else None
-        return not ledger.chat_open_allowed(chat_name, now=now)
+        return not ledger.chat_open_allowed(chat_name.strip(), now=now)
 
     def _record_chat_open_failure(
         self,
@@ -295,7 +295,11 @@ class AppiumChatSurface:
             return
         if chat_is_allowlisted(chat_name, allowlisted_chats, ()):
             return
-        retry_at = self.ledger.record_chat_open_failure(chat_name, reason=reason, now=self.clock())
+        retry_at = self.ledger.record_chat_open_failure(
+            chat_name.strip(),
+            reason=reason,
+            now=self.clock(),
+        )
         LOGGER.info(
             "chat open backing off chat=%s reason=%s next_attempt_at=%s",
             chat_name,
@@ -306,7 +310,7 @@ class AppiumChatSurface:
     def _record_chat_open_success(self, chat_name: str) -> None:
         if self.ledger is None:
             return
-        self.ledger.record_chat_open_success(chat_name)
+        self.ledger.record_chat_open_success(chat_name.strip())
 
     def _header_matches(self, chat_name: str) -> bool:
         png = self._screenshot_png()
@@ -1150,8 +1154,9 @@ class InboundReader:
                 event_id=str(current["event_id"]),
                 ttl_seconds=self.settings.video_session_ttl_seconds,
             )
-            self._issue_task_lease(current)
             self._attach_or_supersede_pre_video_texts(current)
+            current = self.ledger.get_inbound(str(current["event_id"])) or current
+            self._issue_task_lease(current)
             return True
         user_key = normalize_user_key(
             chat_name=str(current["chat_name"]),
@@ -1178,8 +1183,9 @@ class InboundReader:
             event_id=str(current["event_id"]),
             ttl_seconds=self.settings.video_session_ttl_seconds,
         )
-        self._issue_task_lease(current)
         self._attach_or_supersede_pre_video_texts(current)
+        current = self.ledger.get_inbound(str(current["event_id"])) or current
+        self._issue_task_lease(current)
         if not result.replayed:
             self._enqueue_notice(
                 receiver=str(current["chat_name"]),
@@ -1219,15 +1225,18 @@ class InboundReader:
             )
 
     def _issue_task_lease(self, row: dict) -> None:
-        instruction = str(row.get("paired_text") or "").strip()
+        current = self.ledger.get_inbound(str(row["event_id"])) or row
+        instruction = str(current.get("paired_text") or row.get("paired_text") or "").strip()
         self.ledger.issue_task_lease(
-            chat_name=str(row["chat_name"]),
-            sender=str(row["sender"]),
-            event_id=str(row["event_id"]),
+            chat_name=str(current["chat_name"]),
+            sender=str(current["sender"]),
+            event_id=str(current["event_id"]),
             ttl_seconds=self.settings.task_lease_ttl_seconds,
             max_turns=self.settings.task_max_turns,
             state="processing" if instruction else "awaiting_option",
         )
+        if instruction:
+            self.ledger.promote_task_lease_to_processing(str(current["event_id"]))
 
     def _enqueue_notice(self, *, receiver: str, text: str, idempotency_key: str) -> None:
         if self.reply_enqueue is None:

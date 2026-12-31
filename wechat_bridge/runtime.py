@@ -182,6 +182,7 @@ class BridgeRuntime:
         deadline = time.monotonic() + self.settings.max_lock_seconds
         try:
             self.reader.sweep(deadline=deadline)
+            self._promote_paired_private_video_leases()
             pending_video = self.ledger.due_inbound(("pending_export",), limit=1)
             if pending_video:
                 event_id = str(pending_video[0].get("event_id") or "")
@@ -264,8 +265,20 @@ class BridgeRuntime:
                 last_error=None,
             )
 
+    def _promote_paired_private_video_leases(self) -> None:
+        for status in ("pending_export", "pending_upload", "pending_webhook"):
+            for row in self.ledger.due_inbound((status,), limit=50):
+                if str(row.get("message_type") or "") != "video":
+                    continue
+                if bool(row.get("is_group")):
+                    continue
+                if not str(row.get("paired_text") or "").strip():
+                    continue
+                self.ledger.promote_task_lease_to_processing(str(row["event_id"]))
+
     def _deliver_webhooks(self) -> None:
         self._supersede_stale_texts_for_active_videos()
+        self._promote_paired_private_video_leases()
         for row in self.ledger.due_inbound(("rate_limited",), limit=20):
             self.ledger.update_inbound(
                 row["event_id"],
