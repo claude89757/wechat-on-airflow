@@ -1,8 +1,8 @@
 """Independent Astra worker queue with atomic claim-by-task_id.
 
-This module owns its own SQLite file so the worker-dispatch path can land
-without editing the inbound ledger, reader, or runtime. The existing webhook
-path stays unchanged until a later hook-up after the scan-speedup PR merges.
+The queue lives in its own SQLite file. Runtime auto-enqueue stays off unless
+``WECHAT_BRIDGE_WORKER_DISPATCH_ENABLED`` is true; the env helpers below remain
+the compatibility surface used by HTTP gating and older callers.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from wechat_bridge.ledger import BridgeLedger
 from wechat_bridge.quota import normalize_user_key
 from wechat_bridge.replies import ReplyService
 from wechat_bridge.video_callback import VideoCallbackService
@@ -79,6 +80,16 @@ def default_worker_queue_path(ledger_path: Path | None = None) -> Path:
         return Path(ledger_path).with_name("worker_queue.sqlite3")
     ledger = Path(_env("WECHAT_BRIDGE_LEDGER_PATH", "/var/lib/wechat-bridge/ledger.sqlite3"))
     return ledger.with_name("worker_queue.sqlite3")
+
+
+def resolve_worker_queue_path(
+    *,
+    configured_path: Path | str | None = None,
+    ledger_path: Path | None = None,
+) -> Path:
+    if configured_path:
+        return Path(configured_path)
+    return default_worker_queue_path(ledger_path)
 
 
 def astra_task_eligible(payload: dict[str, Any]) -> bool:
@@ -196,6 +207,22 @@ class WorkerQueueStore:
                 return database.execute("PRAGMA quick_check").fetchone()[0] == "ok"
         except (OSError, sqlite3.Error):
             return False
+
+    def status_counts(self) -> dict[str, int]:
+        counts = {status: 0 for status in sorted(WORKER_QUEUE_STATUSES)}
+        try:
+            self.reclaim_expired_claims()
+            with self.connection() as database:
+                rows = database.execute(
+                    "SELECT status, COUNT(*) AS total FROM worker_tasks GROUP BY status"
+                ).fetchall()
+        except (OSError, sqlite3.Error):
+            return counts
+        for row in rows:
+            status = str(row["status"])
+            if status in counts:
+                counts[status] = int(row["total"] or 0)
+        return counts
 
     def get_by_event(self, event_id: str) -> dict[str, Any] | None:
         with self.connection() as database:
@@ -671,21 +698,38 @@ class WorkerQueueService:
         replies: ReplyService | None = None,
         callbacks: VideoCallbackService | None = None,
         device_name: str = "",
+        ledger: BridgeLedger | None = None,
     ):
         self.store = store
         self.replies = replies
         self.callbacks = callbacks
         self.device_name = device_name
+        self.ledger = ledger
 
     @classmethod
     def from_runtime(cls, runtime: Any) -> WorkerQueueService:
-        store = WorkerQueueStore(default_worker_queue_path(runtime.settings.ledger_path))
+        settings = runtime.settings
+        store = WorkerQueueStore(
+            resolve_worker_queue_path(
+                configured_path=getattr(settings, "worker_queue_path", None),
+                ledger_path=settings.ledger_path,
+            )
+        )
         return cls(
             store,
             replies=runtime.replies,
             callbacks=runtime.callbacks,
-            device_name=runtime.settings.device_name,
+            device_name=settings.device_name,
+            ledger=getattr(runtime, "ledger", None),
         )
+
+    def _promote_task_lease(self, task_id: str) -> None:
+        if self.ledger is None:
+            return
+        task = self.ledger.get_task_lease(task_id)
+        if task is None:
+            return
+        self.ledger.promote_task_lease_to_processing(str(task["event_id"]))
 
     def enqueue(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if not worker_dispatch_enabled():
@@ -743,6 +787,7 @@ class WorkerQueueService:
                 "message": "another worker claimed this task",
             }
         assert row is not None
+        self._promote_task_lease(str(row["task_id"]))
         return 200, {
             "success": True,
             "claimed": True,

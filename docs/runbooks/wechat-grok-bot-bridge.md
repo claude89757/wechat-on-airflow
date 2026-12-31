@@ -152,6 +152,9 @@ Required and optional names:
 | `WECHAT_BRIDGE_TASK_LEASE_TTL_SECONDS` | One-time callback lease TTL; default `1800` |
 | `WECHAT_BRIDGE_TASK_MAX_TURNS` | Follow-up text turns allowed while a video task is active; default `2` |
 | `WECHAT_BRIDGE_VIDEO_EXPORT_MAX_ATTEMPTS` | Video export retry cap; default `3`. Exhausted or ambiguous exports become `export_failed` |
+| `WECHAT_BRIDGE_WORKER_DISPATCH_ENABLED` | Astra worker queue auto-enqueue; default `false`. Keep off until workers poll |
+| `WECHAT_BRIDGE_WORKER_CLAIM_TTL_SECONDS` | Worker claim lease TTL; default `300`, range `30..3600` |
+| `WECHAT_BRIDGE_WORKER_QUEUE_PATH` | Independent queue SQLite path; default sibling of the ledger |
 | `GROK_BOT_WEBHOOK_URL` | Grok Bot inbound webhook |
 | `GROK_BOT_WEBHOOK_SECRET` | Optional Bearer and HMAC secret |
 | `GOOGLE_DRIVE_AUTH_MODE` | `auto` (default), `oauth`, or `service_account` |

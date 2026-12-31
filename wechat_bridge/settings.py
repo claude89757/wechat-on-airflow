@@ -112,6 +112,9 @@ class BridgeSettings:
     task_max_turns: int = 2
     video_export_max_attempts: int = 3
     full_scan_interval_seconds: int = 300
+    worker_dispatch_enabled: bool = False
+    worker_claim_ttl_seconds: int = 300
+    worker_queue_path: Path | None = None
 
     @property
     def chats_configured(self) -> bool:
@@ -270,7 +273,22 @@ def load_settings() -> BridgeSettings:
             minimum=0,
             maximum=86400,
         ),
+        worker_dispatch_enabled=_env_bool("WECHAT_BRIDGE_WORKER_DISPATCH_ENABLED", False),
+        worker_claim_ttl_seconds=_env_int(
+            "WECHAT_BRIDGE_WORKER_CLAIM_TTL_SECONDS",
+            300,
+            minimum=30,
+            maximum=3600,
+        ),
+        worker_queue_path=_worker_queue_path(ledger),
     )
+
+
+def _worker_queue_path(ledger_path: Path) -> Path:
+    configured = _env("WECHAT_BRIDGE_WORKER_QUEUE_PATH")
+    if configured:
+        return Path(configured)
+    return Path(ledger_path).with_name("worker_queue.sqlite3")
 
 
 def _poll_interval_seconds() -> float:

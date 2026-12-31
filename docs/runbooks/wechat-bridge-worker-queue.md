@@ -1,21 +1,27 @@
 # WeChat bridge Astra worker queue
 
-This note documents the independent worker queue for Zacks-on-Astra. It does
-not replace the current single-processor webhook path. The queue lives in its
-own SQLite file and HTTP API so it can land without changing the inbound
-ledger, reader, or runtime while the scan-speedup change is still open.
+This note documents the independent worker queue for Zacks-on-Astra. The queue
+lives in its own SQLite file. Runtime auto-enqueue is wired, but
+`WECHAT_BRIDGE_WORKER_DISPATCH_ENABLED` stays `false` until an operator enables
+it. Merging this change does not start worker bots, does not deploy the
+Raspberry Pi, and does not send WeChat messages.
 
 ## Flag
 
 | Name | Default | Purpose |
 | --- | --- | --- |
-| `WECHAT_BRIDGE_WORKER_DISPATCH_ENABLED` | `false` | Enables enqueue, claim, heartbeat, and result APIs |
+| `WECHAT_BRIDGE_WORKER_DISPATCH_ENABLED` | `false` | Enables runtime auto-enqueue plus claim, heartbeat, and result APIs |
 | `WECHAT_BRIDGE_WORKER_CLAIM_TTL_SECONDS` | `300` | Claim lease TTL; range `30..3600` |
 | `WECHAT_BRIDGE_WORKER_QUEUE_PATH` | sibling of the ledger, `worker_queue.sqlite3` | Independent queue database |
 
+`wechat_bridge/settings.py` loads these values. The helpers in
+`wechat_bridge/worker_queue.py` still read the same environment variables so
+older callers keep working.
+
 Until the flag is on, existing webhook delivery, 售前客服 replies, task leases,
-and video callbacks keep working. Merging this change does not start worker
-bots and does not stop the current single-processor flow.
+and video callbacks keep working. `/healthz` still reports
+`worker_dispatch_enabled`, `worker_claim_ttl_seconds`, `worker_queue`, and the
+new non-sensitive `worker_queue_counts`.
 
 ## What enters the queue
 
@@ -25,20 +31,30 @@ Only Astra processing tasks are accepted:
 - video follow-ups (`event_type=video_follow_up`) that already carry a `task_id`
 
 Private-chat plain text and group `@zacks` consultation without an active video
-`task_id` stay on the local 售前客服 path and are rejected with
-`not_astra_task`.
+`task_id` stay on the local 售前客服 path and never enter the worker queue.
 
-The same `event_id` is stored at most once. A duplicate enqueue returns the
-existing row with `duplicate: true`.
+When the flag is on, `BridgeRuntime` enqueues those eligible events with the
+existing `event_id`, `task_id`, `chat_name`, `sender`, `is_group`, Drive
+metadata, callback URL/path, and task lease expiry. The same event is **not**
+also posted to the legacy single-processor webhook. Duplicate `event_id`
+enqueue returns the existing row.
+
+When the flag is off, runtime auto-enqueue does not run and the webhook path is
+unchanged.
 
 ## Status lifecycle
 
 `queued` → `claimed` → `processing` → `done` / `failed`
 
-- Claim records `worker_id` and `claim_expires_at`.
+- Claim records `worker_id` and `claim_expires_at`, and promotes that
+  `task_id`'s lease to `processing`.
 - Heartbeat extends the lease and moves `claimed` to `processing`.
 - An unfinished claim whose lease expired returns to `queued`.
 - Result submission requires the owning worker and the matching `task_id`.
+- Text results go through `ReplyService` / Sender and leave the task lease
+  active so later follow-ups stay bound.
+- Video results go through the existing callback path, which consumes only that
+  `task_id`'s lease and closes only that video session.
 
 Stickiness prefers the same user staying on the same free worker so ChatGPT
 context does not mix. If that worker is busy, other workers still take other
@@ -60,10 +76,10 @@ These endpoints stay localhost-only, the same as `/v1/wechat/reply`.
 
 ### `POST /v1/wechat/worker/enqueue`
 
-Called by the ingress bot after it receives a webhook. Required JSON:
-`event_id`, `task_id`, `chat_name`. Optional: `sender`, `is_group`,
-`message_type`, `event_type`, `text`, `paired_text`, Drive fields, callback
-routing fields, `task_lease_expires_at`.
+Optional manual enqueue. Runtime auto-enqueue uses the same store when the flag
+is on. Required JSON: `event_id`, `task_id`, `chat_name`. Optional: `sender`,
+`is_group`, `message_type`, `event_type`, `text`, `paired_text`, Drive fields,
+callback routing fields, `task_lease_expires_at`.
 
 Success: HTTP 200 with `task` and `duplicate`. Flag off: 503. Ineligible text:
 400.
@@ -91,23 +107,54 @@ Optional: `event_id`, `receiver`, `caption`, `filename`, `idempotency_key`,
 `failed`, `error`.
 
 The bridge binds delivery to the stored original `chat_name` for that
-`task_id`. A mismatched `receiver`, a worker that does not own the claim, or a
-mismatched `task_id` is rejected. Text results go through the existing
-`ReplyService` / Sender path. Video results go through the existing video
-callback path. This API does not change `wechat-sender` itself.
+`task_id`. A mismatched `receiver`, a worker that does not own the claim, a
+mismatched `task_id`, or a late submission after expiry/reclaim is rejected.
+Duplicate submissions from the owning worker replay the stored result and do
+not send a second WeChat message. This API does not change `wechat-sender`.
 
-## Later hook-up
+## Pre-cutover checklist
 
-The current bridge runtime still POSTs Astra webhooks to the ingress bot and
-does not enqueue automatically. After the scan-speedup change lands, a follow-up
-can:
+Do not enable the flag until every item is true:
 
-1. Read `WECHAT_BRIDGE_WORKER_DISPATCH_ENABLED` from bridge settings.
-2. When the flag is on, enqueue eligible video and follow-up events from the
-   existing webhook delivery path, still keyed by the current `task_id` /
-   `event_id`.
-3. Leave the flag off by default so production stays on the single-processor
-   flow until workers are enabled.
+1. Exact-SHA `CI / verify` on `main` is green for the commit that will run on
+   the Pi.
+2. The protected bridge deploy is ready; this checklist is not itself a deploy.
+3. `/healthz` is reachable on localhost and still includes the existing fields
+   (`ok`, `ledger`, `webhook_configured`, `companion`, task lease fields).
+4. `/healthz` shows `worker_dispatch_enabled: false` and
+   `worker_queue_counts` with zeros or only historical finished rows.
+5. Current webhook delivery, 售前客服 replies, task leases, and video callbacks
+   still work with the flag off.
+6. Two or three Astra workers are installed, can reach
+   `POST /v1/wechat/worker/claim|heartbeat|result` with the reply token, and
+   will poll only after the flag is on.
+7. No production WeChat test message will be sent as part of cutover.
+8. Instant rollback owner is identified: set the flag back to `false` and
+   restart `wechat-bridge.service`.
+
+## Staged rollout
+
+1. Deploy the wired commit with `WECHAT_BRIDGE_WORKER_DISPATCH_ENABLED=false`.
+2. Recheck `/healthz`: existing fields unchanged, flag false, queue ready,
+   counts visible.
+3. Confirm a natural private-chat text still gets a local 售前客服 reply and a
+   video event still goes to the legacy webhook.
+4. Set `WECHAT_BRIDGE_WORKER_DISPATCH_ENABLED=true` in
+   `/etc/wechat-bridge/bridge.env` and restart `wechat-bridge.service`.
+5. Recheck `/healthz`: `worker_dispatch_enabled: true`.
+6. Start 2–3 worker poll loops. Watch `worker_queue_counts.queued` drain into
+   `claimed` / `processing` / `done`.
+7. Confirm a video result returns to the original `chat_name` and that a second
+   worker cannot submit the same `task_id`.
+
+## Instant rollback
+
+1. Set `WECHAT_BRIDGE_WORKER_DISPATCH_ENABLED=false`.
+2. Restart `wechat-bridge.service`.
+3. Stop worker poll loops.
+4. Recheck `/healthz`: flag false, existing webhook path restored.
+5. Leave `worker_queue.sqlite3` in place for inspection. Do not replay
+   uncertain WeChat sends.
 
 Do not deploy this queue or enable the flag as part of opening the pull
 request.

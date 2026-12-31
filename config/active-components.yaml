@@ -1259,6 +1259,7 @@ active_services:
       - wechat_bridge/companion.py
       - wechat_bridge/video_send.py
       - wechat_bridge/video_callback.py
+      - wechat_bridge/worker_queue.py
       - wechat_bridge/requirements.txt
       - deploy/systemd/wechat-bridge.service
       - scripts/install_wechat_bridge.sh

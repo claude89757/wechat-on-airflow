@@ -35,6 +35,7 @@ from wechat_bridge.task_lease import TaskLeaseService
 from wechat_bridge.video_callback import VideoCallbackService
 from wechat_bridge.video_send import AppiumVideoSurface, NativeVideoSender
 from wechat_bridge.webhook import WebhookError, deliver_with_retry
+from wechat_bridge.worker_queue import WorkerQueueService, astra_task_eligible
 
 LOGGER = logging.getLogger(__name__)
 NON_VIDEO_MEDIA_TYPES = frozenset({"image", "voice", "sticker", "file", "link"})
@@ -54,6 +55,7 @@ class BridgeRuntime:
         quota: QuotaService | None = None,
         callbacks: VideoCallbackService | None = None,
         leases: TaskLeaseService | None = None,
+        worker_queue: WorkerQueueService | None = None,
     ):
         self.settings = settings or load_settings()
         ensure_loopback_no_proxy()
@@ -102,6 +104,7 @@ class BridgeRuntime:
             replies=self.replies,
         )
         self.leases = leases or TaskLeaseService(self.settings, self.ledger, self.callbacks)
+        self.worker_queue = worker_queue or WorkerQueueService.from_runtime(self)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_media_cleanup = 0.0
@@ -494,7 +497,7 @@ class BridgeRuntime:
                 route,
             )
             return
-        if not self.settings.webhook_configured:
+        if not self.settings.webhook_configured and not self.settings.worker_dispatch_enabled:
             return
         combined = dict(combined)
         combined["event_type"] = "video_follow_up"
@@ -522,9 +525,7 @@ class BridgeRuntime:
                 next_attempt_at=primary.get("next_attempt_at"),
             )
 
-    def _deliver_webhook_row(self, row: dict, *, mark_delivered: bool = True) -> bool:
-        if not self.settings.webhook_configured:
-            return False
+    def _astra_dispatch_payload(self, row: dict) -> dict:
         payload = event_payload(row, gpt_project_name=self.settings.gpt_project_name)
         payload["delivery_status"] = "delivered"
         if str(row.get("message_type") or "") == "video":
@@ -532,6 +533,54 @@ class BridgeRuntime:
         elif str(row.get("event_type") or "") == "video_follow_up":
             payload["event_type"] = "video_follow_up"
         payload.update(self.leases.webhook_fields_for_event(row))
+        return payload
+
+    def _mark_dispatch_delivered(self, row: dict, *, mark_delivered: bool) -> None:
+        if mark_delivered:
+            self.ledger.update_inbound(
+                row["event_id"],
+                delivery_status="delivered",
+                last_error=None,
+            )
+        if self.settings.cleanup_local_after_delivery and row.get("local_file_path"):
+            path = Path(row["local_file_path"])
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                LOGGER.warning("local video cleanup failed event_id=%s", row["event_id"][:12])
+
+    def _enqueue_astra_worker_task(
+        self, row: dict, payload: dict, *, mark_delivered: bool = True
+    ) -> bool:
+        try:
+            _outcome, _queued = self.worker_queue.store.enqueue(payload)
+        except ValueError as exc:
+            self._backoff_inbound(row, status="pending_webhook", error=str(exc))
+            return False
+        except Exception:
+            LOGGER.exception(
+                "worker enqueue isolated failure event_id=%s",
+                str(row.get("event_id") or "")[:12],
+            )
+            self._backoff_inbound(
+                row, status="pending_webhook", error="worker_enqueue_isolated_failure"
+            )
+            return False
+        self._mark_dispatch_delivered(row, mark_delivered=mark_delivered)
+        LOGGER.info(
+            "enqueued astra worker task event_id=%s task_id=%s chat=%s",
+            str(row.get("event_id") or "")[:12],
+            str(payload.get("task_id") or "")[:12],
+            payload.get("chat_name"),
+        )
+        return True
+
+    def _deliver_webhook_row(self, row: dict, *, mark_delivered: bool = True) -> bool:
+        payload = self._astra_dispatch_payload(row)
+        if self.settings.worker_dispatch_enabled and astra_task_eligible(payload):
+            return self._enqueue_astra_worker_task(row, payload, mark_delivered=mark_delivered)
+        if not self.settings.webhook_configured:
+            return False
         try:
             deliver_with_retry(
                 self.settings.webhook_url,
@@ -558,18 +607,7 @@ class BridgeRuntime:
                 attempt_count=int(row["attempt_count"]) + 1,
             )
             return False
-        if mark_delivered:
-            self.ledger.update_inbound(
-                row["event_id"],
-                delivery_status="delivered",
-                last_error=None,
-            )
-        if self.settings.cleanup_local_after_delivery and row.get("local_file_path"):
-            path = Path(row["local_file_path"])
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                LOGGER.warning("local video cleanup failed event_id=%s", row["event_id"][:12])
+        self._mark_dispatch_delivered(row, mark_delivered=mark_delivered)
         return True
 
     def _sync_text_batch_from_primary(self, combined: dict, batch: list[dict]) -> None:

@@ -155,7 +155,12 @@ def test_worker_dispatch_defaults_off_and_blocks_queue_api(tmp_path):
     try:
         health = client.get("/healthz")
         assert health.status_code == 200
-        assert health.json()["worker_dispatch_enabled"] is False
+        payload = health.json()
+        assert payload["worker_dispatch_enabled"] is False
+        assert payload["worker_queue"] is True
+        assert payload["worker_queue_counts"]["queued"] == 0
+        assert "companion" in payload
+        assert "task_lease_ttl_seconds" in payload
         denied = client.post(
             "/v1/wechat/worker/enqueue",
             headers=_auth(),

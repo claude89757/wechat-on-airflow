@@ -17,11 +17,7 @@ from wechat_bridge.http import ensure_loopback_no_proxy
 from wechat_bridge.quota import normalize_user_key
 from wechat_bridge.runtime import BridgeRuntime
 from wechat_bridge.settings import load_settings
-from wechat_bridge.worker_queue import (
-    WorkerQueueService,
-    worker_claim_ttl_seconds,
-    worker_dispatch_enabled,
-)
+from wechat_bridge.worker_queue import WorkerQueueService, worker_dispatch_enabled
 
 LOGGER = logging.getLogger(__name__)
 RUNTIME: BridgeRuntime | None = None
@@ -38,6 +34,10 @@ def get_runtime() -> BridgeRuntime:
 def get_worker_queue() -> WorkerQueueService:
     global WORKER_QUEUE
     runtime = get_runtime()
+    runtime_queue = getattr(runtime, "worker_queue", None)
+    if runtime_queue is not None:
+        WORKER_QUEUE = runtime_queue
+        return runtime_queue
     if WORKER_QUEUE is None or WORKER_QUEUE.replies is not runtime.replies:
         WORKER_QUEUE = WorkerQueueService.from_runtime(runtime)
     return WORKER_QUEUE
@@ -333,9 +333,10 @@ def healthz():
         "public_base_url_configured": bool(settings.public_base_url),
         "task_lease_ttl_seconds": settings.task_lease_ttl_seconds,
         "task_max_turns": settings.task_max_turns,
-        "worker_dispatch_enabled": worker_dispatch_enabled(),
-        "worker_claim_ttl_seconds": worker_claim_ttl_seconds(),
+        "worker_dispatch_enabled": settings.worker_dispatch_enabled,
+        "worker_claim_ttl_seconds": settings.worker_claim_ttl_seconds,
         "worker_queue": get_worker_queue().store.ready(),
+        "worker_queue_counts": get_worker_queue().store.status_counts(),
     }
 
 
@@ -445,7 +446,7 @@ def get_quota(
 
 
 def _require_worker_dispatch() -> JSONResponse | None:
-    if worker_dispatch_enabled():
+    if load_settings().worker_dispatch_enabled or worker_dispatch_enabled():
         return None
     return _json_error(503, "worker_dispatch_disabled", "worker dispatch is disabled")
 
