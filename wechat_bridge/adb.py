@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shlex
 import subprocess
 import time
 from collections.abc import Callable
@@ -167,20 +168,27 @@ def wait_for_mediastore_video(
     filename = Path(remote_path.removeprefix("file://")).name
     if not _SAFE_MEDIA_FILENAME.fullmatch(filename):
         return False
+    # adb shell joins argv with spaces and evaluates them in Android's
+    # /system/bin/sh, which would strip the SQL quotes around the filename.
+    query_command = shlex.join(
+        [
+            "content",
+            "query",
+            "--uri",
+            "content://media/external/video/media",
+            "--projection",
+            "_id:duration:date_modified",
+            "--where",
+            f"_display_name='{filename}'",
+        ]
+    )
     deadline = time.monotonic() + max(timeout_seconds, 0.0)
     while True:
         try:
             result = run_adb(
                 device_name,
                 "shell",
-                "content",
-                "query",
-                "--uri",
-                "content://media/external/video/media",
-                "--projection",
-                "_id:duration:date_modified",
-                "--where",
-                f"_display_name='{filename}'",
+                query_command,
                 timeout=8,
                 text=True,
             )

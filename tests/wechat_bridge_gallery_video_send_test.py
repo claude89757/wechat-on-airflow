@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shlex
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -321,6 +322,40 @@ def test_wait_for_mediastore_video_polls_until_row_present():
     assert sleeps == [0.25]
     # Unsafe filename is rejected without calling adb
     assert wait_for_mediastore_video("phone", "/sdcard/DCIM/bad'name.mp4") is False
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "clip.mp4",
+        "0123456789abcdef0123456789abcdef.mp4",
+    ],
+)
+def test_wait_for_mediastore_video_shell_quotes_content_query(filename):
+    captured: list[tuple[str, ...]] = []
+
+    def fake_run(device_name, *arguments, timeout=12, text=True):
+        captured.append(arguments)
+        return SimpleNamespace(
+            returncode=0,
+            stdout="Row: 0 _id=99, duration=61070, date_modified=1798731450\n",
+            stderr="",
+        )
+
+    with patch("wechat_bridge.adb.run_adb", side_effect=fake_run):
+        indexed = wait_for_mediastore_video("phone", f"/sdcard/DCIM/{filename}")
+
+    assert indexed is True
+    assert captured
+    arguments = captured[0]
+    assert arguments[0] == "shell"
+    assert len(arguments) == 2
+    tokens = shlex.split(arguments[1])
+    assert tokens[0:2] == ["content", "query"]
+    where_index = tokens.index("--where")
+    assert tokens[where_index + 1] == f"_display_name='{filename}'"
+    # Unsafe names, including spaces, never reach adb.
+    assert wait_for_mediastore_video("phone", "/sdcard/DCIM/my clip.mp4") is False
 
 
 def test_native_sender_invokes_mediastore_waiter_before_settle(tmp_path):
