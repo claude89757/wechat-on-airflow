@@ -553,7 +553,7 @@ class BridgeRuntime:
         self, row: dict, payload: dict, *, mark_delivered: bool = True
     ) -> bool:
         try:
-            _outcome, _queued = self.worker_queue.store.enqueue(payload)
+            _outcome, _queued = self.worker_queue.enqueue_task(payload)
         except ValueError as exc:
             self._backoff_inbound(row, status="pending_webhook", error=str(exc))
             return False

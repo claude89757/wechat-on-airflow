@@ -40,7 +40,61 @@ also posted to the legacy single-processor webhook. Duplicate `event_id`
 enqueue returns the existing row.
 
 When the flag is off, runtime auto-enqueue does not run and the webhook path is
-unchanged.
+unchanged. No `worker_queue_wake` event is sent.
+
+## Wake webhook
+
+Workers otherwise wait for the next poll, which can take minutes. After a
+**new** task is inserted, and only when
+`WECHAT_BRIDGE_WORKER_DISPATCH_ENABLED=true` and `GROK_BOT_WEBHOOK_URL` is set,
+the bridge POSTs one lightweight wake event to the same ingress webhook used by
+legacy delivery. The ingress bot (`Astra-微信入口`) should wake
+`Astra-视频处理1/2/3` so they call `POST /v1/wechat/worker/claim`. The ingress
+bot must not process the video itself.
+
+Runtime auto-enqueue and `POST /v1/wechat/worker/enqueue` share
+`WorkerQueueService.enqueue_task`. A newly inserted `event_id` emits exactly
+one wake. A duplicate `event_id` does not emit another wake. Private-chat plain
+text and group `@zacks` consultation never enter the queue and never emit a
+wake.
+
+The wake reuses the existing Bearer/HMAC webhook client. Delivery is
+best-effort: one attempt, timeout capped at 3 seconds. A webhook exception or
+non-2xx response is logged as a warning. The queued task stays `queued` for
+fallback polling and is not rolled back.
+
+Wake `event_id` is `wake:{original_event_id}`. The webhook
+`X-Idempotency-Key` uses that value, so the wake is distinct from the original
+inbound event. `message_type` is `system_wake`, not `video`. The payload omits
+Drive, callback, chat, sender, and text fields so a legacy inline video
+processor cannot treat it as a video task.
+
+```json
+{
+  "event_type": "worker_queue_wake",
+  "event_id": "wake:<original_event_id>",
+  "task_id": "<enqueued task_id>",
+  "queued_count": 1,
+  "worker_queue_counts": {
+    "claimed": 0,
+    "done": 0,
+    "failed": 0,
+    "processing": 0,
+    "queued": 1
+  },
+  "dispatch_mode": "worker_queue",
+  "action": "wake_workers",
+  "do_not_process_inline": true,
+  "source_event_type": "video_task_created",
+  "message_type": "system_wake",
+  "created_at": "2026-12-31T07:00:00Z",
+  "emitted_at": "2026-12-31T07:00:00Z"
+}
+```
+
+`source_event_type` is the original queued task type, typically
+`video_task_created` or `video_follow_up`. `queued_count` is the current number
+of `queued` rows after the insert.
 
 ## Status lifecycle
 
@@ -82,7 +136,9 @@ is on. Required JSON: `event_id`, `task_id`, `chat_name`. Optional: `sender`,
 callback routing fields, `task_lease_expires_at`.
 
 Success: HTTP 200 with `task` and `duplicate`. Flag off: 503. Ineligible text:
-400.
+400. A newly inserted row emits the same `worker_queue_wake` webhook as runtime
+auto-enqueue when the webhook URL is configured. Duplicate `event_id` does not
+emit a second wake.
 
 ### `POST /v1/wechat/worker/claim`
 
@@ -142,7 +198,9 @@ Do not enable the flag until every item is true:
 4. Set `WECHAT_BRIDGE_WORKER_DISPATCH_ENABLED=true` in
    `/etc/wechat-bridge/bridge.env` and restart `wechat-bridge.service`.
 5. Recheck `/healthz`: `worker_dispatch_enabled: true`.
-6. Start 2–3 worker poll loops. Watch `worker_queue_counts.queued` drain into
+6. Start 2–3 worker poll loops. After a new video task is queued, confirm the
+   ingress webhook received `event_type=worker_queue_wake` and that workers
+   claimed promptly. Watch `worker_queue_counts.queued` drain into
    `claimed` / `processing` / `done`.
 7. Confirm a video result returns to the original `chat_name` and that a second
    worker cannot submit the same `task_id`.

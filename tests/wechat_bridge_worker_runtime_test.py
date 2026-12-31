@@ -278,13 +278,23 @@ def test_default_off_runtime_keeps_legacy_webhook_and_skips_queue(tmp_path):
         delivered.append(_args[1] if len(_args) > 1 else _kwargs.get("payload"))
 
     event_id = _record_video(runtime, event_id="video-off-1", chat_name="Tt", sender="Tt")
-    with patch("wechat_bridge.runtime.deliver_with_retry", side_effect=fake_deliver):
+    wakes = []
+
+    def fake_wake(*_args, **_kwargs):
+        wakes.append(_args[1] if len(_args) > 1 else _kwargs.get("payload"))
+
+    with (
+        patch("wechat_bridge.runtime.deliver_with_retry", side_effect=fake_deliver),
+        patch("wechat_bridge.worker_queue.deliver_with_retry", side_effect=fake_wake),
+    ):
         runtime._deliver_webhooks()
     stored = runtime.ledger.get_inbound(event_id)
     assert stored is not None
     assert stored["delivery_status"] == "delivered"
     assert len(delivered) == 1
     assert delivered[0]["event_id"] == event_id
+    assert delivered[0].get("event_type") != "worker_queue_wake"
+    assert wakes == []
     assert runtime.worker_queue.store.get_by_event(event_id) is None
     assert sender.calls == []
 
@@ -292,14 +302,21 @@ def test_default_off_runtime_keeps_legacy_webhook_and_skips_queue(tmp_path):
 def test_flag_on_enqueues_video_and_follow_up_without_webhook(tmp_path):
     runtime, sender, _surface = _runtime(tmp_path, worker_dispatch_enabled=True)
     delivered = []
+    wakes = []
 
     def fake_deliver(*_args, **_kwargs):
         delivered.append(_args[1] if len(_args) > 1 else _kwargs.get("payload"))
 
+    def fake_wake(*_args, **_kwargs):
+        wakes.append(_args[1] if len(_args) > 1 else _kwargs.get("payload"))
+
     event_id = _record_video(runtime, event_id="video-on-1", chat_name="Tt", sender="Tt")
     task = runtime.ledger.get_task_lease_by_event(event_id)
     assert task is not None
-    with patch("wechat_bridge.runtime.deliver_with_retry", side_effect=fake_deliver):
+    with (
+        patch("wechat_bridge.runtime.deliver_with_retry", side_effect=fake_deliver),
+        patch("wechat_bridge.worker_queue.deliver_with_retry", side_effect=fake_wake),
+    ):
         runtime._deliver_webhooks()
     queued = runtime.worker_queue.store.get_by_event(event_id)
     assert queued is not None
@@ -313,6 +330,11 @@ def test_flag_on_enqueues_video_and_follow_up_without_webhook(tmp_path):
     assert stored is not None
     assert stored["delivery_status"] == "delivered"
     assert delivered == []
+    assert len(wakes) == 1
+    assert wakes[0]["event_type"] == "worker_queue_wake"
+    assert wakes[0]["do_not_process_inline"] is True
+    assert "google_drive_file_id" not in wakes[0]
+    assert "callback_url" not in wakes[0]
 
     follow = IncomingMessage(
         chat_name="Tt",
@@ -330,7 +352,10 @@ def test_flag_on_enqueues_video_and_follow_up_without_webhook(tmp_path):
         reply_enqueue=runtime.replies.enqueue,
     )
     recorded = reader.sweep(deadline=10**9)
-    with patch("wechat_bridge.runtime.deliver_with_retry", side_effect=fake_deliver):
+    with (
+        patch("wechat_bridge.runtime.deliver_with_retry", side_effect=fake_deliver),
+        patch("wechat_bridge.worker_queue.deliver_with_retry", side_effect=fake_wake),
+    ):
         runtime._deliver_webhooks()
     follow_row = runtime.worker_queue.store.get_by_event(recorded[0])
     assert follow_row is not None
@@ -338,6 +363,9 @@ def test_flag_on_enqueues_video_and_follow_up_without_webhook(tmp_path):
     assert follow_row["task_id"] == task["task_id"]
     assert follow_row["chat_name"] == "Tt"
     assert delivered == []
+    assert len(wakes) == 2
+    assert wakes[1]["event_type"] == "worker_queue_wake"
+    assert wakes[1]["source_event_type"] == "video_follow_up"
     assert sender.calls == []
 
 
@@ -374,9 +402,18 @@ def test_flag_on_plain_text_and_group_consultation_stay_on_presales(tmp_path):
         reply_enqueue=runtime.replies.enqueue,
     )
     recorded = reader.sweep(deadline=10**9)
-    with patch("wechat_bridge.runtime.deliver_with_retry", side_effect=fake_deliver):
+    wakes = []
+
+    def fake_wake(*_args, **_kwargs):
+        wakes.append(_args[1] if len(_args) > 1 else _kwargs.get("payload"))
+
+    with (
+        patch("wechat_bridge.runtime.deliver_with_retry", side_effect=fake_deliver),
+        patch("wechat_bridge.worker_queue.deliver_with_retry", side_effect=fake_wake),
+    ):
         runtime._deliver_webhooks()
     assert delivered == []
+    assert wakes == []
     assert runtime.worker_queue.store.status_counts()["queued"] == 0
     receivers = [call["receiver"] for call in sender.calls]
     assert "Tt" in receivers
@@ -415,7 +452,8 @@ def test_worker_result_closed_loop_routes_text_and_video_to_original_chat(tmp_pa
         try:
             first = _record_video(runtime, event_id="video-loop-1", chat_name="Tt", sender="Tt")
             second = _record_video(runtime, event_id="video-loop-2", chat_name="Ann", sender="Ann")
-            runtime._deliver_webhooks()
+            with patch("wechat_bridge.worker_queue.deliver_with_retry"):
+                runtime._deliver_webhooks()
             first_task = runtime.ledger.get_task_lease_by_event(first)
             second_task = runtime.ledger.get_task_lease_by_event(second)
             assert first_task is not None and second_task is not None
