@@ -111,6 +111,8 @@ class BridgeSettings:
     task_lease_ttl_seconds: int = 1800
     task_max_turns: int = 2
     video_export_max_attempts: int = 3
+    video_download_max_wait_attempts: int = 12
+    pre_video_text_backfill_window_seconds: int = 360
     full_scan_interval_seconds: int = 300
     worker_dispatch_enabled: bool = False
     worker_claim_ttl_seconds: int = 300
@@ -179,7 +181,7 @@ def load_settings() -> BridgeSettings:
             "WECHAT_BRIDGE_MAX_LOCK_SECONDS", 20.0, minimum=3.0, maximum=45.0
         ),
         video_export_timeout_seconds=_env_float(
-            "WECHAT_VIDEO_EXPORT_TIMEOUT_SECONDS", 25.0, minimum=5.0, maximum=90.0
+            "WECHAT_VIDEO_EXPORT_TIMEOUT_SECONDS", 25.0, minimum=5.0, maximum=120.0
         ),
         webhook_max_attempts=_env_int("GROK_BOT_WEBHOOK_MAX_ATTEMPTS", 6, minimum=1, maximum=12),
         drive_max_attempts=_env_int("GOOGLE_DRIVE_MAX_ATTEMPTS", 5, minimum=1, maximum=10),
@@ -266,6 +268,18 @@ def load_settings() -> BridgeSettings:
             3,
             minimum=1,
             maximum=10,
+        ),
+        video_download_max_wait_attempts=_env_int(
+            "WECHAT_BRIDGE_VIDEO_DOWNLOAD_MAX_WAIT_ATTEMPTS",
+            12,
+            minimum=3,
+            maximum=60,
+        ),
+        pre_video_text_backfill_window_seconds=_env_int(
+            "WECHAT_BRIDGE_PRE_VIDEO_TEXT_BACKFILL_WINDOW_SECONDS",
+            360,
+            minimum=30,
+            maximum=1800,
         ),
         full_scan_interval_seconds=_env_int(
             "WECHAT_BRIDGE_FULL_SCAN_INTERVAL_SECONDS",

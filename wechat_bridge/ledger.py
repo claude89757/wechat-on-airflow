@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 from collections.abc import Iterator
@@ -53,6 +54,57 @@ REPLY_STATUSES = {
     "failed",
 }
 VIDEO_EXPORT_RETRY_BACKOFF_SECONDS = (30, 60, 120, 300)
+VIDEO_DOWNLOAD_RETRY_BACKOFF_SECONDS = (15, 20, 30)
+_BACKFILL_LEADING_MENTION_RE = re.compile(r"^(?:@[^\s\u2005]+[\s\u2005]+)+")
+_BACKFILL_NON_ALNUM_CJK_RE = re.compile(r"[^\w\u4e00-\u9fff]+")
+_BACKFILL_IGNORED_TEXTS = frozenset(
+    {
+        "hi",
+        "hello",
+        "hey",
+        "ok",
+        "okay",
+        "yes",
+        "no",
+        "yo",
+        "thx",
+        "thanks",
+        "ty",
+        "tea",
+        "ji",
+        "test",
+        "cancel",
+        "stop",
+        "取消",
+        "算了",
+        "不用了",
+        "好的",
+        "好",
+        "嗯",
+        "嗯嗯",
+        "哦",
+        "噢",
+        "哈哈",
+        "哈哈哈",
+        "哈哈哈哈",
+        "呵呵",
+        "谢谢",
+        "感谢",
+        "在吗",
+        "在么",
+        "你好",
+        "您好",
+        "收到",
+        "可以",
+        "行",
+        "行吧",
+        "没事",
+        "拜拜",
+        "早安",
+        "晚安",
+    }
+)
+_BACKFILL_SHORT_ALLOWED_ASCII = frozenset({"bgm"})
 SENT_REPLY_ECHO_STATUSES = ("sent", "dispatching", "submission_unknown")
 TASK_LEASE_STATES = {
     "awaiting_option",
@@ -138,6 +190,31 @@ def video_export_retry_at(attempt_count: int, *, now: datetime | None = None) ->
         seconds=video_export_backoff_seconds(attempt_count)
     )
     return stamp.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def video_download_backoff_seconds(attempt_count: int) -> int:
+    index = min(max(int(attempt_count) - 1, 0), len(VIDEO_DOWNLOAD_RETRY_BACKOFF_SECONDS) - 1)
+    return VIDEO_DOWNLOAD_RETRY_BACKOFF_SECONDS[index]
+
+
+def video_download_retry_at(attempt_count: int, *, now: datetime | None = None) -> str:
+    base = now or datetime.now(UTC)
+    target = base + timedelta(seconds=video_download_backoff_seconds(attempt_count))
+    return target.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def is_backfill_instruction_text(text: str) -> bool:
+    stripped = _BACKFILL_LEADING_MENTION_RE.sub("", (text or "").strip()).strip()
+    if not stripped:
+        return False
+    compact = _BACKFILL_NON_ALNUM_CJK_RE.sub("", stripped).casefold()
+    if len(compact) < 2:
+        return False
+    if compact in _BACKFILL_IGNORED_TEXTS:
+        return False
+    if compact.isascii() and len(compact) <= 3 and compact not in _BACKFILL_SHORT_ALLOWED_ASCII:
+        return False
+    return True
 
 
 def hash_lease_token(token: str) -> str:
@@ -1984,9 +2061,15 @@ class BridgeLedger:
                 database.execute(
                     """
                     UPDATE inbound_events
-                    SET delivery_status='consumed',
+                    SET delivery_status=CASE
+                            WHEN delivery_status='delivered' THEN 'delivered'
+                            ELSE 'consumed'
+                        END,
                         paired_event_id=?,
-                        last_error='paired_with_video',
+                        last_error=CASE
+                            WHEN delivery_status='delivered' THEN last_error
+                            ELSE 'paired_with_video'
+                        END,
                         updated_at=?
                     WHERE event_id=?
                     """,
@@ -2039,6 +2122,119 @@ class BridgeLedger:
                 last_error="paired_with_video",
             )
         return merged
+
+    def recent_delivered_unpaired_group_mentions(
+        self,
+        *,
+        chat_name: str,
+        sender: str,
+        before_event_id: str = "",
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        with self.connection() as database:
+            rows = database.execute(
+                """
+                SELECT rowid AS inbound_rowid, * FROM inbound_events
+                WHERE chat_name=? AND sender=? AND is_group=1
+                  AND event_id != ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (chat_name, sender, before_event_id, max(int(limit), 1)),
+            ).fetchall()
+        candidates: list[dict[str, Any]] = []
+        for raw in rows:
+            row = dict(raw)
+            if str(row.get("message_type") or "") == "video":
+                break
+            if str(row.get("message_type") or "") != "text":
+                continue
+            if not bool(row.get("mentioned_bot")):
+                continue
+            if str(row.get("delivery_status") or "") != "delivered":
+                continue
+            if str(row.get("paired_event_id") or "").strip():
+                continue
+            if not is_backfill_instruction_text(str(row.get("text") or "")):
+                continue
+            candidates.append(row)
+        return candidates
+
+    def backfill_recent_delivered_pre_video_text(
+        self,
+        *,
+        chat_name: str,
+        sender: str,
+        video_event_id: str,
+        video_received_at: str,
+        window_seconds: int,
+        is_group: bool,
+    ) -> str:
+        current = self.get_inbound(video_event_id) or {}
+        if str(current.get("paired_text") or "").strip():
+            return ""
+        video_time = parse_received_at(video_received_at) or parse_received_at(
+            str(current.get("created_at") or "")
+        )
+        with self.connection() as database:
+            rows = database.execute(
+                """
+                SELECT rowid AS inbound_rowid, * FROM inbound_events
+                WHERE chat_name=? AND sender=? AND event_id != ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 25
+                """,
+                (chat_name, sender, video_event_id),
+            ).fetchall()
+        matched: dict[str, Any] | None = None
+        for raw in rows:
+            row = dict(raw)
+            msg_type = str(row.get("message_type") or "")
+            row_time = parse_received_at(str(row.get("received_at") or "")) or parse_received_at(
+                str(row.get("created_at") or "")
+            )
+            if video_time is not None and row_time is not None:
+                delta = (video_time - row_time).total_seconds()
+                if delta < 0:
+                    continue
+                if delta > window_seconds:
+                    if msg_type == "video":
+                        break
+                    continue
+            elif not received_at_strictly_before(
+                str(row.get("received_at") or ""), video_received_at
+            ):
+                continue
+            # Never look past an earlier video from the same sender in the same chat.
+            if msg_type == "video":
+                break
+            if msg_type != "text":
+                continue
+            if str(row.get("delivery_status") or "") != "delivered":
+                continue
+            if is_group and not bool(row.get("mentioned_bot")):
+                continue
+            if str(row.get("paired_event_id") or "").strip():
+                continue
+            text = str(row.get("text") or "").strip()
+            if not is_backfill_instruction_text(text):
+                continue
+            matched = row
+            break
+        if matched is None:
+            return ""
+        paired_text = str(matched.get("text") or "").strip()
+        matched_id = str(matched["event_id"])
+        self.update_inbound(
+            video_event_id,
+            paired_text=paired_text,
+            paired_event_id=matched_id,
+        )
+        self.update_inbound(
+            matched_id,
+            paired_event_id=video_event_id,
+        )
+        return paired_text
 
     def _matching_chat_open_rows(
         self,

@@ -20,6 +20,7 @@ from wechat_bridge.ledger import (
     build_event_id,
     parse_received_at,
     utc_now,
+    video_download_retry_at,
     video_export_retry_at,
 )
 from wechat_bridge.matching import (
@@ -51,6 +52,7 @@ from wechat_bridge.visual_chat import (
     MediaRegion,
     OcrBox,
     VideoBubbleAmbiguityError,
+    VideoDownloadingError,
     chat_list_ocr_bounds,
     chat_list_preview_digest,
     chat_list_row_has_unread,
@@ -107,6 +109,25 @@ _RESUMED_ACTIVITY_LINE_PATTERN = re.compile(r"(?:mResumedActivity|topResumedActi
 _FOCUSED_APP_LINE_PATTERN = re.compile(r"mFocusedApp")
 
 
+MAX_VIDEO_EXPORT_TIMEOUT_SECONDS = 120.0
+LARGE_VIDEO_DURATION_BASELINE_SECONDS = 30
+LARGE_VIDEO_TIMEOUT_SECONDS_PER_DURATION_SECOND = 0.25
+
+
+def resolve_video_export_timeout_seconds(
+    configured_timeout: float,
+    duration_seconds: int | None = None,
+) -> float:
+    """Resolve video export timeout without the legacy 20s hard cap, bounded safely."""
+    base = max(float(configured_timeout), 0.01)
+    extra = 0.0
+    if duration_seconds is not None and duration_seconds > LARGE_VIDEO_DURATION_BASELINE_SECONDS:
+        extra = (
+            duration_seconds - LARGE_VIDEO_DURATION_BASELINE_SECONDS
+        ) * LARGE_VIDEO_TIMEOUT_SECONDS_PER_DURATION_SECOND
+    return min(base + extra, MAX_VIDEO_EXPORT_TIMEOUT_SECONDS)
+
+
 @dataclass(frozen=True)
 class IncomingMessage:
     chat_name: str
@@ -124,6 +145,7 @@ class IncomingMessage:
     right: int = 0
     bottom: int = 0
     duration_seconds: int | None = None
+    downloading: bool = False
 
 
 class ChatSurface(Protocol):
@@ -839,6 +861,8 @@ class AppiumChatSurface:
                     duration_seconds=duration_seconds,
                     attributed_senders=attributed,
                 )
+                if video.is_downloading:
+                    raise VideoDownloadingError("inbound video is still downloading")
                 return video.tap_point
             except VideoBubbleAmbiguityError:
                 has_target = bool(sender or left or top or right or bottom or duration_seconds)
@@ -1509,6 +1533,7 @@ def visual_bubbles_to_messages(
                 right=bubble.right,
                 bottom=bubble.bottom,
                 duration_seconds=video_duration_seconds_from_text(reply_text),
+                downloading=bubble.is_downloading,
             )
         )
         previous_bottom = bubble.bottom
@@ -1797,7 +1822,19 @@ class InboundReader:
         row = self.ledger.get_inbound(event_id)
         if row is None:
             return
-        self._admit_video(row)
+        admitted = self._admit_video(row)
+        if admitted and item.downloading:
+            retry_at = video_download_retry_at(1)
+            self.ledger.update_inbound(
+                event_id,
+                last_error="VideoDownloadingError",
+                next_attempt_at=retry_at,
+            )
+            LOGGER.info(
+                "video detected still downloading; deferring initial export event_id=%s next_attempt_at=%s",
+                event_id[:12],
+                retry_at,
+            )
 
     def _admit_video(self, row: dict) -> bool:
         current = self.ledger.get_inbound(str(row["event_id"])) or row
@@ -1876,6 +1913,26 @@ class InboundReader:
                 row.get("sender"),
                 len(paired),
             )
+        else:
+            backfill_window = max(
+                int(self.settings.pre_video_text_backfill_window_seconds),
+                int(window),
+            )
+            backfilled = self.ledger.backfill_recent_delivered_pre_video_text(
+                chat_name=str(row["chat_name"]),
+                sender=str(row["sender"]),
+                video_event_id=str(row["event_id"]),
+                video_received_at=str(row.get("received_at") or ""),
+                window_seconds=backfill_window,
+                is_group=bool(row.get("is_group")),
+            )
+            if backfilled:
+                LOGGER.info(
+                    "backfilled pre-video text chat=%s sender=%s chars=%s",
+                    row.get("chat_name"),
+                    row.get("sender"),
+                    len(backfilled),
+                )
         superseded = self.ledger.supersede_pending_texts_before(
             chat_name=str(row["chat_name"]),
             sender=str(row["sender"]),
@@ -2002,7 +2059,24 @@ class InboundReader:
             if best_delta is None or delta < best_delta:
                 best = mention
                 best_delta = delta
-        return best
+        if best is not None:
+            return best
+        backfill_window = max(
+            int(self.settings.pre_video_text_backfill_window_seconds),
+            int(window_seconds),
+        )
+        delivered_candidates = self.ledger.recent_delivered_unpaired_group_mentions(
+            chat_name=video["chat_name"],
+            sender=video["sender"],
+            before_event_id=str(video.get("event_id") or ""),
+        )
+        for mention in delivered_candidates:
+            mention_created = _parse_timestamp(mention.get("created_at") or "") or now
+            delta = (video_created - mention_created).total_seconds()
+            if delta < 0 or delta > backfill_window:
+                continue
+            return mention
+        return None
 
     def export_pending(self, surface: ChatSurface, *, deadline: float) -> None:
         for row in self.ledger.due_inbound(("pending_export",), limit=3):
@@ -2023,15 +2097,56 @@ class InboundReader:
             event_id[:12],
             row.get("chat_name"),
         )
+        raw_duration = row.get("duration_seconds")
+        duration_seconds = int(raw_duration) if raw_duration not in {None, ""} else None
+        timeout_seconds = resolve_video_export_timeout_seconds(
+            self.settings.video_export_timeout_seconds,
+            duration_seconds=duration_seconds,
+        )
         try:
             local_path = export_video(
                 device_name=self.settings.device_name,
                 media_paths=self.settings.video_media_paths,
                 destination_dir=self.settings.media_dir,
                 event_id=event_id,
-                timeout_seconds=min(self.settings.video_export_timeout_seconds, 20.0),
+                timeout_seconds=timeout_seconds,
                 save_video=lambda: self._save_target_video(surface, row),
             )
+        except VideoDownloadingError:
+            attempt_count = int(row.get("attempt_count") or 0) + 1
+            max_wait_attempts = max(
+                int(self.settings.video_download_max_wait_attempts),
+                int(self.settings.video_export_max_attempts),
+            )
+            if attempt_count >= max_wait_attempts:
+                self.ledger.update_inbound(
+                    event_id,
+                    last_error="VideoDownloadingError",
+                    delivery_status="export_failed",
+                    attempt_count=attempt_count,
+                    next_attempt_at=None,
+                )
+                LOGGER.info(
+                    "video export failed after download wait cap event_id=%s attempt=%s",
+                    event_id[:12],
+                    attempt_count,
+                )
+                return
+            retry_at = video_download_retry_at(attempt_count)
+            self.ledger.update_inbound(
+                event_id,
+                last_error="VideoDownloadingError",
+                delivery_status="pending_export",
+                attempt_count=attempt_count,
+                next_attempt_at=retry_at,
+            )
+            LOGGER.info(
+                "video still downloading; deferring export event_id=%s attempt=%s next_attempt_at=%s",
+                event_id[:12],
+                attempt_count,
+                retry_at,
+            )
+            return
         except Exception as exc:
             LOGGER.error(
                 "video export failed event_id=%s error=%s", event_id[:12], type(exc).__name__
