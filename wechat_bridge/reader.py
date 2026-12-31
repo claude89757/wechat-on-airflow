@@ -40,10 +40,13 @@ from wechat_bridge.video_export import export_video
 from wechat_bridge.visual_chat import (
     SAVE_VIDEO_LABELS,
     ChatBubble,
+    ChatListRow,
     MediaRegion,
     OcrBox,
     VideoBubbleAmbiguityError,
     chat_list_ocr_bounds,
+    chat_list_preview_digest,
+    chat_list_row_has_unread,
     find_ocr_label_in_word_lines,
     header_matches_chat_name,
     is_duration_badge,
@@ -55,6 +58,7 @@ from wechat_bridge.visual_chat import (
     parse_tesseract_word_lines,
     parse_visual_chat_bubbles,
     png_image_size,
+    png_rgb_pixels,
     verify_chat_header,
     video_duration_seconds_from_text,
 )
@@ -78,6 +82,11 @@ SENDER_LABEL_MAX_GAP = 80
 SENDER_INHERIT_MAX_GAP = 120
 UNKNOWN_SENDER = "unknown"
 NON_VIDEO_MEDIA_TYPES = frozenset({"image", "voice", "sticker", "file", "link"})
+CHAT_LIST_ROW_CLUSTER_GAP = 40
+CHAT_LIST_TITLE_PITCH = 70
+CHAT_LIST_ROW_PAD = 28
+DIRECT_CHAT_TAP_WAIT_SECONDS = 0.7
+DEFAULT_FULL_SCAN_INTERVAL_SECONDS = 300
 
 
 @dataclass(frozen=True)
@@ -199,6 +208,7 @@ class AppiumChatSurface:
         ledger: BridgeLedger | None = None,
         allowlisted_chats: tuple[str, ...] = (),
         clock: Callable[[], datetime] | None = None,
+        full_scan_interval_seconds: int = DEFAULT_FULL_SCAN_INTERVAL_SECONDS,
     ):
         from wechat_sender.appium_text_sender import TextWeChatOperator
 
@@ -207,6 +217,14 @@ class AppiumChatSurface:
         self.ledger = ledger
         self.allowlisted_chats = allowlisted_chats
         self.clock = clock or (lambda: datetime.now(UTC))
+        self.full_scan_interval_seconds = full_scan_interval_seconds
+        self._chat_list_rows: list[ChatListRow] = []
+        self._chat_list_screen_size = (1080, 2340)
+        self._preview_digests: dict[str, str] = {}
+        self._last_scanned_at: dict[str, datetime] = {}
+        self._notified_chats: set[str] = set()
+        self._verified_chat_png = b""
+        self._open_via = "search"
 
     def collect(
         self,
@@ -217,7 +235,13 @@ class AppiumChatSurface:
         messages: list[IncomingMessage] = []
         received_at = utc_now()
         self._ensure_wechat_foreground()
-        for chat_name in self.target_chats(allowlisted_chats, group_prefixes):
+        chats = merge_notified_target_chats(
+            self.target_chats(allowlisted_chats, group_prefixes),
+            list(getattr(self, "_notified_chats", ())),
+            allowlisted_chats,
+            group_prefixes,
+        )
+        for chat_name in chats:
             messages.extend(
                 self.collect_chat(
                     chat_name,
@@ -248,14 +272,26 @@ class AppiumChatSurface:
         if self._should_skip_backed_off_chat(chat_name, allowlisted_chats):
             LOGGER.info("skipping backed-off chat=%s reason=open_failure_backoff", chat_name)
             return []
+        should_open, skip_reason = self._chat_open_decision(chat_name)
+        if not should_open:
+            LOGGER.info("skipping unchanged chat=%s reason=%s", chat_name, skip_reason)
+            return []
         started = time.monotonic()
+        open_ms = 0
+        ocr_ms = 0
+        via = "search"
         try:
-            if not self.open_chat(chat_name):
+            open_started = time.monotonic()
+            opened = self.open_chat(chat_name)
+            open_ms = int((time.monotonic() - open_started) * 1000)
+            via = getattr(self, "_open_via", "search")
+            if not opened:
                 LOGGER.warning("chat was not opened chat=%s", chat_name)
                 self._record_chat_open_failure(chat_name, allowlisted_chats, "open_failed")
                 self._return_to_chats()
                 return []
             self._record_chat_open_success(chat_name)
+            ocr_started = time.monotonic()
             messages = self._read_open_chat(
                 chat_name,
                 self_display_names,
@@ -263,6 +299,8 @@ class AppiumChatSurface:
                 allowlisted_chats,
                 group_prefixes,
             )
+            ocr_ms = int((time.monotonic() - ocr_started) * 1000)
+            self._remember_chat_scan(chat_name)
             self._return_to_chats()
             return messages
         except Exception as exc:
@@ -271,10 +309,14 @@ class AppiumChatSurface:
             self._return_to_chats()
             return []
         finally:
+            total_ms = int((time.monotonic() - started) * 1000)
             LOGGER.info(
-                "chat_read_ms chat=%s duration_ms=%s",
+                "chat_read_ms chat=%s open_ms=%s ocr_ms=%s total_ms=%s via=%s",
                 chat_name,
-                int((time.monotonic() - started) * 1000),
+                open_ms,
+                ocr_ms,
+                total_ms,
+                via,
             )
 
     def _ensure_wechat_foreground(self) -> None:
@@ -305,14 +347,31 @@ class AppiumChatSurface:
         except Exception:
             LOGGER.info("return to chat list skipped")
 
+    def note_tick_notifications(self, chat_names: Sequence[str]) -> None:
+        self._ensure_scan_state()
+        self._notified_chats = {
+            canonical_chat_name(name).casefold() for name in chat_names if str(name).strip()
+        }
+
     def open_chat(self, chat_name: str) -> bool:
-        """Bring WeChat forward and open chat_name using the Sender navigation flow."""
+        """Bring WeChat forward and open chat_name using a visible row tap or Search."""
+        self._ensure_scan_state()
         self._ensure_wechat_foreground()
+        self._open_via = "search"
+        self._verified_chat_png = b""
         try:
             if self.operator.is_target_chat_open(chat_name) and self._header_matches(chat_name):
+                self._open_via = "already_open"
                 return True
         except Exception:
             LOGGER.info("target chat open probe skipped chat=%s", chat_name)
+        row = self._visible_chat_row(chat_name)
+        if row is not None:
+            if self._open_chat_by_row_tap(chat_name, row):
+                self._open_via = "direct_tap"
+                return True
+            LOGGER.info("direct chat-list tap missed chat=%s; falling back to search", chat_name)
+            self._return_to_chats()
         try:
             if not self.operator.is_at_main_page():
                 self.operator.return_to_chats()
@@ -326,10 +385,34 @@ class AppiumChatSurface:
                 type(exc).__name__,
             )
             return False
+        self._open_via = "search"
         if self._header_matches(chat_name):
             return True
         LOGGER.warning("opened chat failed header verification chat=%s", chat_name)
         return False
+
+    def _open_chat_by_row_tap(self, chat_name: str, row: ChatListRow) -> bool:
+        driver = getattr(self.operator, "driver", None)
+        if driver is None:
+            return False
+        width = int(getattr(self, "_chat_list_screen_size", (1080, 2340))[0] or 1080)
+        try:
+            size = driver.get_window_size()
+            width = int(size.get("width") or width)
+        except Exception:
+            pass
+        tap = row.tap_point(width)
+        try:
+            driver.tap([tap])
+            time.sleep(DIRECT_CHAT_TAP_WAIT_SECONDS)
+        except Exception as exc:
+            LOGGER.info(
+                "direct chat-list tap failed chat=%s error=%s",
+                chat_name,
+                type(exc).__name__,
+            )
+            return False
+        return self._header_matches(chat_name)
 
     def _should_skip_backed_off_chat(
         self, chat_name: str, allowlisted_chats: tuple[str, ...]
@@ -373,11 +456,14 @@ class AppiumChatSurface:
     def _header_matches(self, chat_name: str) -> bool:
         png = self._screenshot_png()
         if not png:
+            self._verified_chat_png = b""
             LOGGER.warning("chat header screenshot missing chat=%s", chat_name)
             return False
         matched, observed = verify_chat_header(png, chat_name)
         if matched:
+            self._verified_chat_png = png
             return True
+        self._verified_chat_png = b""
         LOGGER.warning(
             "chat header mismatch requested=%s observed=%s",
             chat_name,
@@ -398,9 +484,10 @@ class AppiumChatSurface:
             if canonical and key not in seen:
                 seen.add(key)
                 targets.append(canonical)
+        recent_names = self._recent_chat_names(group_prefixes)
         if not group_prefixes:
             return targets
-        for name in self._recent_chat_names(group_prefixes):
+        for name in recent_names:
             canonical = canonical_chat_name(name)
             key = canonical.casefold()
             if (
@@ -429,27 +516,43 @@ class AppiumChatSurface:
         return self._ocr_recent_group_chat_names(group_prefixes)
 
     def _ocr_recent_group_chat_names(self, group_prefixes: tuple[str, ...]) -> list[str]:
-        if not group_prefixes:
-            return []
-        png = self._screenshot_png()
-        if not png:
-            return []
-        size = png_image_size(png)
-        if size is None:
-            return []
-        width, height = size
-        tsv, bounds, _size = ocr_image_tsv(
-            png,
-            crop_chat_viewport=False,
-            crop_bounds=chat_list_ocr_bounds(width, height),
-        )
-        if not tsv.strip():
-            return []
-        lines = parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1])
-        names = parse_chat_list_ocr_titles(lines, group_prefixes)
+        rows = self._scan_chat_list()
+        names = [
+            row.chat_name
+            for row in rows
+            if group_prefixes and matches_group_prefix(row.chat_name, group_prefixes)
+        ]
         if names:
             LOGGER.info("chat-list OCR discovered prefix groups count=%s", len(names))
         return names
+
+    def _scan_chat_list(self) -> list[ChatListRow]:
+        self._ensure_scan_state()
+        started = time.monotonic()
+        png = self._screenshot_png()
+        rows: list[ChatListRow] = []
+        if png:
+            size = png_image_size(png)
+            if size is not None:
+                width, height = size
+                self._chat_list_screen_size = (width, height)
+                tsv, bounds, _size = ocr_image_tsv(
+                    png,
+                    crop_chat_viewport=False,
+                    crop_bounds=chat_list_ocr_bounds(width, height),
+                )
+                lines = (
+                    parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1])
+                    if tsv.strip()
+                    else []
+                )
+                rows = parse_chat_list_rows(lines, png=png, screen_size=(width, height))
+        self._chat_list_rows = rows
+        LOGGER.info(
+            "chat_list_scan_ms duration_ms=%s",
+            int((time.monotonic() - started) * 1000),
+        )
+        return rows
 
     def _read_open_chat(
         self,
@@ -459,18 +562,21 @@ class AppiumChatSurface:
         allowlisted_chats: tuple[str, ...],
         group_prefixes: tuple[str, ...],
     ) -> list[IncomingMessage]:
-        png = self._screenshot_png()
+        cached_png = getattr(self, "_verified_chat_png", b"") or b""
+        png = cached_png or self._screenshot_png()
         if not png:
             LOGGER.warning("chat screenshot missing; refusing unverified read chat=%s", chat_name)
             return []
-        matched, observed = verify_chat_header(png, chat_name)
-        if not matched:
-            LOGGER.warning(
-                "chat header mismatch requested=%s observed=%s; returning no messages",
-                chat_name,
-                observed or "<empty>",
-            )
-            return []
+        observed = chat_name
+        if not cached_png:
+            matched, observed = verify_chat_header(png, chat_name)
+            if not matched:
+                LOGGER.warning(
+                    "chat header mismatch requested=%s observed=%s; returning no messages",
+                    chat_name,
+                    observed or "<empty>",
+                )
+                return []
         title = observed or chat_name
         is_group = chat_is_group(
             chat_name,
@@ -697,6 +803,74 @@ class AppiumChatSurface:
         except Exception:
             LOGGER.warning("failed to close reader Appium session")
 
+    def _ensure_scan_state(self) -> None:
+        if not hasattr(self, "_chat_list_rows"):
+            self._chat_list_rows = []
+        if not hasattr(self, "_chat_list_screen_size"):
+            self._chat_list_screen_size = (1080, 2340)
+        if not hasattr(self, "_preview_digests"):
+            self._preview_digests = {}
+        if not hasattr(self, "_last_scanned_at"):
+            self._last_scanned_at = {}
+        if not hasattr(self, "_notified_chats"):
+            self._notified_chats = set()
+        if not hasattr(self, "_verified_chat_png"):
+            self._verified_chat_png = b""
+        if not hasattr(self, "_open_via"):
+            self._open_via = "search"
+        if not hasattr(self, "full_scan_interval_seconds"):
+            self.full_scan_interval_seconds = DEFAULT_FULL_SCAN_INTERVAL_SECONDS
+
+    def _visible_chat_row(self, chat_name: str) -> ChatListRow | None:
+        self._ensure_scan_state()
+        key = canonical_chat_name(chat_name).casefold()
+        for row in self._chat_list_rows:
+            if canonical_chat_name(row.chat_name).casefold() == key:
+                return row
+        return None
+
+    def _chat_key(self, chat_name: str) -> str:
+        return canonical_chat_name(chat_name).casefold()
+
+    def _chat_has_pending_video(self, chat_name: str) -> bool:
+        ledger = getattr(self, "ledger", None)
+        checker = getattr(ledger, "chat_has_pending_video", None)
+        if not callable(checker):
+            return False
+        return bool(checker(chat_name))
+
+    def _chat_open_decision(self, chat_name: str) -> tuple[bool, str]:
+        self._ensure_scan_state()
+        interval = int(
+            getattr(self, "full_scan_interval_seconds", DEFAULT_FULL_SCAN_INTERVAL_SECONDS)
+        )
+        key = self._chat_key(chat_name)
+        notified = key in self._notified_chats
+        pending = self._chat_has_pending_video(chat_name)
+        row = self._visible_chat_row(chat_name)
+        previous_digest = self._preview_digests.get(key)
+        last_scanned = self._last_scanned_at.get(key)
+        clock = getattr(self, "clock", None)
+        now = clock() if callable(clock) else datetime.now(UTC)
+        return chat_should_open(
+            visible_row=row,
+            previous_digest=previous_digest,
+            last_scanned_at=last_scanned,
+            now=now,
+            full_scan_interval_seconds=interval,
+            has_notification=notified,
+            has_pending_video=pending,
+        )
+
+    def _remember_chat_scan(self, chat_name: str) -> None:
+        self._ensure_scan_state()
+        key = self._chat_key(chat_name)
+        row = self._visible_chat_row(chat_name)
+        if row is not None:
+            self._preview_digests[key] = row.preview_digest
+        clock = getattr(self, "clock", None)
+        self._last_scanned_at[key] = clock() if callable(clock) else datetime.now(UTC)
+
 
 def parse_recent_chat_names(source: str) -> list[str]:
     if not source.strip():
@@ -736,6 +910,115 @@ def _chat_list_line_is_noise(text: str) -> bool:
 def _clean_chat_list_title(text: str) -> str:
     cleaned = strip_unread_prefix(text)
     return CHAT_LIST_TRAILING_TIME_PATTERN.sub("", cleaned).strip()
+
+
+def parse_chat_list_rows(
+    lines: Sequence[OcrBox],
+    *,
+    png: bytes | None = None,
+    screen_size: tuple[int, int] = (1080, 2340),
+) -> list[ChatListRow]:
+    width, height = screen_size
+    usable = sorted(lines, key=lambda item: (item.top, item.left))
+    clusters: list[list[OcrBox]] = []
+    for line in usable:
+        raw = line.text.strip()
+        if not raw or raw in CHAT_LIST_SKIP_TEXTS:
+            continue
+        if clusters:
+            cluster_top = min(item.top for item in clusters[-1])
+            cluster_bottom = max(item.bottom for item in clusters[-1])
+            close = line.top - cluster_bottom <= CHAT_LIST_ROW_CLUSTER_GAP
+            same_row = line.top - cluster_top < CHAT_LIST_TITLE_PITCH
+            if close or same_row:
+                clusters[-1].append(line)
+                continue
+        clusters.append([line])
+
+    pixel_sample = png_rgb_pixels(png) if png else None
+    rows: list[ChatListRow] = []
+    seen: set[str] = set()
+    for index, cluster in enumerate(clusters):
+        title = ""
+        preview_parts: list[str] = []
+        timestamp = ""
+        unread_ocr = False
+        for line in cluster:
+            raw = line.text.strip()
+            if CHAT_LIST_UNREAD_PATTERN.fullmatch(raw) or (
+                raw.startswith("[") and raw.endswith("条]")
+            ):
+                unread_ocr = True
+                continue
+            if CHAT_LIST_TIME_PATTERN.fullmatch(raw):
+                timestamp = raw
+                continue
+            cleaned = _clean_chat_list_title(raw)
+            if (
+                not cleaned
+                or _chat_list_line_is_noise(raw)
+                or _chat_list_line_is_noise(cleaned)
+                or is_garbled_ocr_text(cleaned)
+                or len(cleaned) > 64
+            ):
+                if raw and not _chat_list_line_is_noise(raw):
+                    preview_parts.append(raw)
+                continue
+            if not title:
+                title = cleaned
+                trailing_time = CHAT_LIST_TRAILING_TIME_PATTERN.search(raw)
+                if trailing_time and not timestamp:
+                    timestamp = trailing_time.group(0).strip()
+                continue
+            preview_parts.append(cleaned)
+        if not title:
+            continue
+        key = canonical_chat_name(title).casefold()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        cluster_top = min(item.top for item in cluster)
+        cluster_bottom = max(item.bottom for item in cluster)
+        previous_bottom = (
+            max(item.bottom for item in clusters[index - 1])
+            if index > 0
+            else max(cluster_top - 160, 0)
+        )
+        next_top = (
+            min(item.top for item in clusters[index + 1])
+            if index + 1 < len(clusters)
+            else min(cluster_bottom + 160, height)
+        )
+        top = max((previous_bottom + cluster_top) // 2, 0)
+        bottom = min((cluster_bottom + next_top) // 2, height)
+        if bottom <= top:
+            top = max(cluster_top - CHAT_LIST_ROW_PAD, 0)
+            bottom = min(cluster_bottom + CHAT_LIST_ROW_PAD, height)
+        preview_text = " ".join(preview_parts).strip()
+        digest = chat_list_preview_digest(preview_text, timestamp)
+        has_unread = unread_ocr
+        if pixel_sample is not None:
+            pixels, pixel_width, pixel_height = pixel_sample
+            has_unread = has_unread or chat_list_row_has_unread(
+                pixels,
+                width=pixel_width,
+                height=pixel_height,
+                row_bounds=(0, top, width, bottom),
+            )
+        rows.append(
+            ChatListRow(
+                chat_name=canonical_chat_name(title),
+                left=0,
+                top=top,
+                right=width,
+                bottom=bottom,
+                has_unread=has_unread,
+                preview_digest=digest,
+                preview_text=preview_text,
+                timestamp_text=timestamp,
+            )
+        )
+    return rows
 
 
 def parse_chat_list_ocr_titles(
@@ -1063,6 +1346,9 @@ class InboundReader:
                     try:
                         if surface is None:
                             surface = self.chat_surface_factory()
+                        note = getattr(surface, "note_tick_notifications", None)
+                        if callable(note):
+                            note([item.chat_name for item in messages])
                         ui_messages = surface.collect(
                             self.settings.allowlisted_chats,
                             self.settings.self_display_names,
@@ -1650,6 +1936,82 @@ def _message_text_key(item: IncomingMessage) -> tuple[str, str, str, str]:
 
 def _is_visual_message(item: IncomingMessage) -> bool:
     return item.fingerprint.startswith("ocr:") or item.fingerprint.startswith("ui:")
+
+
+def chat_should_open(
+    *,
+    visible_row: ChatListRow | None,
+    previous_digest: str | None,
+    last_scanned_at: datetime | None,
+    now: datetime,
+    full_scan_interval_seconds: int,
+    has_notification: bool,
+    has_pending_video: bool,
+) -> tuple[bool, str]:
+    if full_scan_interval_seconds <= 0:
+        return True, "full_scan_disabled"
+    if has_notification:
+        return True, "notification"
+    if has_pending_video:
+        return True, "pending_video"
+    if visible_row is not None and visible_row.has_unread:
+        return True, "unread"
+    if visible_row is not None and (
+        previous_digest is None or visible_row.preview_digest != previous_digest
+    ):
+        return True, "preview_changed"
+    if last_scanned_at is None:
+        return True, "never_scanned"
+    elapsed = (now - last_scanned_at).total_seconds()
+    if elapsed >= full_scan_interval_seconds:
+        return True, "full_scan_interval"
+    if visible_row is None:
+        return False, "chat_not_visible_recently_scanned"
+    return False, "chat_list_unchanged"
+
+
+def merge_notified_target_chats(
+    chats: Sequence[str],
+    notified_chat_names: Sequence[str],
+    allowlisted_chats: tuple[str, ...] = (),
+    group_prefixes: tuple[str, ...] = (),
+) -> list[str]:
+    merged = list(chats)
+    seen = {canonical_chat_name(chat).casefold() for chat in merged}
+    for name in notified_chat_names:
+        canonical = canonical_chat_name(name)
+        key = canonical.casefold()
+        if not canonical or key in seen:
+            continue
+        if chat_is_allowlisted(name, allowlisted_chats, group_prefixes):
+            merged.append(canonical)
+            seen.add(key)
+    return prioritize_notified_chats(merged, notified_chat_names)
+
+
+def prioritize_notified_chats(
+    chats: Sequence[str],
+    notified_chat_names: Sequence[str],
+) -> list[str]:
+    notified_keys = [
+        canonical_chat_name(name).casefold() for name in notified_chat_names if str(name).strip()
+    ]
+    ordered: list[str] = []
+    seen: set[str] = set()
+    by_key = {canonical_chat_name(chat).casefold(): chat for chat in chats}
+    for key in notified_keys:
+        chat = by_key.get(key)
+        if chat is None or key in seen:
+            continue
+        seen.add(key)
+        ordered.append(chat)
+    for chat in chats:
+        key = canonical_chat_name(chat).casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(chat)
+    return ordered
 
 
 def _merge_messages(

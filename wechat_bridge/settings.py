@@ -111,6 +111,7 @@ class BridgeSettings:
     task_lease_ttl_seconds: int = 1800
     task_max_turns: int = 2
     video_export_max_attempts: int = 3
+    full_scan_interval_seconds: int = 300
 
     @property
     def chats_configured(self) -> bool:
@@ -262,6 +263,12 @@ def load_settings() -> BridgeSettings:
             3,
             minimum=1,
             maximum=10,
+        ),
+        full_scan_interval_seconds=_env_int(
+            "WECHAT_BRIDGE_FULL_SCAN_INTERVAL_SECONDS",
+            300,
+            minimum=0,
+            maximum=86400,
         ),
     )
 

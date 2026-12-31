@@ -27,7 +27,7 @@ from wechat_bridge.outbound import (
     brief_reply,
 )
 from wechat_bridge.quota import QuotaService
-from wechat_bridge.reader import AppiumChatSurface, InboundReader
+from wechat_bridge.reader import AppiumChatSurface, InboundReader, merge_notified_target_chats
 from wechat_bridge.replies import ReplyService
 from wechat_bridge.sender_client import SenderClient
 from wechat_bridge.settings import BridgeSettings, load_settings
@@ -114,6 +114,7 @@ class BridgeRuntime:
             self.settings.device_name,
             ledger=self.ledger,
             allowlisted_chats=self.settings.allowlisted_chats,
+            full_scan_interval_seconds=self.settings.full_scan_interval_seconds,
         )
 
     def _video_surface(self) -> AppiumVideoSurface:
@@ -212,11 +213,19 @@ class BridgeRuntime:
                 surface = self.reader.chat_surface_factory()
                 target_chats = getattr(surface, "target_chats", None)
                 if callable(target_chats):
-                    chats = list(
-                        target_chats(
-                            self.settings.allowlisted_chats,
-                            self.settings.group_prefixes,
-                        )
+                    note = getattr(surface, "note_tick_notifications", None)
+                    if callable(note):
+                        note([item.chat_name for item in messages])
+                    chats = merge_notified_target_chats(
+                        list(
+                            target_chats(
+                                self.settings.allowlisted_chats,
+                                self.settings.group_prefixes,
+                            )
+                        ),
+                        [item.chat_name for item in messages],
+                        self.settings.allowlisted_chats,
+                        self.settings.group_prefixes,
                     )
                 else:
                     ui_messages = surface.collect(

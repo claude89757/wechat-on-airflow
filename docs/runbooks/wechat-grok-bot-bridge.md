@@ -161,6 +161,7 @@ Required and optional names:
 | `WECHAT_DEVICE_LOCK_DIR` | Shared lock directory, `/run/wechat-device` |
 | `WECHAT_BRIDGE_MAX_LOCK_SECONDS` | Sweep budget; default 20 seconds |
 | `WECHAT_BRIDGE_POLL_SECONDS` | Idle sweep interval; default 15 seconds. `WECHAT_BRIDGE_POLL_INTERVAL_SECONDS` is accepted as an alias |
+| `WECHAT_BRIDGE_FULL_SCAN_INTERVAL_SECONDS` | Periodic full chat open fallback; default `300`. `0` opens every target chat on every sweep |
 | `WECHAT_BRIDGE_MEDIA_TTL_HOURS` | Delete cached media older than this many hours; default `12`. Active `pending_upload` files are kept |
 | `WECHAT_BRIDGE_MEDIA_MAX_MB` | Media cache size cap; default `256`. Oldest unprotected files are evicted first |
 | `WECHAT_BRIDGE_CLEANUP_LOCAL_AFTER_DELIVERY` | Delete local video after webhook success |

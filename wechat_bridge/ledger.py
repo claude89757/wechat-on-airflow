@@ -610,6 +610,21 @@ class BridgeLedger:
             superseded.append(str(row["event_id"]))
         return superseded
 
+    def chat_has_pending_video(self, chat_name: str) -> bool:
+        key = canonical_chat_name(chat_name).casefold()
+        if not key:
+            return False
+        with self.connection() as database:
+            rows = database.execute(
+                """
+                SELECT chat_name FROM inbound_events
+                WHERE delivery_status IN ('pending_export', 'pending_pair')
+                """
+            ).fetchall()
+        return any(
+            canonical_chat_name(str(row["chat_name"] or "")).casefold() == key for row in rows
+        )
+
     def due_inbound(self, statuses: tuple[str, ...], *, limit: int = 10) -> list[dict[str, Any]]:
         placeholders = ",".join("?" for _ in statuses)
         now = utc_now()

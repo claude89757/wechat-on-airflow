@@ -26,8 +26,12 @@ VISUAL_OCR_TIMEOUT_SECONDS = 20
 CHAT_VIEWPORT = (0.0, 0.105, 1.0, 0.925)
 # Exclude the unread-count badge, back arrow, "..." menu, status bar, and chat content.
 CHAT_HEADER_VIEWPORT = (0.20, 0.045, 0.80, 0.095)
-# Main chat list: skip avatars/unread badges, timestamps, search, and the tab bar.
-CHAT_LIST_VIEWPORT = (0.16, 0.13, 0.78, 0.91)
+# Main chat list: skip avatars, keep titles/previews/timestamps, drop search and tabs.
+CHAT_LIST_VIEWPORT = (0.16, 0.13, 0.96, 0.91)
+CHAT_LIST_UNREAD_MIN_PIXELS = 8
+CHAT_LIST_AVATAR_RIGHT_RATIO = 0.22
+CHAT_LIST_UNREAD_BAND_RATIO = 0.62
+VISUAL_OCR_OEM = "1"
 # Drop left/right avatar columns from chat text OCR; origin_x keeps full-screen coordinates.
 CHAT_TEXT_OCR_X = (0.145, 0.855)
 HEADER_OCR_PSM = "7"
@@ -148,6 +152,27 @@ class ChatBubble:
     @property
     def tap_point(self) -> tuple[int, int]:
         return ((self.left + self.right) // 2, (self.top + self.bottom) // 2)
+
+
+@dataclass(frozen=True)
+class ChatListRow:
+    chat_name: str
+    left: int
+    top: int
+    right: int
+    bottom: int
+    has_unread: bool
+    preview_digest: str
+    preview_text: str = ""
+    timestamp_text: str = ""
+
+    @property
+    def row_bounds(self) -> tuple[int, int, int, int]:
+        return (self.left, self.top, self.right, self.bottom)
+
+    def tap_point(self, screen_width: int) -> tuple[int, int]:
+        width = max(int(screen_width), 1)
+        return (int(width * 0.45), (self.top + self.bottom) // 2)
 
 
 @dataclass(frozen=True)
@@ -770,6 +795,8 @@ def run_tesseract_tsv(
                 "stdout",
                 "-l",
                 "chi_sim+eng",
+                "--oem",
+                VISUAL_OCR_OEM,
                 "--psm",
                 psm,
                 "tsv",
@@ -816,6 +843,22 @@ def png_image_size(png: bytes) -> tuple[int, int] | None:
     return (int(width), int(height))
 
 
+def png_rgb_pixels(png: bytes) -> tuple[list[tuple[int, int, int]], int, int] | None:
+    image = _load_rgb_image(png)
+    sample = _image_sample_source(image)
+    if sample is None:
+        return None
+    pixels, width, height = sample
+    rgb_pixels = [
+        (int(pixel[0]), int(pixel[1]), int(pixel[2]))
+        for pixel in pixels
+        if isinstance(pixel, tuple) and len(pixel) >= 3
+    ]
+    if len(rgb_pixels) < width * height:
+        return None
+    return rgb_pixels, width, height
+
+
 def ocr_image_tsv(
     png: bytes,
     *,
@@ -841,11 +884,57 @@ def ocr_image_tsv(
         cropped = _scale_ocr_image(cropped, scale)
         if cropped is None:
             return "", bounds, (width, height)
+    cropped = _prepare_ocr_image(cropped)
     with tempfile.TemporaryDirectory() as tmp:
         image_path = Path(tmp) / "chat.png"
         cropped.save(image_path)
         tsv = run_tesseract_tsv(image_path, timeout=timeout, runner=runner, psm=psm)
     return tsv, bounds, (width, height)
+
+
+def _prepare_ocr_image(image: Any) -> Any:
+    convert = getattr(image, "convert", None)
+    if not callable(convert):
+        return image
+    try:
+        return convert("L")
+    except Exception:
+        return image
+
+
+def chat_list_preview_digest(preview_text: str, timestamp_text: str = "") -> str:
+    normalized = " ".join(f"{preview_text} {timestamp_text}".split()).casefold()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+
+def chat_list_row_has_unread(
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+    row_bounds: tuple[int, int, int, int],
+) -> bool:
+    if width <= 0 or height <= 0 or len(pixels) < width * height:
+        return False
+    _left, top, _right, bottom = row_bounds
+    scan_right = min(width, max(round(width * CHAT_LIST_AVATAR_RIGHT_RATIO), 1))
+    scan_top = min(max(top, 0), height)
+    row_height = max(bottom - top, 1)
+    scan_bottom = min(
+        height, max(scan_top + 1, top + round(row_height * CHAT_LIST_UNREAD_BAND_RATIO))
+    )
+    hits = 0
+    for y in range(scan_top, scan_bottom):
+        row = y * width
+        for x in range(0, scan_right):
+            pixel = pixels[row + x]
+            if len(pixel) < 3:
+                continue
+            if _is_wechat_unread_red_pixel((int(pixel[0]), int(pixel[1]), int(pixel[2]))):
+                hits += 1
+                if hits >= CHAT_LIST_UNREAD_MIN_PIXELS:
+                    return True
+    return False
 
 
 def _scale_ocr_image(image: Any, scale: float) -> Any | None:
@@ -2215,7 +2304,7 @@ def _ocr_padded_white_bubble(
 ) -> str:
     with tempfile.TemporaryDirectory() as tmp:
         image_path = Path(tmp) / "bubble.png"
-        cropped.save(image_path)
+        _prepare_ocr_image(cropped).save(image_path)
         tsv = run_tesseract_tsv(image_path, runner=runner, psm="6")
     lines = parse_tesseract_tsv(tsv)
     text = " ".join(item.text.strip() for item in lines if item.text.strip()).strip()
