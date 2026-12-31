@@ -1657,15 +1657,21 @@ class InboundReader:
         recorded: list[str] = []
         skipped = self._scroll_shift_duplicates(messages)
         visual_seen: dict[str, list[IncomingMessage]] = {}
+        had_previous_snapshot: dict[str, bool] = {}
+        batch_event_ids: set[str] = set()
         for item in messages:
             if _is_visual_message(item) and not item.outgoing:
                 visual_seen.setdefault(item.chat_name, []).append(item)
+                if item.chat_name not in had_previous_snapshot:
+                    had_previous_snapshot[item.chat_name] = bool(
+                        self.ledger.get_visual_snapshot(item.chat_name)
+                    )
             prepared = self._prepare_inbound(item)
             if prepared is None:
                 continue
             if id(item) in skipped or id(prepared) in skipped:
                 continue
-            event_id = build_event_id(
+            base_event_id = build_event_id(
                 chat_name=prepared.chat_name,
                 sender=prepared.sender,
                 message_type=prepared.message_type,
@@ -1673,27 +1679,37 @@ class InboundReader:
                 received_at=prepared.fingerprint or prepared.received_at,
                 fingerprint=prepared.fingerprint,
             )
+            event_id = base_event_id
             status = self._initial_status(prepared)
-            outcome, _row = self.ledger.record_inbound(
-                {
-                    "event_id": event_id,
-                    "chat_name": prepared.chat_name,
-                    "sender": prepared.sender,
-                    "message_type": prepared.message_type,
-                    "text": prepared.text,
-                    "received_at": prepared.received_at,
-                    "delivery_status": status,
-                    "fingerprint": prepared.fingerprint,
-                    "is_group": prepared.is_group,
-                    "mentioned_bot": prepared.mentioned_bot,
-                    "paired_text": prepared.paired_text or None,
-                    "bubble_left": prepared.left,
-                    "bubble_top": prepared.top,
-                    "bubble_right": prepared.right,
-                    "bubble_bottom": prepared.bottom,
-                    "duration_seconds": prepared.duration_seconds,
-                }
-            )
+            inbound_payload = {
+                "event_id": event_id,
+                "chat_name": prepared.chat_name,
+                "sender": prepared.sender,
+                "message_type": prepared.message_type,
+                "text": prepared.text,
+                "received_at": prepared.received_at,
+                "delivery_status": status,
+                "fingerprint": prepared.fingerprint,
+                "is_group": prepared.is_group,
+                "mentioned_bot": prepared.mentioned_bot,
+                "paired_text": prepared.paired_text or None,
+                "bubble_left": prepared.left,
+                "bubble_top": prepared.top,
+                "bubble_right": prepared.right,
+                "bubble_bottom": prepared.bottom,
+                "duration_seconds": prepared.duration_seconds,
+            }
+            outcome, _row = self.ledger.record_inbound(inbound_payload)
+            if (
+                outcome == "duplicate"
+                and _is_visual_message(prepared)
+                and had_previous_snapshot.get(prepared.chat_name, False)
+                and base_event_id not in batch_event_ids
+            ):
+                event_id, outcome = self._record_reappeared_visual_inbound(
+                    prepared,
+                    inbound_payload,
+                )
             if outcome == "duplicate":
                 LOGGER.info(
                     "dropped inbound chat=%s reason=duplicate type=%s",
@@ -1701,6 +1717,8 @@ class InboundReader:
                     prepared.message_type,
                 )
                 continue
+            batch_event_ids.add(base_event_id)
+            batch_event_ids.add(event_id)
             recorded.append(event_id)
             self._after_recorded(prepared, event_id, status)
             LOGGER.info(
@@ -1729,6 +1747,31 @@ class InboundReader:
             self.ledger.set_visual_snapshot(chat_name, snapshot)
             self.ledger.append_visual_history(chat_name, snapshot)
         return recorded
+
+    def _record_reappeared_visual_inbound(
+        self,
+        prepared: IncomingMessage,
+        base_payload: dict[str, Any],
+    ) -> tuple[str, str]:
+        """Disambiguate a genuinely new visual bubble whose coords/text match old history."""
+        for attempt in range(1, 33):
+            suffix = (
+                f"{prepared.received_at}:{prepared.fingerprint}"
+                if attempt == 1
+                else f"{prepared.received_at}:{prepared.fingerprint}:reappear:{attempt}"
+            )
+            candidate_id = build_event_id(
+                chat_name=prepared.chat_name,
+                sender=prepared.sender,
+                message_type=prepared.message_type,
+                text=prepared.text,
+                received_at=suffix,
+                fingerprint=prepared.fingerprint,
+            )
+            outcome, _row = self.ledger.record_inbound({**base_payload, "event_id": candidate_id})
+            if outcome != "duplicate":
+                return candidate_id, outcome
+        return str(base_payload["event_id"]), "duplicate"
 
     def _prepare_inbound(self, item: IncomingMessage) -> IncomingMessage | None:
         reply_text = extract_user_reply_text(item.text)
