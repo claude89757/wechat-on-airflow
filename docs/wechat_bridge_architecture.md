@@ -85,11 +85,11 @@ Each bridge tick is: short phone sweep under the shared lock, group-video pairin
 ### 2.1 Inbound recognition
 
 1. Fast path: ADB `dumpsys notification`.
-2. UI path always runs when a chat surface is available. Notifications never skip the scan of other chats. Appium opens the allowlisted chat and OCRs the viewport with `OMP_THREAD_LIMIT=1`.
+2. UI path always runs when a chat surface is available. Notifications never skip the scan of other chats. Appium opens the allowlisted chat and OCRs the viewport with `OMP_THREAD_LIMIT=1`. Chat-list discovery and open-chat reading skip slow WeChat 8.0.80 `page_source` dumps and use screenshot OCR. Target chats are de-duplicated case-insensitively after stripping member-count suffixes. Backed-off prefix groups are skipped before navigation. Each chat logs `chat_read_ms`.
 3. Isolated incoming **white bubbles** that full-viewport OCR misses are cropped and re-read, at most four uncached fallback OCR calls per sweep.
 4. Outgoing **green bubbles** stay classified as the bot's own messages even when a wrapped OCR box sits on the left half of the screen.
 5. Self-echo suppression uses message direction first. Incoming left-side user text is never dropped just because it is a substring of a recent bot reply.
-6. After a reply scroll, visual text bubbles that match the previous snapshot by text and horizontal bounds (`x` tolerance 36) are treated as **scroll-shift duplicates** and are not recorded again. Incoming video bubbles use the same snapshot: matching `message_type == "video"` plus horizontal bounds and size, and requiring the bubble to stay or move upward, so a scrolled video is not recorded again while a later video at the bottom still is.
+6. Visual inbound messages are aligned against the previous screen snapshot and a rolling 40-message history by `(message_type, normalized_text)` counts and vertical order. Text-bounds versus whole-bubble bounds, or a flickering sender label, do not create a new event. A genuine second copy of the same text is recorded when the on-screen count increases.
 7. Allowlist: exact private names such as `Tt`, plus groups whose display name starts with `Zacks`. Prefix, allowlist, and `@` mention matching ignore case. When the chat-list accessibility tree is empty, OCR discovers prefix groups from the main list. Group text is kept only when it mentions `@Zacks` / `WECHAT_BRIDGE_MENTION_NAMES`. A group video stays `pending_pair` until the same sender's `@Zacks` text appears inside 180 seconds; unpaired group videos are ignored and never uploaded.
 
 ### 2.2 Branch A: text only, no active video session

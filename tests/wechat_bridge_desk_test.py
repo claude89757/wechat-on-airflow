@@ -117,8 +117,10 @@ def test_desk_prompt_is_restrained_and_request_disables_thinking():
     for banned in ("您好", "请问有什么可以帮您", "想了解哪方面", "很高兴为您服务"):
         assert banned in SYSTEM_PROMPT
     assert "禁止使用这些套话" in SYSTEM_PROMPT
-    assert "在的，直接说就行" in SYSTEM_PROMPT
+    assert "友好、礼貌、自然" in SYSTEM_PROMPT
+    assert "在的，发视频或者直接说需求就行" in SYSTEM_PROMPT
     assert "视频发过来就行" in SYSTEM_PROMPT
+    assert "说事就行" not in SYSTEM_PROMPT
     payload = session.calls[0]["json"]
     assert session.calls[0]["url"] == "https://api.deepseek.com/v1/chat/completions"
     assert payload["model"] == "deepseek-flash"

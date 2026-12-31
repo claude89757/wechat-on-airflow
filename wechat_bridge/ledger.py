@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from wechat_bridge.matching import canonical_chat_name
 from wechat_bridge.naming import naming_metadata
 
 INBOUND_STATUSES = {
@@ -32,6 +33,7 @@ INBOUND_STATUSES = {
 }
 CHAT_OPEN_BACKOFF_SECONDS = (120, 300, 900)
 COMPANION_HISTORY_TURNS = 6
+VISUAL_HISTORY_LIMIT = 40
 CALLBACK_STATUSES = {
     "queued",
     "downloading",
@@ -62,6 +64,10 @@ ACTIVE_TASK_LEASE_STATES = ("awaiting_option", "processing")
 
 def utc_now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _chat_open_key(chat_name: str) -> str:
+    return canonical_chat_name(chat_name).casefold()
 
 
 def parse_received_at(value: str) -> datetime | None:
@@ -319,6 +325,11 @@ class BridgeLedger:
                     hour_count INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS chat_visual_snapshots (
+                    chat_name TEXT PRIMARY KEY,
+                    bubbles_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS chat_visual_history (
                     chat_name TEXT PRIMARY KEY,
                     bubbles_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -1725,11 +1736,19 @@ class BridgeLedger:
         return str(row["last_reply_text"] or "")
 
     def get_visual_snapshot(self, chat_name: str) -> list[dict[str, Any]]:
+        keys = [chat_name]
+        folded = _chat_open_key(chat_name)
+        if folded not in keys:
+            keys.append(folded)
+        row = None
         with self.connection() as database:
-            row = database.execute(
-                "SELECT bubbles_json FROM chat_visual_snapshots WHERE chat_name=?",
-                (chat_name,),
-            ).fetchone()
+            for key in keys:
+                row = database.execute(
+                    "SELECT bubbles_json FROM chat_visual_snapshots WHERE chat_name=?",
+                    (key,),
+                ).fetchone()
+                if row is not None:
+                    break
         if row is None:
             return []
         try:
@@ -1750,7 +1769,54 @@ class BridgeLedger:
                     bubbles_json=excluded.bubbles_json,
                     updated_at=excluded.updated_at
                 """,
-                (chat_name, json.dumps(bubbles, ensure_ascii=False), utc_now()),
+                (_chat_open_key(chat_name), json.dumps(bubbles, ensure_ascii=False), utc_now()),
+            )
+
+    def get_visual_history(self, chat_name: str) -> list[dict[str, Any]]:
+        with self.connection() as database:
+            row = database.execute(
+                "SELECT bubbles_json FROM chat_visual_history WHERE chat_name=?",
+                (_chat_open_key(chat_name),),
+            ).fetchone()
+        if row is None:
+            return []
+        try:
+            payload = json.loads(row["bubbles_json"])
+        except (TypeError, json.JSONDecodeError):
+            return []
+        if not isinstance(payload, list):
+            return []
+        return [item for item in payload if isinstance(item, dict)]
+
+    def append_visual_history(self, chat_name: str, bubbles: list[dict[str, Any]]) -> None:
+        history = self.get_visual_history(chat_name)
+        current_keys = {
+            (
+                str(item.get("message_type") or "text"),
+                str(item.get("text") or ""),
+            )
+            for item in bubbles
+        }
+        retained = [
+            item
+            for item in history
+            if (
+                str(item.get("message_type") or "text"),
+                str(item.get("text") or ""),
+            )
+            not in current_keys
+        ]
+        trimmed = (retained + bubbles)[-VISUAL_HISTORY_LIMIT:]
+        with self.connection() as database:
+            database.execute(
+                """
+                INSERT INTO chat_visual_history(chat_name, bubbles_json, updated_at)
+                VALUES (?,?,?)
+                ON CONFLICT(chat_name) DO UPDATE SET
+                    bubbles_json=excluded.bubbles_json,
+                    updated_at=excluded.updated_at
+                """,
+                (_chat_open_key(chat_name), json.dumps(trimmed, ensure_ascii=False), utc_now()),
             )
 
     def pair_group_video_with_mention(
@@ -1838,11 +1904,17 @@ class BridgeLedger:
 
     def chat_open_allowed(self, chat_name: str, *, now: datetime | None = None) -> bool:
         stamp = (now or datetime.now(UTC)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        key = _chat_open_key(chat_name)
         with self.connection() as database:
             row = database.execute(
                 "SELECT next_attempt_at FROM chat_open_failures WHERE chat_name=?",
-                (chat_name,),
+                (key,),
             ).fetchone()
+            if row is None and key != chat_name:
+                row = database.execute(
+                    "SELECT next_attempt_at FROM chat_open_failures WHERE chat_name=?",
+                    (chat_name,),
+                ).fetchone()
         if row is None:
             return True
         next_attempt = str(row["next_attempt_at"] or "")
@@ -1856,10 +1928,11 @@ class BridgeLedger:
         now: datetime | None = None,
     ) -> str:
         current = now or datetime.now(UTC)
+        key = _chat_open_key(chat_name)
         with self.connection() as database:
             row = database.execute(
                 "SELECT fail_count FROM chat_open_failures WHERE chat_name=?",
-                (chat_name,),
+                (key,),
             ).fetchone()
             fail_count = int(row["fail_count"] or 0) + 1 if row is not None else 1
             index = min(fail_count, len(CHAT_OPEN_BACKOFF_SECONDS)) - 1
@@ -1881,13 +1954,16 @@ class BridgeLedger:
                     last_error=excluded.last_error,
                     updated_at=excluded.updated_at
                 """,
-                (chat_name, fail_count, retry_at, reason, stamp),
+                (key, fail_count, retry_at, reason, stamp),
             )
         return retry_at
 
     def record_chat_open_success(self, chat_name: str) -> None:
+        key = _chat_open_key(chat_name)
         with self.connection() as database:
-            database.execute("DELETE FROM chat_open_failures WHERE chat_name=?", (chat_name,))
+            database.execute("DELETE FROM chat_open_failures WHERE chat_name=?", (key,))
+            if key != chat_name:
+                database.execute("DELETE FROM chat_open_failures WHERE chat_name=?", (chat_name,))
 
     def append_companion_history(self, context_key: str, *, role: str, text: str) -> None:
         cleaned = (text or "").strip()

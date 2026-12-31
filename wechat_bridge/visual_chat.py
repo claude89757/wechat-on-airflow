@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from wechat_bridge.matching import canonical_chat_name
-from wechat_bridge.notifications import classify_message_type
+from wechat_bridge.notifications import VOICE_DURATION_PATTERN, classify_message_type
 
 LOGGER = logging.getLogger(__name__)
 
@@ -47,7 +47,11 @@ SKIP_TEXTS = {
     "发送",
     "按住说话",
     "按住 说话",
+    "转文字",
+    "转为文字",
 }
+VOICE_UI_LABELS = frozenset({"转文字", "转为文字"})
+SENDER_LABEL_LEFT_RATIO = (0.12, 0.28)
 SAVE_VIDEO_LABELS = ("保存视频", "保存到手机", "保存")
 LEFT_SIDE_RATIO = 0.48
 RIGHT_SIDE_RATIO = 0.55
@@ -290,7 +294,9 @@ def _is_short_symbol_ocr_noise(stripped: str, tokens: Sequence[str], cjk: int) -
 
 def is_garbled_ocr_text(text: str) -> bool:
     stripped = text.strip()
-    if not stripped or stripped == "[视频]":
+    if not stripped or stripped in {"[视频]", "[图片]", "[语音]"} or stripped.startswith("[语音]"):
+        return False
+    if is_voice_duration(stripped) or stripped in VOICE_UI_LABELS:
         return False
     if _is_genuine_short_user_reply(stripped):
         return False
@@ -384,6 +390,25 @@ def is_duration_badge(text: str) -> bool:
     return bool(DURATION_PATTERN.fullmatch(text.strip()))
 
 
+def is_voice_duration(text: str) -> bool:
+    stripped = text.strip().replace(" ", "")
+    if not stripped:
+        return False
+    if VOICE_DURATION_PATTERN.fullmatch(stripped):
+        return True
+    return bool(re.fullmatch(r"\d{1,2}[\"″']", stripped))
+
+
+def voice_event_text(text: str) -> str:
+    stripped = text.strip()
+    match = re.search(r"(\d{1,2})\s*[\"″']", stripped)
+    if match:
+        return f'[语音] {match.group(1)}"'
+    if stripped.startswith("[语音]"):
+        return stripped
+    return "[语音]"
+
+
 def is_time_divider(text: str, *, centered: bool = False) -> bool:
     stripped = text.strip()
     if not stripped or not TIME_DIVIDER_PATTERN.fullmatch(stripped):
@@ -399,6 +424,8 @@ def classify_visual_text(text: str) -> str:
     classified = classify_message_type(stripped)
     if classified == "video" or is_duration_badge(stripped):
         return "video"
+    if classified == "voice" or is_voice_duration(stripped):
+        return "voice"
     if classified != "text":
         return classified
     return "text"
@@ -1015,6 +1042,15 @@ def _looks_like_sender_label_geometry(upper: OcrBox, lower: OcrBox | None = None
     return True
 
 
+def _looks_like_group_sender_label_box(line: OcrBox, screen_width: int) -> bool:
+    if screen_width <= 0:
+        return False
+    if line.height > 36 or len(line.text.strip()) > 32 or line.width > 220:
+        return False
+    left_ratio = line.left / screen_width
+    return SENDER_LABEL_LEFT_RATIO[0] <= left_ratio <= SENDER_LABEL_LEFT_RATIO[1]
+
+
 def _line_is_sender_label(
     line: OcrBox,
     *,
@@ -1032,13 +1068,20 @@ def _line_is_sender_label(
         kind = box_background_kind(line, pixels, width=screen_width, height=screen_height)
         if kind == "white":
             return False
+        if kind == "grey" and _looks_like_group_sender_label_box(line, screen_width):
+            if following is None:
+                return line.height <= 28
+            if _looks_like_sender_label_geometry(line, following):
+                return True
         if (
             kind == "grey"
             and following is not None
             and _looks_like_sender_label_geometry(line, following)
         ):
             return True
-    return bool(following) and _looks_like_sender_label_geometry(line, following)
+    if following is None:
+        return False
+    return _looks_like_sender_label_geometry(line, following)
 
 
 def _should_split_nickname_and_bubble(
@@ -1052,7 +1095,7 @@ def _should_split_nickname_and_bubble(
     if pixels is not None and screen_height > 0:
         upper_kind = box_background_kind(upper, pixels, width=screen_width, height=screen_height)
         lower_kind = box_background_kind(lower, pixels, width=screen_width, height=screen_height)
-        if upper_kind == "grey" and lower_kind == "white":
+        if upper_kind == "grey" and lower_kind in {"white", "unknown"}:
             return True
         if upper_kind == "white" and lower_kind == "white":
             return False
@@ -1084,9 +1127,15 @@ def cluster_ocr_bubbles(
         )
     ]
     usable: list[OcrBox] = []
+    voice_hints: list[OcrBox] = []
     for line in lines:
         text = line.text.strip()
-        if not text or text in SKIP_TEXTS or is_garbled_ocr_text(text):
+        if not text:
+            continue
+        if text in VOICE_UI_LABELS:
+            voice_hints.append(line)
+            continue
+        if text in SKIP_TEXTS or is_garbled_ocr_text(text):
             continue
         side = _line_side(
             line,
@@ -1099,6 +1148,12 @@ def cluster_ocr_bubbles(
         if is_time_divider(text, centered=centered):
             continue
         usable.append(line)
+
+    media_bubbles, usable = _collapse_ocr_lines_into_media_cards(
+        usable,
+        media_regions,
+        screen_width=screen_width,
+    )
 
     clusters: list[list[OcrBox]] = []
     for line in usable:
@@ -1211,6 +1266,9 @@ def cluster_ocr_bubbles(
                 message_type = "image"
                 if not text or classify_visual_text(text) == "text":
                     text = text or "[图片]"
+        if message_type == "voice" or is_voice_duration(text):
+            message_type = "voice"
+            text = voice_event_text(text)
         bubbles.append(
             ChatBubble(
                 text=text,
@@ -1222,6 +1280,13 @@ def cluster_ocr_bubbles(
                 message_type=message_type,
             )
         )
+
+    bubbles.extend(media_bubbles)
+    bubbles = _attach_voice_bubbles_from_hints(
+        bubbles,
+        voice_hints,
+        screen_width=screen_width,
+    )
 
     for region in media_regions:
         if not is_plausible_inbound_video_bounds(
@@ -1275,6 +1340,110 @@ def cluster_ocr_bubbles(
         screen_width=screen_width,
         screen_height=screen_height,
     )
+
+
+def _line_inside_media_region(line: OcrBox, region: MediaRegion) -> bool:
+    if (
+        region.left <= line.center_x <= region.right
+        and region.top <= line.center_y <= region.bottom
+    ):
+        return True
+    return (
+        _overlap_ratio(
+            (line.left, line.top, line.right, line.bottom),
+            (region.left, region.top, region.right, region.bottom),
+        )
+        > 0.2
+    )
+
+
+def _collapse_ocr_lines_into_media_cards(
+    lines: Sequence[OcrBox],
+    media_regions: Sequence[MediaRegion],
+    *,
+    screen_width: int,
+) -> tuple[list[ChatBubble], list[OcrBox]]:
+    remaining = list(lines)
+    bubbles: list[ChatBubble] = []
+    for region in media_regions:
+        if not is_plausible_inbound_video_bounds(
+            region.left,
+            region.top,
+            region.right,
+            region.bottom,
+            screen_width=screen_width,
+            require_min_size=True,
+        ):
+            continue
+        inside = [line for line in remaining if _line_inside_media_region(line, region)]
+        remaining = [line for line in remaining if line not in inside]
+        duration_hit = any(is_duration_badge(item.text) for item in inside)
+        is_video = bool(region.has_play_button or duration_hit)
+        bubbles.append(
+            ChatBubble(
+                text="[视频]" if is_video else "[图片]",
+                left=region.left,
+                top=region.top,
+                right=region.right,
+                bottom=region.bottom,
+                side="left",
+                message_type="video" if is_video else "image",
+            )
+        )
+    return bubbles, remaining
+
+
+def _attach_voice_bubbles_from_hints(
+    bubbles: Sequence[ChatBubble],
+    voice_hints: Sequence[OcrBox],
+    *,
+    screen_width: int,
+) -> list[ChatBubble]:
+    del screen_width
+    updated = list(bubbles)
+    for hint in voice_hints:
+        already = any(
+            item.side == "left" and item.message_type == "voice" and abs(item.top - hint.top) <= 80
+            for item in updated
+        )
+        if already:
+            continue
+        neighbor = next(
+            (
+                item
+                for item in updated
+                if item.side == "left"
+                and item.role != "sender_label"
+                and item.left <= hint.left
+                and abs(((item.top + item.bottom) / 2) - hint.center_y) <= 70
+            ),
+            None,
+        )
+        if neighbor is None:
+            updated.append(
+                ChatBubble(
+                    text="[语音]",
+                    left=max(hint.left - 220, 0),
+                    top=max(hint.top - 24, 0),
+                    right=hint.left,
+                    bottom=hint.bottom + 24,
+                    side="left",
+                    message_type="voice",
+                )
+            )
+            continue
+        duration = neighbor.text if is_voice_duration(neighbor.text) else ""
+        replacement = ChatBubble(
+            text=voice_event_text(duration or neighbor.text),
+            left=neighbor.left,
+            top=neighbor.top,
+            right=max(neighbor.right, hint.right),
+            bottom=neighbor.bottom,
+            side="left",
+            message_type="voice",
+        )
+        updated = [replacement if item is neighbor else item for item in updated]
+    return updated
 
 
 def _cluster_overlaps_media(
@@ -1761,7 +1930,7 @@ def _has_usable_left_text_bubble(
 ) -> bool:
     return any(
         bubble.side == "left"
-        and bubble.message_type == "text"
+        and bubble.message_type in {"text", "voice"}
         and bubble.text.strip()
         and not is_garbled_ocr_text(bubble.text)
         and _bubble_overlaps_bounds(bubble, bounds)
@@ -1796,15 +1965,16 @@ def apply_incoming_white_bubble_fallback(
             remaining_ocr -= 1
         if not cached:
             continue
+        classified = classify_visual_text(cached)
         recovered.append(
             ChatBubble(
-                text=cached,
+                text=voice_event_text(cached) if classified == "voice" else cached,
                 left=bounds[0],
                 top=bounds[1],
                 right=bounds[2],
                 bottom=bounds[3],
                 side="left",
-                message_type="text",
+                message_type="voice" if classified == "voice" else "text",
             )
         )
     if not recovered:
@@ -1860,6 +2030,20 @@ def parse_visual_chat_bubbles(
             media_regions=regions,
             runner=runner,
         )
+        voice_hints = [line for line in lines if line.text.strip() in VOICE_UI_LABELS]
+        if voice_hints:
+            bubbles = _attach_voice_bubbles_from_hints(
+                bubbles,
+                voice_hints,
+                screen_width=width,
+            )
+            sample_source = _image_sample_source(image)
+            bubbles = _mark_sender_label_bubbles(
+                bubbles,
+                pixels=sample_source[0] if sample_source is not None else None,
+                screen_width=width,
+                screen_height=height,
+            )
     return bubbles, (width, height)
 
 

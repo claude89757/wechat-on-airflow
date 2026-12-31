@@ -34,7 +34,11 @@ not change tennis-court availability alerts, `POST /v1/wechat/send`, or
    uncached fallback OCR calls per sweep and a small in-memory crop cache.
    Video tapping skips that fallback so the save path stays fast. Distinct
    visual bubbles stay separate even when their text is identical; notification
-   and visual copies of the same message are still merged. Outgoing WeChat
+   and visual copies of the same message are still merged. The same on-screen
+   inbound message is not re-emitted when OCR bounds switch between text and
+   bubble geometry. Group sender nicknames above image or voice cards are labels,
+   not standalone messages. Incoming voice bubbles are recorded as one
+   `voice` event. Outgoing WeChat
    bubbles keep their light-green fill, so a wrapped line whose OCR box sits on
    the left half of the screen is still classified as the bot's own message.
    Fragments of a reply sent in the last 10 minutes are also dropped as
