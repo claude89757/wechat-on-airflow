@@ -14,16 +14,16 @@ MAX_OUTBOUND_SENTENCES = 2
 
 QUOTA_EXHAUSTED_REPLY = "你的免费视频分析已经用过啦，付费开通很快就来，先发文字问我也行。"
 VIDEO_RECEIVED_ACK = "收到视频了，我先看一下。"
-COMPANION_FALLBACK_REPLY = "在的，有打球视频可以发过来。"
+COMPANION_FALLBACK_REPLY = "在的，有视频可以发过来。"
 COMPANION_ERROR_REPLY = "刚才没回上，你再说一次。"
 VIDEO_CALLBACK_ERROR_REPLY = "视频这会儿没发出去，我稍后再试一次。"
 TASK_CANCELLED_REPLY = "这个视频任务先停了。"
 MEDIA_HINT_REPLIES = {
     "voice": "语音我这边暂时听不了，直接打字或者发视频给我就行。",
-    "image": "图片暂时分析不了，直接发网球视频给我就能帮你看。",
+    "image": "图片暂时分析不了，直接发视频或打字就行。",
     "sticker": "表情我这边看不了，直接打字或者发视频就行。",
-    "file": "文件我这边暂时打不开，直接发网球视频或打字就行。",
-    "link": "链接我这边暂时打不开，直接发网球视频或打字就行。",
+    "file": "文件我这边暂时打不开，直接发视频或打字就行。",
+    "link": "链接我这边暂时打不开，直接发视频或打字就行。",
 }
 
 

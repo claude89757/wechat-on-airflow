@@ -44,6 +44,7 @@ from wechat_bridge.quota import QuotaService, normalize_user_key
 from wechat_bridge.settings import BridgeSettings
 from wechat_bridge.video_export import export_video
 from wechat_bridge.visual_chat import (
+    EMPTY_CHAT_LIST_PREVIEW_DIGEST,
     SAVE_VIDEO_LABELS,
     ChatBubble,
     ChatListRow,
@@ -53,6 +54,7 @@ from wechat_bridge.visual_chat import (
     chat_list_ocr_bounds,
     chat_list_preview_digest,
     chat_list_row_has_unread,
+    chat_list_row_visual_digest,
     find_ocr_label_in_word_lines,
     header_matches_chat_name,
     is_duration_badge,
@@ -1207,6 +1209,14 @@ def parse_chat_list_rows(
         has_unread = unread_ocr
         if pixel_sample is not None:
             pixels, pixel_width, pixel_height = pixel_sample
+            if not digest:
+                digest = chat_list_row_visual_digest(
+                    pixels,
+                    width=pixel_width,
+                    height=pixel_height,
+                    row_bounds=(0, top, width, bottom),
+                    title_top=cluster_top,
+                )
             has_unread = has_unread or chat_list_row_has_unread(
                 pixels,
                 width=pixel_width,
@@ -2164,10 +2174,17 @@ def chat_should_open(
         return True, "pending_video"
     if visible_row is not None and visible_row.has_unread:
         return True, "unread"
-    if visible_row is not None and (
-        previous_digest is None or visible_row.preview_digest != previous_digest
-    ):
-        return True, "preview_changed"
+    if visible_row is not None:
+        current_digest = (visible_row.preview_digest or "").strip()
+        if not current_digest or current_digest == EMPTY_CHAT_LIST_PREVIEW_DIGEST:
+            return True, "preview_unreadable"
+        if (
+            previous_digest is None
+            or not previous_digest.strip()
+            or previous_digest == EMPTY_CHAT_LIST_PREVIEW_DIGEST
+            or current_digest != previous_digest
+        ):
+            return True, "preview_changed"
     if last_scanned_at is None:
         return True, "never_scanned"
     elapsed = (now - last_scanned_at).total_seconds()
