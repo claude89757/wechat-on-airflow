@@ -31,7 +31,7 @@ INBOUND_STATUSES = {
     "consumed",
     "rate_limited",
 }
-CHAT_OPEN_BACKOFF_SECONDS = (120, 300, 900)
+CHAT_OPEN_BACKOFF_SECONDS = (120, 300, 900, 3600)
 COMPANION_HISTORY_TURNS = 6
 VISUAL_HISTORY_LIMIT = 40
 CALLBACK_STATUSES = {
@@ -67,7 +67,7 @@ def utc_now() -> str:
 
 
 def _chat_open_key(chat_name: str) -> str:
-    return canonical_chat_name(chat_name).casefold()
+    return canonical_chat_name(chat_name).strip().casefold()
 
 
 def parse_received_at(value: str) -> datetime | None:
@@ -1498,6 +1498,19 @@ class BridgeLedger:
         self._remember_lease_token(task_id, token)
         return dict(updated), token
 
+    def promote_task_lease_to_processing(self, event_id: str) -> dict[str, Any] | None:
+        now = utc_now()
+        with self.connection() as database:
+            database.execute(
+                """
+                UPDATE task_leases
+                SET state='processing', updated_at=?
+                WHERE event_id=? AND state='awaiting_option'
+                """,
+                (now, event_id),
+            )
+        return self.get_task_lease_by_event(event_id)
+
     def record_task_follow_up(self, task_id: str, *, event_id: str) -> dict[str, Any]:
         now = utc_now()
         with self.connection() as database:
@@ -1902,19 +1915,56 @@ class BridgeLedger:
             )
         return merged
 
+    def _matching_chat_open_rows(
+        self,
+        database: sqlite3.Connection,
+        chat_name: str,
+    ) -> list[dict[str, Any]]:
+        key = _chat_open_key(chat_name)
+        rows = database.execute("SELECT * FROM chat_open_failures").fetchall()
+        return [dict(row) for row in rows if _chat_open_key(str(row["chat_name"])) == key]
+
+    def _normalize_chat_open_failure_rows(
+        self,
+        database: sqlite3.Connection,
+        chat_name: str,
+    ) -> dict[str, Any] | None:
+        matches = self._matching_chat_open_rows(database, chat_name)
+        if not matches:
+            return None
+        key = _chat_open_key(chat_name)
+        fail_count = max(int(row.get("fail_count") or 0) for row in matches)
+        next_attempt = max((str(row.get("next_attempt_at") or "") for row in matches), default="")
+        latest = max(matches, key=lambda row: str(row.get("updated_at") or ""))
+        last_error = str(latest.get("last_error") or "") or None
+        updated_at = str(latest.get("updated_at") or utc_now())
+        for row in matches:
+            stored = str(row["chat_name"])
+            if stored != key:
+                database.execute("DELETE FROM chat_open_failures WHERE chat_name=?", (stored,))
+        database.execute(
+            """
+            INSERT INTO chat_open_failures(
+                chat_name, fail_count, next_attempt_at, last_error, updated_at
+            ) VALUES (?,?,?,?,?)
+            ON CONFLICT(chat_name) DO UPDATE SET
+                fail_count=excluded.fail_count,
+                next_attempt_at=excluded.next_attempt_at,
+                last_error=excluded.last_error,
+                updated_at=excluded.updated_at
+            """,
+            (key, fail_count, next_attempt or None, last_error, updated_at),
+        )
+        stored = database.execute(
+            "SELECT * FROM chat_open_failures WHERE chat_name=?",
+            (key,),
+        ).fetchone()
+        return dict(stored) if stored is not None else None
+
     def chat_open_allowed(self, chat_name: str, *, now: datetime | None = None) -> bool:
         stamp = (now or datetime.now(UTC)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-        key = _chat_open_key(chat_name)
         with self.connection() as database:
-            row = database.execute(
-                "SELECT next_attempt_at FROM chat_open_failures WHERE chat_name=?",
-                (key,),
-            ).fetchone()
-            if row is None and key != chat_name:
-                row = database.execute(
-                    "SELECT next_attempt_at FROM chat_open_failures WHERE chat_name=?",
-                    (chat_name,),
-                ).fetchone()
+            row = self._normalize_chat_open_failure_rows(database, chat_name)
         if row is None:
             return True
         next_attempt = str(row["next_attempt_at"] or "")
@@ -1930,10 +1980,7 @@ class BridgeLedger:
         current = now or datetime.now(UTC)
         key = _chat_open_key(chat_name)
         with self.connection() as database:
-            row = database.execute(
-                "SELECT fail_count FROM chat_open_failures WHERE chat_name=?",
-                (key,),
-            ).fetchone()
+            row = self._normalize_chat_open_failure_rows(database, chat_name)
             fail_count = int(row["fail_count"] or 0) + 1 if row is not None else 1
             index = min(fail_count, len(CHAT_OPEN_BACKOFF_SECONDS)) - 1
             retry_at = (
@@ -1959,11 +2006,12 @@ class BridgeLedger:
         return retry_at
 
     def record_chat_open_success(self, chat_name: str) -> None:
-        key = _chat_open_key(chat_name)
         with self.connection() as database:
-            database.execute("DELETE FROM chat_open_failures WHERE chat_name=?", (key,))
-            if key != chat_name:
-                database.execute("DELETE FROM chat_open_failures WHERE chat_name=?", (chat_name,))
+            for row in self._matching_chat_open_rows(database, chat_name):
+                database.execute(
+                    "DELETE FROM chat_open_failures WHERE chat_name=?",
+                    (str(row["chat_name"]),),
+                )
 
     def append_companion_history(self, context_key: str, *, role: str, text: str) -> None:
         cleaned = (text or "").strip()

@@ -51,6 +51,24 @@ SKIP_TEXTS = {
     "转为文字",
 }
 VOICE_UI_LABELS = frozenset({"转文字", "转为文字"})
+NOISY_VOICE_DURATION_PATTERN = re.compile(r"""(?:^|[^0-9])(\d{1,2})\s*["″']""")
+VOICE_BUBBLE_MIN_HEIGHT = 70
+VOICE_BUBBLE_MAX_HEIGHT = 150
+VOICE_BUBBLE_MIN_WIDTH = 100
+VOICE_BUBBLE_MAX_WIDTH = 520
+VOICE_CUE_MIN_DX = 10
+VOICE_CUE_MAX_DX = 120
+VOICE_UNREAD_RED_MIN_R = 200
+VOICE_UNREAD_RED_MAX_G = 95
+VOICE_UNREAD_RED_MAX_B = 95
+VOICE_UNREAD_DOT_MIN_PIXELS = 6
+VOICE_UNREAD_DOT_MAX_PIXELS = 220
+VOICE_UNREAD_DOT_MAX_SPAN = 36
+VOICE_PILL_MIN_PIXELS = 18
+VOICE_PILL_MIN_WIDTH = 28
+VOICE_PILL_MAX_WIDTH = 140
+VOICE_PILL_MIN_HEIGHT = 16
+VOICE_PILL_MAX_HEIGHT = 72
 SENDER_LABEL_LEFT_RATIO = (0.12, 0.28)
 SAVE_VIDEO_LABELS = ("保存视频", "保存到手机", "保存")
 LEFT_SIDE_RATIO = 0.48
@@ -399,11 +417,32 @@ def is_voice_duration(text: str) -> bool:
     return bool(re.fullmatch(r"\d{1,2}[\"″']", stripped))
 
 
+def voice_duration_seconds_from_ocr(text: str) -> int | None:
+    stripped = text.strip()
+    if not stripped:
+        return None
+    match = NOISY_VOICE_DURATION_PATTERN.search(stripped)
+    if match is None:
+        compact = stripped.replace(" ", "")
+        match = NOISY_VOICE_DURATION_PATTERN.search(compact)
+    if match is None:
+        return None
+    seconds = int(match.group(1))
+    if 1 <= seconds <= 60:
+        return seconds
+    return None
+
+
 def voice_event_text(text: str) -> str:
     stripped = text.strip()
+    seconds = voice_duration_seconds_from_ocr(stripped)
+    if seconds is not None:
+        return f'[语音] {seconds}"'
     match = re.search(r"(\d{1,2})\s*[\"″']", stripped)
     if match:
-        return f'[语音] {match.group(1)}"'
+        found = int(match.group(1))
+        if 1 <= found <= 60:
+            return f'[语音] {found}"'
     if stripped.startswith("[语音]"):
         return stripped
     return "[语音]"
@@ -425,6 +464,8 @@ def classify_visual_text(text: str) -> str:
     if classified == "video" or is_duration_badge(stripped):
         return "video"
     if classified == "voice" or is_voice_duration(stripped):
+        return "voice"
+    if voice_duration_seconds_from_ocr(stripped) is not None and is_garbled_ocr_text(stripped):
         return "voice"
     if classified != "text":
         return classified
@@ -1102,6 +1143,261 @@ def _should_split_nickname_and_bubble(
     return _looks_like_sender_label_geometry(upper, lower)
 
 
+def _is_voice_bubble_bounds(
+    left: int,
+    top: int,
+    right: int,
+    bottom: int,
+    *,
+    screen_width: int,
+) -> bool:
+    height = bottom - top
+    width = right - left
+    if height < VOICE_BUBBLE_MIN_HEIGHT or height > VOICE_BUBBLE_MAX_HEIGHT:
+        return False
+    if width < VOICE_BUBBLE_MIN_WIDTH or width > VOICE_BUBBLE_MAX_WIDTH:
+        return False
+    if screen_width > 0 and left < avatar_strip_right(screen_width):
+        return False
+    if screen_width > 0 and (left + right) / 2 > screen_width * LEFT_SIDE_RATIO:
+        return False
+    return True
+
+
+def _is_wechat_unread_red_pixel(pixel: tuple[int, int, int]) -> bool:
+    red, green, blue = pixel
+    return (
+        red >= VOICE_UNREAD_RED_MIN_R
+        and green <= VOICE_UNREAD_RED_MAX_G
+        and blue <= VOICE_UNREAD_RED_MAX_B
+    )
+
+
+def _is_voice_transcribe_pill_pixel(pixel: tuple[int, int, int]) -> bool:
+    red, green, blue = pixel
+    if max(red, green, blue) - min(red, green, blue) > 18:
+        return False
+    average = (red + green + blue) / 3
+    return 175 <= average <= 228
+
+
+def _voice_cue_scan_bounds(
+    bubble_right: int,
+    bubble_top: int,
+    bubble_bottom: int,
+    *,
+    width: int,
+    height: int,
+) -> tuple[int, int, int, int]:
+    left = min(max(bubble_right + VOICE_CUE_MIN_DX, 0), max(width - 1, 0))
+    right = min(max(bubble_right + VOICE_CUE_MAX_DX, left + 1), width)
+    center_y = (bubble_top + bubble_bottom) / 2
+    half = max((bubble_bottom - bubble_top) / 2, 12)
+    top = min(max(int(center_y - half), 0), max(height - 1, 0))
+    bottom = min(max(int(center_y + half) + 1, top + 1), height)
+    return left, top, right, bottom
+
+
+def _region_has_unread_red_dot(
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+    bubble_right: int,
+    bubble_top: int,
+    bubble_bottom: int,
+) -> bool:
+    left, top, right, bottom = _voice_cue_scan_bounds(
+        bubble_right,
+        bubble_top,
+        bubble_bottom,
+        width=width,
+        height=height,
+    )
+    hits: list[tuple[int, int]] = []
+    for y in range(top, bottom):
+        row = y * width
+        for x in range(left, right):
+            if _is_wechat_unread_red_pixel(pixels[row + x]):
+                hits.append((x, y))
+    if not (VOICE_UNREAD_DOT_MIN_PIXELS <= len(hits) <= VOICE_UNREAD_DOT_MAX_PIXELS):
+        return False
+    xs = [item[0] for item in hits]
+    ys = [item[1] for item in hits]
+    if max(xs) - min(xs) > VOICE_UNREAD_DOT_MAX_SPAN:
+        return False
+    if max(ys) - min(ys) > VOICE_UNREAD_DOT_MAX_SPAN:
+        return False
+    dot_center_y = (min(ys) + max(ys)) / 2
+    bubble_center_y = (bubble_top + bubble_bottom) / 2
+    return abs(dot_center_y - bubble_center_y) <= max((bubble_bottom - bubble_top) / 2, 16)
+
+
+def _region_has_transcribe_pill(
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+    bubble_right: int,
+    bubble_top: int,
+    bubble_bottom: int,
+) -> bool:
+    left, top, right, bottom = _voice_cue_scan_bounds(
+        bubble_right,
+        bubble_top,
+        bubble_bottom,
+        width=width,
+        height=height,
+    )
+    hits: list[tuple[int, int]] = []
+    for y in range(top, bottom, 2):
+        row = y * width
+        for x in range(left, right, 2):
+            if _is_voice_transcribe_pill_pixel(pixels[row + x]):
+                hits.append((x, y))
+    if len(hits) < VOICE_PILL_MIN_PIXELS:
+        return False
+    xs = [item[0] for item in hits]
+    ys = [item[1] for item in hits]
+    pill_width = max(xs) - min(xs)
+    pill_height = max(ys) - min(ys)
+    if not (VOICE_PILL_MIN_WIDTH <= pill_width <= VOICE_PILL_MAX_WIDTH):
+        return False
+    if not (VOICE_PILL_MIN_HEIGHT <= pill_height <= VOICE_PILL_MAX_HEIGHT):
+        return False
+    pill_center_y = (min(ys) + max(ys)) / 2
+    bubble_center_y = (bubble_top + bubble_bottom) / 2
+    return abs(pill_center_y - bubble_center_y) <= max((bubble_bottom - bubble_top) / 2, 16)
+
+
+def _ocr_text_is_short_or_garbled(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if is_garbled_ocr_text(stripped):
+        return True
+    return len(compact_ocr_text(stripped)) <= 8
+
+
+def _overlapping_ocr_text(
+    lines: Sequence[OcrBox],
+    bounds: tuple[int, int, int, int],
+) -> str:
+    left, top, right, bottom = bounds
+    parts: list[str] = []
+    for line in lines:
+        if _overlap_ratio((line.left, line.top, line.right, line.bottom), bounds) > 0.1 or (
+            left <= line.center_x <= right and top <= line.center_y <= bottom
+        ):
+            text = line.text.strip()
+            if text:
+                parts.append(text)
+    return " ".join(parts)
+
+
+def _bubble_overlaps_voice(
+    bubbles: Sequence[ChatBubble],
+    bounds: tuple[int, int, int, int],
+) -> bool:
+    return any(
+        bubble.side == "left"
+        and bubble.message_type == "voice"
+        and _overlap_ratio((bubble.left, bubble.top, bubble.right, bubble.bottom), bounds) > 0.2
+        for bubble in bubbles
+    )
+
+
+def recover_visual_voice_bubbles(
+    bubbles: Sequence[ChatBubble],
+    *,
+    image: Any | None,
+    ocr_lines: Sequence[OcrBox] = (),
+    screen_width: int = 0,
+) -> list[ChatBubble]:
+    sample_source = _image_sample_source(image)
+    if sample_source is None:
+        return list(bubbles)
+    pixels, width, height = sample_source
+    if screen_width > 0:
+        width = screen_width
+    recovered = list(bubbles)
+    white_bounds = detect_left_white_text_bubbles(image)
+    for bounds in white_bounds:
+        left, top, right, bottom = bounds
+        if not _is_voice_bubble_bounds(left, top, right, bottom, screen_width=width):
+            continue
+        if _bubble_overlaps_voice(recovered, bounds):
+            continue
+        overlapping = [
+            bubble
+            for bubble in recovered
+            if bubble.side == "left"
+            and bubble.role != "sender_label"
+            and _overlap_ratio((bubble.left, bubble.top, bubble.right, bubble.bottom), bounds)
+            > 0.15
+        ]
+        ocr_text = " ".join(
+            part
+            for part in (
+                _overlapping_ocr_text(ocr_lines, bounds),
+                " ".join(bubble.text for bubble in overlapping),
+            )
+            if part
+        )
+        seconds = voice_duration_seconds_from_ocr(ocr_text)
+        has_dot = _region_has_unread_red_dot(
+            pixels,
+            width=width,
+            height=height,
+            bubble_right=right,
+            bubble_top=top,
+            bubble_bottom=bottom,
+        )
+        has_pill = _region_has_transcribe_pill(
+            pixels,
+            width=width,
+            height=height,
+            bubble_right=right,
+            bubble_top=top,
+            bubble_bottom=bottom,
+        )
+        usable_text = any(
+            bubble.message_type == "text"
+            and bubble.text.strip()
+            and not _ocr_text_is_short_or_garbled(bubble.text)
+            for bubble in overlapping
+        )
+        if usable_text and seconds is None:
+            continue
+        if seconds is None and not has_dot and not has_pill:
+            continue
+        if seconds is None and not _ocr_text_is_short_or_garbled(ocr_text) and overlapping:
+            continue
+        voice = ChatBubble(
+            text=f'[语音] {seconds}"' if seconds is not None else "[语音]",
+            left=left,
+            top=top,
+            right=right,
+            bottom=bottom,
+            side="left",
+            message_type="voice",
+        )
+        recovered = [
+            bubble
+            for bubble in recovered
+            if not (
+                bubble.side == "left"
+                and bubble.role != "sender_label"
+                and bubble.message_type in {"text", "voice"}
+                and _overlap_ratio((bubble.left, bubble.top, bubble.right, bubble.bottom), bounds)
+                > 0.15
+            )
+        ]
+        recovered.append(voice)
+    recovered.sort(key=lambda item: (item.top, item.left))
+    return recovered
+
+
 def cluster_ocr_bubbles(
     lines: Sequence[OcrBox],
     *,
@@ -1135,7 +1431,8 @@ def cluster_ocr_bubbles(
         if text in VOICE_UI_LABELS:
             voice_hints.append(line)
             continue
-        if text in SKIP_TEXTS or is_garbled_ocr_text(text):
+        noisy_voice = voice_duration_seconds_from_ocr(text) is not None
+        if text in SKIP_TEXTS or (is_garbled_ocr_text(text) and not noisy_voice):
             continue
         side = _line_side(
             line,
@@ -1208,7 +1505,8 @@ def cluster_ocr_bubbles(
             pixels=pixels,
             screen_height=screen_height,
         )
-        if side == "left" and is_garbled_ocr_text(text):
+        noisy_voice_seconds = voice_duration_seconds_from_ocr(text) if side == "left" else None
+        if side == "left" and is_garbled_ocr_text(text) and noisy_voice_seconds is None:
             continue
         message_type = classify_visual_text(text)
         if (
@@ -1266,9 +1564,13 @@ def cluster_ocr_bubbles(
                 message_type = "image"
                 if not text or classify_visual_text(text) == "text":
                     text = text or "[图片]"
-        if message_type == "voice" or is_voice_duration(text):
+        if message_type == "voice" or is_voice_duration(text) or noisy_voice_seconds is not None:
             message_type = "voice"
-            text = voice_event_text(text)
+            text = (
+                f'[语音] {noisy_voice_seconds}"'
+                if noisy_voice_seconds is not None
+                else voice_event_text(text)
+            )
         bubbles.append(
             ChatBubble(
                 text=text,
@@ -1287,6 +1589,13 @@ def cluster_ocr_bubbles(
         voice_hints,
         screen_width=screen_width,
     )
+    if image is not None:
+        bubbles = recover_visual_voice_bubbles(
+            bubbles,
+            image=image,
+            ocr_lines=lines,
+            screen_width=screen_width,
+        )
 
     for region in media_regions:
         if not is_plausible_inbound_video_bounds(
@@ -1910,6 +2219,11 @@ def _ocr_padded_white_bubble(
         tsv = run_tesseract_tsv(image_path, runner=runner, psm="6")
     lines = parse_tesseract_tsv(tsv)
     text = " ".join(item.text.strip() for item in lines if item.text.strip()).strip()
+    seconds = voice_duration_seconds_from_ocr(text)
+    if seconds is not None and (
+        is_garbled_ocr_text(text) or is_voice_duration(text) or len(compact_ocr_text(text)) <= 8
+    ):
+        return f'{seconds}"'
     if not text or text in SKIP_TEXTS or is_garbled_ocr_text(text) or is_time_divider(text):
         return ""
     return text
@@ -1977,19 +2291,24 @@ def apply_incoming_white_bubble_fallback(
                 message_type="voice" if classified == "voice" else "text",
             )
         )
-    if not recovered:
-        return list(bubbles)
-    kept = [
-        bubble
-        for bubble in bubbles
-        if not (
-            bubble.side == "left"
-            and bubble.message_type == "text"
-            and is_garbled_ocr_text(bubble.text)
-            and any(_bubble_overlaps_bounds(bubble, bounds) for bounds in missing)
-        )
-    ]
-    kept.extend(recovered)
+    kept = list(bubbles)
+    if recovered:
+        kept = [
+            bubble
+            for bubble in bubbles
+            if not (
+                bubble.side == "left"
+                and bubble.message_type == "text"
+                and is_garbled_ocr_text(bubble.text)
+                and any(_bubble_overlaps_bounds(bubble, bounds) for bounds in missing)
+            )
+        ]
+        kept.extend(recovered)
+    kept = recover_visual_voice_bubbles(
+        kept,
+        image=image,
+        screen_width=int(getattr(image, "size", (0, 0))[0] or 0),
+    )
     kept.sort(key=lambda item: (item.top, item.left))
     return kept
 
@@ -2037,13 +2356,13 @@ def parse_visual_chat_bubbles(
                 voice_hints,
                 screen_width=width,
             )
-            sample_source = _image_sample_source(image)
-            bubbles = _mark_sender_label_bubbles(
-                bubbles,
-                pixels=sample_source[0] if sample_source is not None else None,
-                screen_width=width,
-                screen_height=height,
-            )
+        sample_source = _image_sample_source(image)
+        bubbles = _mark_sender_label_bubbles(
+            bubbles,
+            pixels=sample_source[0] if sample_source is not None else None,
+            screen_width=width,
+            screen_height=height,
+        )
     return bubbles, (width, height)
 
 

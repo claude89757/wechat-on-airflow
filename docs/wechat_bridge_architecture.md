@@ -106,7 +106,7 @@ When 售前客服 replies are enabled (default) and there is no active task leas
 
 If a task lease is active (`awaiting_option` or `processing`, unexpired, turns remaining), 售前客服 is skipped and the text is posted to the Grok Bot webhook so GPT can continue the analysis thread. After `completed` or `expired`, later text returns to 售前客服 / quota. A legacy `video_sessions` row without a task lease still keeps the previous webhook routing.
 
-When a video is admitted and a task lease is issued, unconsumed texts from the same user within 180 seconds before the video are attached as `paired_text` and marked `consumed`. Older pending texts are marked `superseded` and never forwarded. Group `@Zacks` pairing text is also marked `consumed` so it cannot be processed again as 售前客服 or follow-up.
+When a video is admitted, unconsumed texts from the same user within 180 seconds before the video are attached as `paired_text` and marked `consumed` before the task lease is issued. A private video that already has that instruction starts the lease in `processing`; a video-only private message stays `awaiting_option`. Older pending texts are marked `superseded` and never forwarded. Group `@Zacks` pairing text is also marked `consumed` so it cannot be processed again as 售前客服 or follow-up.
 
 ### 2.3 Branch B: video message
 
@@ -183,7 +183,7 @@ When a video is admitted, the bridge creates a `task_leases` row:
 - `task_id`, bound `chat_name` / `sender` / `event_id`
 - `token_hash` = SHA-256 hex of a URL-safe random token. The raw token is kept only in process memory until the lease is burned or the process restarts; SQLite never stores the plaintext token.
 - `max_uses=1`, `uses_count=0`, `expires_at = now + WECHAT_BRIDGE_TASK_LEASE_TTL_SECONDS` (default 1800)
-- `state`: `awaiting_option` for a private video, or `processing` when paired text already contains an instruction
+- `state`: `awaiting_option` for a private video with no instruction, or `processing` when paired text already contains an instruction. Private pre-video text such as `帮忙剪成竖屏` is attached before the lease is issued, so that lease starts in `processing` the same way a paired group video does.
 - `turn_count=0`, `max_turns` from `WECHAT_BRIDGE_TASK_MAX_TURNS` (default 2)
 
 The video webhook includes the raw token once. GPT POSTs `{file_id, caption?, filename?, idempotency_key?}` to `callback_url` with **no** Bearer header. `receiver` is bound server-side to the lease `chat_name`. A mismatched `receiver` returns HTTP 403. Unknown tokens return 404. Expired or already consumed leases return 410. A busy phone returns 202 and does **not** burn the lease. HTTP 200 increments `uses_count`, marks the task `completed`, and closes the chat's video session.
