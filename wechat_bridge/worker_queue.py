@@ -21,6 +21,7 @@ from wechat_bridge.ledger import BridgeLedger
 from wechat_bridge.quota import normalize_user_key
 from wechat_bridge.replies import ReplyService
 from wechat_bridge.video_callback import VideoCallbackService
+from wechat_bridge.webhook import deliver_with_retry
 
 LOGGER = logging.getLogger(__name__)
 
@@ -30,6 +31,25 @@ ASTRA_EVENT_TYPES = frozenset({"video_task_created", "video_follow_up"})
 DEFAULT_CLAIM_TTL_SECONDS = 300
 MIN_CLAIM_TTL_SECONDS = 30
 MAX_CLAIM_TTL_SECONDS = 3600
+WORKER_QUEUE_WAKE_EVENT_TYPE = "worker_queue_wake"
+WORKER_QUEUE_WAKE_MESSAGE_TYPE = "system_wake"
+WAKE_WEBHOOK_TIMEOUT_SECONDS = 3.0
+WAKE_WEBHOOK_ATTEMPTS = 1
+WAKE_PAYLOAD_FORBIDDEN_FIELDS = frozenset(
+    {
+        "google_drive_file_id",
+        "google_drive_web_view_link",
+        "drive_filename",
+        "callback_url",
+        "callback_path",
+        "text",
+        "paired_text",
+        "chat_name",
+        "sender",
+        "local_file_path",
+        "task_lease_token",
+    }
+)
 
 
 def utc_now() -> str:
@@ -114,6 +134,44 @@ def _claim_expiry(ttl_seconds: int, *, now: datetime | None = None) -> str:
     ttl = max(int(ttl_seconds), MIN_CLAIM_TTL_SECONDS)
     stamp = (now or datetime.now(UTC)) + timedelta(seconds=ttl)
     return stamp.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def wake_event_id(event_id: str) -> str:
+    """Keep wake idempotency distinct from the original inbound event_id."""
+    return f"wake:{event_id.strip()}"
+
+
+def build_worker_queue_wake_payload(
+    row: dict[str, Any],
+    *,
+    queued_count: int,
+    worker_queue_counts: dict[str, int] | None = None,
+    emitted_at: str | None = None,
+) -> dict[str, Any]:
+    """Build a lightweight wake event that cannot trigger inline video work."""
+    stamp = emitted_at or utc_now()
+    source_event_id = str(row.get("event_id") or "").strip()
+    payload: dict[str, Any] = {
+        "event_type": WORKER_QUEUE_WAKE_EVENT_TYPE,
+        "event_id": wake_event_id(source_event_id),
+        "task_id": str(row.get("task_id") or "").strip(),
+        "queued_count": int(queued_count),
+        "dispatch_mode": "worker_queue",
+        "action": "wake_workers",
+        "do_not_process_inline": True,
+        "source_event_type": str(row.get("event_type") or "").strip(),
+        "message_type": WORKER_QUEUE_WAKE_MESSAGE_TYPE,
+        "created_at": stamp,
+        "emitted_at": stamp,
+    }
+    if worker_queue_counts is not None:
+        payload["worker_queue_counts"] = {
+            str(status): int(total) for status, total in worker_queue_counts.items()
+        }
+    leaked = WAKE_PAYLOAD_FORBIDDEN_FIELDS.intersection(payload)
+    if leaked:
+        raise RuntimeError(f"wake payload must not include {sorted(leaked)}")
+    return payload
 
 
 def public_task_view(row: dict[str, Any]) -> dict[str, Any]:
@@ -699,12 +757,23 @@ class WorkerQueueService:
         callbacks: VideoCallbackService | None = None,
         device_name: str = "",
         ledger: BridgeLedger | None = None,
+        worker_dispatch_enabled: bool = False,
+        webhook_url: str = "",
+        webhook_secret: str = "",
+        wake_timeout_seconds: float = WAKE_WEBHOOK_TIMEOUT_SECONDS,
     ):
         self.store = store
         self.replies = replies
         self.callbacks = callbacks
         self.device_name = device_name
         self.ledger = ledger
+        self.worker_dispatch_enabled = bool(worker_dispatch_enabled)
+        self.webhook_url = (webhook_url or "").strip()
+        self.webhook_secret = webhook_secret or ""
+        self.wake_timeout_seconds = min(
+            max(float(wake_timeout_seconds), 1.0),
+            WAKE_WEBHOOK_TIMEOUT_SECONDS,
+        )
 
     @classmethod
     def from_runtime(cls, runtime: Any) -> WorkerQueueService:
@@ -715,12 +784,19 @@ class WorkerQueueService:
                 ledger_path=settings.ledger_path,
             )
         )
+        http_timeout = float(
+            getattr(settings, "http_timeout_seconds", WAKE_WEBHOOK_TIMEOUT_SECONDS)
+        )
         return cls(
             store,
             replies=runtime.replies,
             callbacks=runtime.callbacks,
             device_name=settings.device_name,
             ledger=getattr(runtime, "ledger", None),
+            worker_dispatch_enabled=bool(getattr(settings, "worker_dispatch_enabled", False)),
+            webhook_url=str(getattr(settings, "webhook_url", "") or ""),
+            webhook_secret=str(getattr(settings, "webhook_secret", "") or ""),
+            wake_timeout_seconds=min(http_timeout, WAKE_WEBHOOK_TIMEOUT_SECONDS),
         )
 
     def _promote_task_lease(self, task_id: str) -> None:
@@ -730,6 +806,40 @@ class WorkerQueueService:
         if task is None:
             return
         self.ledger.promote_task_lease_to_processing(str(task["event_id"]))
+
+    def enqueue_task(self, payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """Insert a queue row and emit exactly one wake for a new event_id."""
+        outcome, row = self.store.enqueue(payload)
+        if outcome == "inserted":
+            self.emit_worker_queue_wake(row)
+        return outcome, row
+
+    def emit_worker_queue_wake(self, row: dict[str, Any]) -> None:
+        if not self.worker_dispatch_enabled or not self.webhook_url:
+            return
+        event_id = str(row.get("event_id") or "")
+        task_id = str(row.get("task_id") or "")
+        try:
+            counts = self.store.status_counts()
+            payload = build_worker_queue_wake_payload(
+                row,
+                queued_count=int(counts.get("queued") or 0),
+                worker_queue_counts=counts,
+            )
+            deliver_with_retry(
+                self.webhook_url,
+                payload,
+                secret=self.webhook_secret,
+                attempts=WAKE_WEBHOOK_ATTEMPTS,
+                timeout=self.wake_timeout_seconds,
+            )
+        except Exception:
+            LOGGER.warning(
+                "worker queue wake webhook failed event_id=%s task_id=%s",
+                event_id[:12],
+                task_id[:12],
+                exc_info=True,
+            )
 
     def enqueue(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if not worker_dispatch_enabled():
@@ -745,7 +855,7 @@ class WorkerQueueService:
                 "message": "only video analysis tasks and video follow-ups enter the worker queue",
             }
         try:
-            outcome, row = self.store.enqueue(payload)
+            outcome, row = self.enqueue_task(payload)
         except ValueError as exc:
             return 400, {
                 "success": False,
