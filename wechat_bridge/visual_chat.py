@@ -37,6 +37,19 @@ CHAT_TEXT_OCR_X = (0.145, 0.855)
 HEADER_OCR_PSM = "7"
 HEADER_OCR_FALLBACK_PSM = "11"
 HEADER_OCR_FALLBACK_SCALE = 1.5
+# Existing non-ellipsis prefix match: visible title must be long and cover most of the name.
+HEADER_PREFIX_MIN_LENGTH = 8
+HEADER_PREFIX_MIN_RATIO = 0.6
+# Middle-ellipsis match: both sides must be distinctive so a shared stem like "Zacks" cannot collide.
+HEADER_ELLIPSIS_MIN_PREFIX = 7
+HEADER_ELLIPSIS_MIN_SUFFIX = 2
+HEADER_ELLIPSIS_MIN_OMITTED = 2
+_HEADER_ELLIPSIS_NOISE = "，,、。．·._-—–:："
+_HEADER_PUNCT_FOLD_CHARS = frozenset(_HEADER_ELLIPSIS_NOISE)
+_HEADER_ELLIPSIS_MARKER = re.compile(
+    rf"[{re.escape(_HEADER_ELLIPSIS_NOISE)}]*"
+    rf"(?:(?:\.{{2,}}|…+)[{re.escape(_HEADER_ELLIPSIS_NOISE)}]*)+"
+)
 DURATION_PATTERN = re.compile(r"^\d{1,2}:\d{2}$")
 TIME_DIVIDER_PATTERN = re.compile(
     r"^(?:昨天|今天|星期[一二三四五六日天]|周[一二三四五六日天])?\s*"
@@ -231,6 +244,59 @@ def normalize_chat_header(value: str) -> str:
     return "".join(character for character in canonical if not character.isspace()).casefold()
 
 
+def _fold_header_punctuation(value: str) -> str:
+    return "".join(character for character in value if character not in _HEADER_PUNCT_FOLD_CHARS)
+
+
+def _prefix_header_covers(shorter: str, longer: str) -> bool:
+    return (
+        bool(shorter)
+        and longer.startswith(shorter)
+        and len(shorter)
+        >= max(HEADER_PREFIX_MIN_LENGTH, int(len(longer) * HEADER_PREFIX_MIN_RATIO))
+    )
+
+
+def _middle_ellipsis_matches(prefix: str, suffix: str, requested_key: str) -> bool:
+    prefix_folded = _fold_header_punctuation(prefix)
+    suffix_folded = _fold_header_punctuation(suffix)
+    requested_folded = _fold_header_punctuation(requested_key)
+    if len(prefix_folded) < HEADER_ELLIPSIS_MIN_PREFIX:
+        return False
+    if len(suffix_folded) < HEADER_ELLIPSIS_MIN_SUFFIX:
+        return False
+    if not requested_folded.startswith(prefix_folded):
+        return False
+    if not requested_folded.endswith(suffix_folded):
+        return False
+    omitted = len(requested_folded) - len(prefix_folded) - len(suffix_folded)
+    return omitted >= HEADER_ELLIPSIS_MIN_OMITTED
+
+
+def _trailing_ellipsis_matches(prefix: str, requested_key: str) -> bool:
+    prefix_folded = _fold_header_punctuation(prefix)
+    requested_folded = _fold_header_punctuation(requested_key)
+    if not prefix_folded or prefix_folded == requested_folded:
+        return False
+    if len(requested_folded) - len(prefix_folded) < 1:
+        return False
+    return _prefix_header_covers(prefix_folded, requested_folded)
+
+
+def _ellipsis_header_matches(observed_key: str, requested_key: str) -> bool:
+    matches = list(_HEADER_ELLIPSIS_MARKER.finditer(observed_key))
+    if len(matches) != 1:
+        return False
+    marker = matches[0]
+    prefix = observed_key[: marker.start()]
+    suffix = observed_key[marker.end() :]
+    if prefix and suffix:
+        return _middle_ellipsis_matches(prefix, suffix, requested_key)
+    if prefix and not suffix:
+        return _trailing_ellipsis_matches(prefix, requested_key)
+    return False
+
+
 def header_matches_chat_name(header: str, chat_name: str) -> bool:
     observed = header.strip()
     requested = chat_name.strip()
@@ -243,9 +309,9 @@ def header_matches_chat_name(header: str, chat_name: str) -> bool:
     if observed_key == requested_key:
         return True
     shorter, longer = sorted((observed_key, requested_key), key=len)
-    if shorter and longer.startswith(shorter) and len(shorter) >= max(8, int(len(longer) * 0.6)):
+    if _prefix_header_covers(shorter, longer):
         return True
-    return False
+    return _ellipsis_header_matches(observed_key, requested_key)
 
 
 def join_ocr_header_text(lines: Sequence[OcrBox]) -> str:
