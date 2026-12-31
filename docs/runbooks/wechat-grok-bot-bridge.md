@@ -12,7 +12,10 @@ not change tennis-court availability alerts, `POST /v1/wechat/send`, or
 
 1. Watches exact `WECHAT_BRIDGE_ALLOWLIST` chats and any group whose display
    name starts with a `WECHAT_BRIDGE_GROUP_PREFIXES` prefix, for example
-   `Zacks网球交流`.
+   `Zacks网球交流`. Prefix, allowlist, and `@` mention matching ignore case, so
+   `Zacks` also matches `zacks视频测试`. When WeChat 8.0.80 returns an empty
+   accessibility tree, the reader OCRs the main chat list and keeps row titles
+   that match those prefixes.
 2. Ignores the bot's own outgoing messages named in `WECHAT_BRIDGE_SELF_NAMES`,
    including automated tennis-court alerts posted into `Zacks*` groups.
 3. In private chats, relays every inbound text and video. In group chats, relays
@@ -122,8 +125,8 @@ Required and optional names:
 | --- | --- |
 | `WECHAT_ALLOWED_DEVICE_NAME` | Exact `adb devices` serial |
 | `WECHAT_APPIUM_URL` | Loopback Appium URL, usually `http://127.0.0.1:6002` |
-| `WECHAT_BRIDGE_ALLOWLIST` | Comma-separated exact chat display names, usually private chats such as `Tt` |
-| `WECHAT_BRIDGE_GROUP_PREFIXES` | Comma-separated group-name prefixes; `Zacks` matches `Zacks网球...` and `Zacks_...` |
+| `WECHAT_BRIDGE_ALLOWLIST` | Comma-separated exact chat display names, usually private chats such as `Tt`; matching ignores case |
+| `WECHAT_BRIDGE_GROUP_PREFIXES` | Comma-separated group-name prefixes; `Zacks` matches `Zacks网球...`, `Zacks_...`, and `zacks视频测试` |
 | `WECHAT_BRIDGE_SELF_NAMES` | Display names treated as the bot's own messages |
 | `WECHAT_BRIDGE_MENTION_NAMES` | Names that count as an `@` mention in groups; default is `WECHAT_BRIDGE_SELF_NAMES` plus `Zacks` |
 | `WECHAT_BRIDGE_GROUP_VIDEO_PAIR_WINDOW_SECONDS` | Seconds to pair a group video with the same sender's `@Zacks` text; default `180` |
@@ -271,9 +274,11 @@ Private chats keep the original behavior: every inbound text and video from
 that contact is relayed.
 
 Group chats are matched by prefix so new `Zacks*` rooms do not need a manual
-allowlist entry. Ordinary group chatter is ignored. A group text is relayed
-only when it mentions the bot. WeChat writes mentions as `@Zacks` followed by
-a normal space or the four-per-em space `\u2005`; matching is case-insensitive.
+allowlist entry. Prefix and allowlist matching ignore case, so a group named
+`zacks视频测试` matches `WECHAT_BRIDGE_GROUP_PREFIXES=Zacks`. Ordinary group
+chatter is ignored. A group text is relayed only when it mentions the bot.
+WeChat writes mentions as `@Zacks` or full-width `＠Zacks`, followed by a
+normal space or the four-per-em space `\u2005`; matching is case-insensitive.
 
 WeChat videos cannot carry `@` mentions. A group video is held for
 `WECHAT_BRIDGE_GROUP_VIDEO_PAIR_WINDOW_SECONDS` and paired only with an

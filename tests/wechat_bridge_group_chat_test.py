@@ -5,20 +5,30 @@ from __future__ import annotations
 import ast
 import os
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
+
+from PIL import Image
 
 from wechat_bridge.ledger import BridgeLedger, event_payload
 from wechat_bridge.matching import (
     chat_is_allowlisted,
     chat_is_group,
     default_mention_names,
+    matches_group_prefix,
     mentions_bot,
 )
 from wechat_bridge.notifications import parse_wechat_notifications
-from wechat_bridge.reader import InboundReader, IncomingMessage
+from wechat_bridge.reader import (
+    AppiumChatSurface,
+    InboundReader,
+    IncomingMessage,
+    parse_chat_list_ocr_titles,
+)
 from wechat_bridge.runtime import BridgeRuntime
 from wechat_bridge.settings import BridgeSettings, load_settings
+from wechat_bridge.visual_chat import OcrBox
 
 BRIDGE_ROOT = Path(__file__).resolve().parents[1] / "wechat_bridge"
 
@@ -105,6 +115,21 @@ def test_exact_allowlist_and_zacks_prefix_matching():
     assert chat_is_group("Zacks网球交流", group_prefixes=("Zacks",), allowlisted_chats=("Tt",))
     assert chat_is_group("周末局(12)", group_prefixes=(), title="周末局(12)")
     assert not chat_is_group("Tt", group_prefixes=("Zacks",), allowlisted_chats=("Tt",))
+
+
+def test_group_prefix_allowlist_and_mentions_are_case_insensitive():
+    assert matches_group_prefix("zacks视频测试", ("Zacks",))
+    assert matches_group_prefix("ZACKS周末局(8)", ("Zacks",))
+    assert chat_is_allowlisted("zacks视频测试", ("Tt",), ("Zacks",))
+    assert chat_is_allowlisted("tt", ("Tt",), ("Zacks",))
+    assert chat_is_group("zacks视频测试", group_prefixes=("Zacks",), allowlisted_chats=("Tt",))
+    assert not chat_is_group("tt", group_prefixes=("Zacks",), allowlisted_chats=("Tt",))
+    names = ("Zacks",)
+    assert mentions_bot("@zacks 帮我剪一下", names)
+    assert mentions_bot("@ZACKS 帮我剪一下", names)
+    assert mentions_bot("＠zacks 帮我剪一下", names)
+    assert mentions_bot("@zacks\u2005帮我剪一下", names)
+    assert mentions_bot("＠ZACKS\u2005帮我剪一下", names)
 
 
 def test_mention_detection_is_case_insensitive_and_accepts_wechat_separator():
@@ -304,6 +329,101 @@ def test_notification_parser_matches_zacks_prefix_and_member_count():
         ("Zacks网球交流", "Alice", True, "@Zacks\u2005看视频"),
         ("Tt", "Tt", False, "私聊不用艾特"),
     ]
+
+
+def test_notification_parser_matches_lowercase_zacks_prefix():
+    dumpsys = """
+    NotificationRecord(pkg=com.tencent.mm
+      android.title=zacks视频测试
+      android.text=Alice: @zacks\u2005帮我剪一下
+      when=1710000000000
+    )
+    """
+    found = parse_wechat_notifications(
+        dumpsys,
+        allowlisted_chats=("Tt",),
+        self_display_names=("Zacks",),
+        group_prefixes=("Zacks",),
+    )
+    assert [(item.chat_name, item.sender, item.is_group, item.text) for item in found] == [
+        ("zacks视频测试", "Alice", True, "@zacks\u2005帮我剪一下"),
+    ]
+
+
+def _ocr_box(text: str, *, top: int, left: int = 180, height: int = 32) -> OcrBox:
+    return OcrBox(text=text, left=left, top=top, right=left + 220, bottom=top + height)
+
+
+def test_chat_list_ocr_titles_ignore_badges_timestamps_and_previews():
+    lines = [
+        _ocr_box("3", top=300, left=40),
+        _ocr_box("zacks视频测试", top=304),
+        _ocr_box("下午3:21", top=306, left=860),
+        _ocr_box("你: @zacks 帮我剪一下", top=346),
+        _ocr_box("其他群", top=430),
+        _ocr_box("今晚打球吗", top=472),
+        _ocr_box("[2条]", top=520, left=48),
+        _ocr_box("Zacks周末局 昨天", top=524),
+        _ocr_box("收到", top=566),
+    ]
+    assert parse_chat_list_ocr_titles(lines, ("Zacks",)) == ["zacks视频测试", "Zacks周末局"]
+
+
+def _blank_png(width: int = 1080, height: int = 2340) -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", (width, height), "white").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class _EmptyTreeDriver:
+    page_source = ""
+
+    def __init__(self, png: bytes):
+        self.png = png
+
+    def get_screenshot_as_png(self) -> bytes:
+        return self.png
+
+
+class _EmptyTreeOperator:
+    def __init__(self, png: bytes):
+        self.driver = _EmptyTreeDriver(png)
+
+    def is_at_main_page(self) -> bool:
+        return True
+
+    def return_to_chats(self) -> None:
+        return None
+
+
+def test_recent_chat_names_ocr_fallback_discovers_lowercase_zacks_group(monkeypatch):
+    png = _blank_png()
+    surface = AppiumChatSurface.__new__(AppiumChatSurface)
+    surface.operator = _EmptyTreeOperator(png)
+    surface.device_name = "phone"
+    tsv = "\n".join(
+        [
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext",
+            "5\t1\t1\t1\t1\t1\t20\t20\t40\t28\t90\t3",
+            "5\t1\t1\t1\t2\t1\t20\t24\t220\t32\t92\tzacks视频测试",
+            "5\t1\t1\t1\t3\t1\t680\t24\t90\t24\t88\t下午3:21",
+            "5\t1\t1\t1\t4\t1\t20\t66\t260\t28\t90\t你:帮我剪一下",
+            "5\t1\t2\t1\t1\t1\t20\t160\t120\t32\t91\t其他群",
+            "5\t1\t2\t1\t2\t1\t20\t202\t160\t28\t90\t今晚打球吗",
+        ]
+    )
+
+    def fake_ocr(image, **kwargs):
+        assert image == png
+        assert kwargs["crop_chat_viewport"] is False
+        assert kwargs["crop_bounds"] is not None
+        return tsv, kwargs["crop_bounds"], (1080, 2340)
+
+    monkeypatch.setattr("wechat_bridge.reader.ocr_image_tsv", fake_ocr)
+    names = surface._recent_chat_names(("Zacks",))
+    assert names == ["zacks视频测试"]
+    targets = surface._target_chats(("Tt",), ("Zacks",))
+    assert targets == ["Tt", "zacks视频测试"]
 
 
 def test_load_settings_reads_group_env(tmp_path, monkeypatch):
