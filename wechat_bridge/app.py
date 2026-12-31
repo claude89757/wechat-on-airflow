@@ -17,9 +17,15 @@ from wechat_bridge.http import ensure_loopback_no_proxy
 from wechat_bridge.quota import normalize_user_key
 from wechat_bridge.runtime import BridgeRuntime
 from wechat_bridge.settings import load_settings
+from wechat_bridge.worker_queue import (
+    WorkerQueueService,
+    worker_claim_ttl_seconds,
+    worker_dispatch_enabled,
+)
 
 LOGGER = logging.getLogger(__name__)
 RUNTIME: BridgeRuntime | None = None
+WORKER_QUEUE: WorkerQueueService | None = None
 
 
 def get_runtime() -> BridgeRuntime:
@@ -27,6 +33,14 @@ def get_runtime() -> BridgeRuntime:
     if RUNTIME is None:
         RUNTIME = BridgeRuntime()
     return RUNTIME
+
+
+def get_worker_queue() -> WorkerQueueService:
+    global WORKER_QUEUE
+    runtime = get_runtime()
+    if WORKER_QUEUE is None or WORKER_QUEUE.replies is not runtime.replies:
+        WORKER_QUEUE = WorkerQueueService.from_runtime(runtime)
+    return WORKER_QUEUE
 
 
 @asynccontextmanager
@@ -140,6 +154,131 @@ class TaskLeaseMintRequest(BaseModel):
         return cleaned or None
 
 
+class WorkerEnqueueRequest(BaseModel):
+    event_id: str = Field(min_length=1, max_length=256)
+    task_id: str = Field(min_length=1, max_length=256)
+    chat_name: str = Field(min_length=1)
+    sender: str | None = None
+    is_group: bool = False
+    message_type: str | None = None
+    event_type: str | None = None
+    text: str | None = None
+    paired_text: str | None = None
+    google_drive_file_id: str | None = None
+    google_drive_web_view_link: str | None = None
+    drive_filename: str | None = None
+    callback_path: str | None = None
+    callback_url: str | None = None
+    task_lease_expires_at: str | None = None
+    user_key: str | None = None
+
+    @field_validator("event_id", "task_id", "chat_name")
+    @classmethod
+    def non_blank_enqueue_required(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("value must not be blank")
+        return value.strip()
+
+    @field_validator(
+        "sender",
+        "message_type",
+        "event_type",
+        "text",
+        "paired_text",
+        "google_drive_file_id",
+        "google_drive_web_view_link",
+        "drive_filename",
+        "callback_path",
+        "callback_url",
+        "task_lease_expires_at",
+        "user_key",
+    )
+    @classmethod
+    def optional_enqueue_strip(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class WorkerClaimRequest(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=128)
+    task_id: str | None = Field(default=None, max_length=256)
+
+    @field_validator("worker_id")
+    @classmethod
+    def non_blank_worker_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("value must not be blank")
+        return value.strip()
+
+    @field_validator("task_id")
+    @classmethod
+    def optional_claim_task_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class WorkerHeartbeatRequest(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=128)
+    task_id: str = Field(min_length=1, max_length=256)
+
+    @field_validator("worker_id", "task_id")
+    @classmethod
+    def non_blank_heartbeat_fields(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("value must not be blank")
+        return value.strip()
+
+
+class WorkerResultRequest(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=128)
+    task_id: str = Field(min_length=1, max_length=256)
+    event_id: str | None = Field(default=None, max_length=256)
+    receiver: str | None = None
+    messages: list[str] | None = None
+    file_id: str | None = None
+    caption: str | None = None
+    filename: str | None = None
+    idempotency_key: str | None = Field(default=None, max_length=256)
+    failed: bool = False
+    error: str | None = None
+
+    @field_validator("worker_id", "task_id")
+    @classmethod
+    def non_blank_result_fields(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("value must not be blank")
+        return value.strip()
+
+    @field_validator(
+        "event_id",
+        "receiver",
+        "file_id",
+        "caption",
+        "filename",
+        "idempotency_key",
+        "error",
+    )
+    @classmethod
+    def optional_result_strip(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("messages")
+    @classmethod
+    def optional_result_messages(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if any(not isinstance(message, str) or not message.strip() for message in value):
+            raise ValueError("messages must contain only non-empty strings")
+        return value
+
+
 class QuotaUpdateRequest(BaseModel):
     user: str = Field(min_length=1)
     action: str = Field(min_length=1)
@@ -194,6 +333,9 @@ def healthz():
         "public_base_url_configured": bool(settings.public_base_url),
         "task_lease_ttl_seconds": settings.task_lease_ttl_seconds,
         "task_max_turns": settings.task_max_turns,
+        "worker_dispatch_enabled": worker_dispatch_enabled(),
+        "worker_claim_ttl_seconds": worker_claim_ttl_seconds(),
+        "worker_queue": get_worker_queue().store.ready(),
     }
 
 
@@ -300,6 +442,86 @@ def get_quota(
         "remaining_total": snapshot.remaining_total,
         "paid_unlock_available": get_runtime().quota.paid_unlock.available(),
     }
+
+
+def _require_worker_dispatch() -> JSONResponse | None:
+    if worker_dispatch_enabled():
+        return None
+    return _json_error(503, "worker_dispatch_disabled", "worker dispatch is disabled")
+
+
+@app.post("/v1/wechat/worker/enqueue")
+def worker_enqueue(
+    request: WorkerEnqueueRequest,
+    authorization: str | None = Header(default=None),
+):
+    if not _authorized(authorization):
+        return _json_error(401, "unauthorized", "reply token is missing or invalid")
+    disabled = _require_worker_dispatch()
+    if disabled is not None:
+        return disabled
+    status, payload = get_worker_queue().enqueue(request.model_dump())
+    return JSONResponse(status_code=status, content=payload)
+
+
+@app.post("/v1/wechat/worker/claim")
+def worker_claim(
+    request: WorkerClaimRequest,
+    authorization: str | None = Header(default=None),
+):
+    if not _authorized(authorization):
+        return _json_error(401, "unauthorized", "reply token is missing or invalid")
+    disabled = _require_worker_dispatch()
+    if disabled is not None:
+        return disabled
+    status, payload = get_worker_queue().claim(
+        worker_id=request.worker_id,
+        task_id=request.task_id,
+    )
+    return JSONResponse(status_code=status, content=payload)
+
+
+@app.post("/v1/wechat/worker/heartbeat")
+def worker_heartbeat(
+    request: WorkerHeartbeatRequest,
+    authorization: str | None = Header(default=None),
+):
+    if not _authorized(authorization):
+        return _json_error(401, "unauthorized", "reply token is missing or invalid")
+    disabled = _require_worker_dispatch()
+    if disabled is not None:
+        return disabled
+    status, payload = get_worker_queue().heartbeat(
+        worker_id=request.worker_id,
+        task_id=request.task_id,
+    )
+    return JSONResponse(status_code=status, content=payload)
+
+
+@app.post("/v1/wechat/worker/result")
+def worker_result(
+    request: WorkerResultRequest,
+    authorization: str | None = Header(default=None),
+):
+    if not _authorized(authorization):
+        return _json_error(401, "unauthorized", "reply token is missing or invalid")
+    disabled = _require_worker_dispatch()
+    if disabled is not None:
+        return disabled
+    status, payload = get_worker_queue().submit_result(
+        worker_id=request.worker_id,
+        task_id=request.task_id,
+        event_id=request.event_id,
+        receiver=request.receiver,
+        messages=request.messages,
+        file_id=request.file_id,
+        caption=request.caption,
+        filename=request.filename,
+        idempotency_key=request.idempotency_key,
+        failed=request.failed,
+        error=request.error,
+    )
+    return JSONResponse(status_code=status, content=payload)
 
 
 @app.post("/v1/wechat/quota")
