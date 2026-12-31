@@ -15,7 +15,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from wechat_bridge.adb import AdbError, adb_ok
-from wechat_bridge.ledger import BridgeLedger, build_event_id, utc_now, video_export_retry_at
+from wechat_bridge.ledger import (
+    BridgeLedger,
+    build_event_id,
+    parse_received_at,
+    utc_now,
+    video_export_retry_at,
+)
 from wechat_bridge.matching import (
     canonical_chat_name,
     chat_is_allowlisted,
@@ -225,6 +231,9 @@ class AppiumChatSurface:
         self._notified_chats: set[str] = set()
         self._verified_chat_png = b""
         self._open_via = "search"
+        self._chat_list_dirty = True
+        self._chat_list_scanned = False
+        self._chat_list_readable = False
 
     def collect(
         self,
@@ -272,9 +281,13 @@ class AppiumChatSurface:
         if self._should_skip_backed_off_chat(chat_name, allowlisted_chats):
             LOGGER.info("skipping backed-off chat=%s reason=open_failure_backoff", chat_name)
             return []
+        self._ensure_fresh_chat_list()
         should_open, skip_reason = self._chat_open_decision(chat_name)
         if not should_open:
-            LOGGER.info("skipping unchanged chat=%s reason=%s", chat_name, skip_reason)
+            if skip_reason == "chat_list_unchanged":
+                LOGGER.info("skipping unchanged chat=%s reason=chat_list_unchanged", chat_name)
+            else:
+                LOGGER.info("skipping chat=%s reason=%s", chat_name, skip_reason)
             return []
         started = time.monotonic()
         open_ms = 0
@@ -346,6 +359,8 @@ class AppiumChatSurface:
             self.operator.return_to_chats()
         except Exception:
             LOGGER.info("return to chat list skipped")
+        self._ensure_scan_state()
+        self._chat_list_dirty = True
 
     def note_tick_notifications(self, chat_names: Sequence[str]) -> None:
         self._ensure_scan_state()
@@ -365,6 +380,7 @@ class AppiumChatSurface:
                 return True
         except Exception:
             LOGGER.info("target chat open probe skipped chat=%s", chat_name)
+        self._ensure_fresh_chat_list()
         row = self._visible_chat_row(chat_name)
         if row is not None:
             if self._open_chat_by_row_tap(chat_name, row):
@@ -507,11 +523,8 @@ class AppiumChatSurface:
         return targets
 
     def _recent_chat_names(self, group_prefixes: tuple[str, ...] = ()) -> list[str]:
-        try:
-            if not self.operator.is_at_main_page():
-                self.operator.return_to_chats()
-        except Exception:
-            LOGGER.info("chat list main-page probe skipped")
+        self._ensure_wechat_foreground()
+        self._return_to_chats()
         # WeChat 8.0.80 often returns an empty or very slow accessibility tree.
         return self._ocr_recent_group_chat_names(group_prefixes)
 
@@ -526,11 +539,20 @@ class AppiumChatSurface:
             LOGGER.info("chat-list OCR discovered prefix groups count=%s", len(names))
         return names
 
+    def _ensure_fresh_chat_list(self) -> None:
+        self._ensure_scan_state()
+        if self._chat_list_scanned and not self._chat_list_dirty:
+            return
+        self._ensure_wechat_foreground()
+        self._return_to_chats()
+        self._scan_chat_list()
+
     def _scan_chat_list(self) -> list[ChatListRow]:
         self._ensure_scan_state()
         started = time.monotonic()
         png = self._screenshot_png()
         rows: list[ChatListRow] = []
+        readable = False
         if png:
             size = png_image_size(png)
             if size is not None:
@@ -547,10 +569,16 @@ class AppiumChatSurface:
                     else []
                 )
                 rows = parse_chat_list_rows(lines, png=png, screen_size=(width, height))
+                readable = bool(rows)
         self._chat_list_rows = rows
+        self._chat_list_scanned = True
+        self._chat_list_readable = readable
+        self._chat_list_dirty = False
         LOGGER.info(
-            "chat_list_scan_ms duration_ms=%s",
+            "chat_list_scan_ms duration_ms=%s readable=%s rows=%s",
             int((time.monotonic() - started) * 1000),
+            readable,
+            len(rows),
         )
         return rows
 
@@ -820,6 +848,12 @@ class AppiumChatSurface:
             self._open_via = "search"
         if not hasattr(self, "full_scan_interval_seconds"):
             self.full_scan_interval_seconds = DEFAULT_FULL_SCAN_INTERVAL_SECONDS
+        if not hasattr(self, "_chat_list_dirty"):
+            self._chat_list_dirty = True
+        if not hasattr(self, "_chat_list_scanned"):
+            self._chat_list_scanned = False
+        if not hasattr(self, "_chat_list_readable"):
+            self._chat_list_readable = False
 
     def _visible_chat_row(self, chat_name: str) -> ChatListRow | None:
         self._ensure_scan_state()
@@ -847,9 +881,10 @@ class AppiumChatSurface:
         key = self._chat_key(chat_name)
         notified = key in self._notified_chats
         pending = self._chat_has_pending_video(chat_name)
+        if self._chat_list_scanned and not self._chat_list_readable:
+            return True, "chat_list_unreadable"
         row = self._visible_chat_row(chat_name)
-        previous_digest = self._preview_digests.get(key)
-        last_scanned = self._last_scanned_at.get(key)
+        previous_digest, last_scanned = self._load_chat_scan_state(chat_name)
         clock = getattr(self, "clock", None)
         now = clock() if callable(clock) else datetime.now(UTC)
         return chat_should_open(
@@ -862,14 +897,33 @@ class AppiumChatSurface:
             has_pending_video=pending,
         )
 
+    def _load_chat_scan_state(self, chat_name: str) -> tuple[str | None, datetime | None]:
+        self._ensure_scan_state()
+        key = self._chat_key(chat_name)
+        ledger = getattr(self, "ledger", None)
+        getter = getattr(ledger, "get_chat_list_scan_state", None)
+        if callable(getter):
+            stored = getter(chat_name)
+            if stored:
+                digest = str(stored.get("preview_digest") or "") or None
+                scanned = parse_received_at(str(stored.get("last_scanned_at") or ""))
+                return digest, scanned
+        return self._preview_digests.get(key), self._last_scanned_at.get(key)
+
     def _remember_chat_scan(self, chat_name: str) -> None:
         self._ensure_scan_state()
         key = self._chat_key(chat_name)
         row = self._visible_chat_row(chat_name)
-        if row is not None:
-            self._preview_digests[key] = row.preview_digest
+        previous_digest, _last_scanned = self._load_chat_scan_state(chat_name)
+        digest = row.preview_digest if row is not None else (previous_digest or "")
         clock = getattr(self, "clock", None)
-        self._last_scanned_at[key] = clock() if callable(clock) else datetime.now(UTC)
+        scanned_at = clock() if callable(clock) else datetime.now(UTC)
+        self._preview_digests[key] = digest
+        self._last_scanned_at[key] = scanned_at
+        ledger = getattr(self, "ledger", None)
+        recorder = getattr(ledger, "record_chat_list_scan", None)
+        if callable(recorder):
+            recorder(chat_name, preview_digest=digest, last_scanned_at=scanned_at)
 
 
 def parse_recent_chat_names(source: str) -> list[str]:

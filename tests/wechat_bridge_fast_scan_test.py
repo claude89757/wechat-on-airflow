@@ -242,6 +242,9 @@ def _surface(png: bytes) -> AppiumChatSurface:
     surface.clock = lambda: datetime(2026, 12, 31, 7, 0, tzinfo=UTC)
     surface.full_scan_interval_seconds = 300
     surface._ensure_scan_state()
+    surface._chat_list_scanned = True
+    surface._chat_list_readable = True
+    surface._chat_list_dirty = False
     return surface
 
 
@@ -552,3 +555,122 @@ def test_ocr_uses_lstm_oem(tmp_path):
     command = captured["command"]
     assert isinstance(command, list)
     assert command[command.index("--oem") + 1] == "1"
+
+
+def _unchanged_row() -> ChatListRow:
+    return ChatListRow(
+        chat_name="Tt",
+        left=0,
+        top=300,
+        right=1080,
+        bottom=480,
+        has_unread=False,
+        preview_digest="same",
+        preview_text="hello",
+    )
+
+
+def _install_list_scan(surface: AppiumChatSurface, rows: list[ChatListRow]) -> None:
+    def fake_scan() -> list[ChatListRow]:
+        surface._ensure_scan_state()
+        surface._chat_list_rows = list(rows)
+        surface._chat_list_scanned = True
+        surface._chat_list_readable = bool(rows)
+        surface._chat_list_dirty = False
+        return list(rows)
+
+    surface._scan_chat_list = fake_scan  # type: ignore[method-assign]
+
+
+def test_second_sweep_skips_unchanged_chat_with_fresh_surface(tmp_path, caplog):
+    ledger = BridgeLedger(tmp_path / "ledger.sqlite3")
+    now = datetime(2026, 12, 31, 7, 0, tzinfo=UTC)
+    opened: list[str] = []
+
+    def run_sweep() -> AppiumChatSurface:
+        surface = _surface(_png_with_unread_dot(unread=False))
+        surface.ledger = ledger
+        surface.clock = lambda: now
+        surface._chat_list_scanned = False
+        surface._chat_list_dirty = True
+        _install_list_scan(surface, [_unchanged_row()])
+        surface.open_chat = lambda chat_name: opened.append(chat_name) or True  # type: ignore[method-assign]
+        surface._read_open_chat = lambda *args, **kwargs: []  # type: ignore[method-assign]
+        surface.collect_chat("Tt", ("Tt",), ("Zacks",), ())
+        return surface
+
+    run_sweep()
+    assert opened == ["Tt"]
+    stored = ledger.get_chat_list_scan_state("tt")
+    assert stored is not None
+    assert stored["preview_digest"] == "same"
+
+    opened.clear()
+    with caplog.at_level(logging.INFO, logger="wechat_bridge.reader"):
+        run_sweep()
+    assert opened == []
+    assert "skipping unchanged chat=Tt reason=chat_list_unchanged" in caplog.text
+
+
+def test_chat_list_scan_returns_to_chats_first():
+    surface = _surface(_png_with_unread_dot(unread=False))
+    surface._chat_list_scanned = False
+    surface._chat_list_dirty = True
+    surface._ensure_fresh_chat_list()
+    assert surface.operator.returned >= 1
+
+
+def test_unreadable_chat_list_does_not_skip_recently_scanned_chat(tmp_path):
+    ledger = BridgeLedger(tmp_path / "ledger.sqlite3")
+    now = datetime(2026, 12, 31, 7, 0, tzinfo=UTC)
+    ledger.record_chat_list_scan(
+        "Tt",
+        preview_digest="same",
+        last_scanned_at=now - timedelta(seconds=30),
+    )
+    surface = _surface(_png_with_unread_dot(unread=False))
+    surface.ledger = ledger
+    surface.clock = lambda: now
+    surface._chat_list_scanned = False
+    surface._chat_list_dirty = True
+    _install_list_scan(surface, [])
+    opened: list[str] = []
+    surface.open_chat = lambda chat_name: opened.append(chat_name) or True  # type: ignore[method-assign]
+    surface._read_open_chat = lambda *args, **kwargs: []  # type: ignore[method-assign]
+    surface.collect_chat("Tt", ("Tt",), ("Zacks",), ())
+    assert opened == ["Tt"]
+
+
+def test_open_chat_refreshes_stale_row_before_tap(monkeypatch):
+    png = _png_with_unread_dot(unread=False)
+    surface = _surface(png)
+    stale = ChatListRow(
+        chat_name="Tt",
+        left=0,
+        top=300,
+        right=1080,
+        bottom=480,
+        has_unread=False,
+        preview_digest="same",
+    )
+    fresh = ChatListRow(
+        chat_name="Tt",
+        left=0,
+        top=520,
+        right=1080,
+        bottom=700,
+        has_unread=False,
+        preview_digest="same",
+    )
+    surface._chat_list_rows = [stale]
+    surface._chat_list_dirty = True
+    surface._chat_list_scanned = True
+    _install_list_scan(surface, [fresh])
+    monkeypatch.setattr("wechat_bridge.reader.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        "wechat_bridge.reader.verify_chat_header",
+        lambda png_bytes, chat_name, header_text=None, runner=None: (True, chat_name),
+    )
+    assert surface.open_chat("Tt") is True
+    assert surface.operator.driver.taps == [fresh.tap_point(SCREEN[0])]
+    assert stale.tap_point(SCREEN[0]) not in surface.operator.driver.taps

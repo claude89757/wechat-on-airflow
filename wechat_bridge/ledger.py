@@ -377,6 +377,12 @@ class BridgeLedger:
                     last_error TEXT,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS chat_list_scan_state (
+                    chat_name TEXT PRIMARY KEY,
+                    preview_digest TEXT NOT NULL DEFAULT '',
+                    last_scanned_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             self._ensure_inbound_columns(database)
@@ -609,6 +615,44 @@ class BridgeLedger:
             )
             superseded.append(str(row["event_id"]))
         return superseded
+
+    def get_chat_list_scan_state(self, chat_name: str) -> dict[str, Any] | None:
+        key = _chat_open_key(chat_name)
+        if not key:
+            return None
+        with self.connection() as database:
+            row = database.execute(
+                "SELECT * FROM chat_list_scan_state WHERE chat_name=?",
+                (key,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_chat_list_scan(
+        self,
+        chat_name: str,
+        *,
+        preview_digest: str,
+        last_scanned_at: datetime | None = None,
+    ) -> None:
+        key = _chat_open_key(chat_name)
+        if not key:
+            return
+        stamp = (last_scanned_at or datetime.now(UTC)).astimezone(UTC)
+        scanned = stamp.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        updated = utc_now()
+        with self.connection() as database:
+            database.execute(
+                """
+                INSERT INTO chat_list_scan_state(
+                    chat_name, preview_digest, last_scanned_at, updated_at
+                ) VALUES (?,?,?,?)
+                ON CONFLICT(chat_name) DO UPDATE SET
+                    preview_digest=excluded.preview_digest,
+                    last_scanned_at=excluded.last_scanned_at,
+                    updated_at=excluded.updated_at
+                """,
+                (key, preview_digest, scanned, updated),
+            )
 
     def chat_has_pending_video(self, chat_name: str) -> bool:
         key = canonical_chat_name(chat_name).casefold()
