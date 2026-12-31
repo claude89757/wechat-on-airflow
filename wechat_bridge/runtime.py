@@ -27,7 +27,12 @@ from wechat_bridge.outbound import (
     brief_reply,
 )
 from wechat_bridge.quota import QuotaService
-from wechat_bridge.reader import AppiumChatSurface, InboundReader, merge_notified_target_chats
+from wechat_bridge.reader import (
+    AppiumChatSurface,
+    InboundReader,
+    merge_notified_target_chats,
+    visual_messages_without_notification_duplicates,
+)
 from wechat_bridge.replies import ReplyService
 from wechat_bridge.sender_client import SenderClient
 from wechat_bridge.settings import BridgeSettings, load_settings
@@ -236,7 +241,14 @@ class BridgeRuntime:
                         self.settings.self_display_names,
                         self.settings.group_prefixes,
                     )
-                    messages = [*messages, *ui_messages]
+                    # Prefer dumpsys when both surfaces see the same bubble.
+                    messages = [
+                        *messages,
+                        *visual_messages_without_notification_duplicates(
+                            messages,
+                            ui_messages,
+                        ),
+                    ]
         finally:
             self._release_phone_lock(lock)
         self.reader.persist_messages(messages)
@@ -256,6 +268,13 @@ class BridgeRuntime:
                             self.settings.allowlisted_chats,
                             self.settings.self_display_names,
                             self.settings.group_prefixes,
+                        )
+                        # Notifications already persisted above; keep only OCR
+                        # rows that are not the same chat/sender/type/text.
+                        ui_messages = visual_messages_without_notification_duplicates(
+                            messages,
+                            ui_messages,
+                            chat_name=chat_name,
                         )
                         self.reader.persist_messages(ui_messages)
                         self.reader.pair_group_videos()

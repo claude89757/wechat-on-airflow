@@ -2098,6 +2098,39 @@ def _merge_messages(
     return merged
 
 
+def visual_messages_without_notification_duplicates(
+    notifications: Sequence[IncomingMessage],
+    visual_messages: Sequence[IncomingMessage],
+    *,
+    chat_name: str | None = None,
+) -> list[IncomingMessage]:
+    """Drop OCR/UI rows already covered by dumpsys notifications in this tick.
+
+    `#417` persists notifications before per-chat OCR. Without this filter the
+    same inbound video/text gets two event_ids (`notification:…` then `ocr:…`),
+    burning free quota and double-acking the user.
+    """
+    note_rows = list(notifications)
+    visual_rows = list(visual_messages)
+    if chat_name is not None:
+        key = canonical_chat_name(chat_name).casefold()
+        note_rows = [
+            item
+            for item in note_rows
+            if canonical_chat_name(item.chat_name).casefold() == key
+        ]
+        visual_rows = [
+            item
+            for item in visual_rows
+            if canonical_chat_name(item.chat_name).casefold() == key
+        ]
+    return [
+        item
+        for item in _merge_messages(note_rows, visual_rows)
+        if _is_visual_message(item)
+    ]
+
+
 def _parse_timestamp(value: str) -> datetime | None:
     raw = value.strip()
     if not raw:

@@ -473,6 +473,62 @@ def test_per_chat_device_lock_is_released_between_chats(tmp_path):
     assert acquires["n"] > 1
 
 
+def test_sweep_phone_dedupes_notification_and_ocr_same_video(tmp_path, monkeypatch):
+    """#417 split persist: dumpsys then OCR must not double-admit one video."""
+    runtime, sender = _runtime(tmp_path, free_video_limit=1)
+    notification = IncomingMessage(
+        chat_name="Tt",
+        sender="Tt",
+        message_type="video",
+        text="[视频]",
+        received_at="1710000000000",
+        fingerprint="notification:Tt:Tt:[视频]:1710000000000",
+    )
+    ocr = IncomingMessage(
+        chat_name="Tt",
+        sender="Tt",
+        message_type="video",
+        text="[视频]",
+        received_at="1710000000001",
+        fingerprint="ocr:Tt:120,800,420,1100:[视频]",
+        left=120,
+        top=800,
+        right=420,
+        bottom=1100,
+        duration_seconds=12,
+    )
+    surface = PerChatSurface({"Tt": [ocr]})
+    runtime.reader.chat_surface_factory = lambda: surface
+    runtime.reader.notification_surface = FakeSurface([notification])
+    monkeypatch.setattr(runtime, "_export_pending_for_chat", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime.reader, "export_pending", lambda *_args, **_kwargs: None)
+    runtime._sweep_phone()
+
+    with runtime.ledger.connection() as database:
+        rows = database.execute(
+            """
+            SELECT fingerprint, delivery_status FROM inbound_events
+            WHERE chat_name=? AND message_type='video'
+            ORDER BY created_at
+            """,
+            ("Tt",),
+        ).fetchall()
+    videos = [dict(row) for row in rows]
+    assert len(videos) == 1
+    assert str(videos[0].get("fingerprint") or "").startswith("notification:")
+    assert videos[0]["delivery_status"] == "pending_export"
+    snapshot = runtime.quota.inspect("private:tt")
+    assert snapshot.free_used_count == 1
+    assert snapshot.remaining_free == 0
+    ack_texts = [
+        " ".join(call.get("messages") or [])
+        for call in sender.calls
+        if call.get("messages")
+    ]
+    assert any("收到视频" in text for text in ack_texts)
+    assert not any("免费视频分析已经用过" in text for text in ack_texts)
+
+
 def test_startup_recovery_clears_reserved_lease_so_retry_succeeds(tmp_path):
     runtime, _sender = _runtime(tmp_path)
     ledger = runtime.ledger

@@ -8,7 +8,11 @@ import subprocess
 import pytest
 from PIL import Image, ImageDraw
 
-from wechat_bridge.reader import IncomingMessage, _merge_messages
+from wechat_bridge.reader import (
+    IncomingMessage,
+    _merge_messages,
+    visual_messages_without_notification_duplicates,
+)
 from wechat_bridge.visual_chat import (
     WHITE_BUBBLE_FALLBACK_MAX,
     detect_left_white_text_bubbles,
@@ -219,3 +223,13 @@ def test_merge_messages_keeps_identical_visual_bubbles_and_dedupes_notification(
     )
     merged_cross = _merge_messages([notification], [first])
     assert merged_cross == [notification]
+
+    kept = visual_messages_without_notification_duplicates([notification], [first])
+    assert kept == []
+    unique_ocr = _visual_message(text="另一条", top=1200)
+    kept_unique = visual_messages_without_notification_duplicates(
+        [notification],
+        [first, unique_ocr],
+        chat_name="Tt",
+    )
+    assert kept_unique == [unique_ocr]
