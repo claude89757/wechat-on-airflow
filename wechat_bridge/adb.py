@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 LOGGER = logging.getLogger(__name__)
+_SAFE_MEDIA_FILENAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class AdbError(RuntimeError):
@@ -41,6 +45,25 @@ def adb_ok(device_name: str, *arguments: str, timeout: int = 12) -> str:
     return result.stdout
 
 
+def touch_remote(device_name: str, remote_path: str, *, timeout: int = 12) -> bool:
+    try:
+        result = run_adb(
+            device_name,
+            "shell",
+            "touch",
+            remote_path,
+            timeout=timeout,
+            text=True,
+        )
+    except AdbError:
+        LOGGER.info("remote media touch skipped")
+        return False
+    if result.returncode != 0:
+        LOGGER.info("remote media touch returned code=%s", result.returncode)
+        return False
+    return True
+
+
 def push(device_name: str, local_path: Path, remote_path: str, *, timeout: int = 60) -> str:
     result = run_adb(
         device_name,
@@ -54,6 +77,7 @@ def push(device_name: str, local_path: Path, remote_path: str, *, timeout: int =
         stderr = result.stderr.strip() if isinstance(result.stderr, str) else ""
         raise AdbError(stderr or f"failed to push {remote_path}")
     LOGGER.info("pushed WeChat media bytes=%s", local_path.stat().st_size)
+    touch_remote(device_name, remote_path)
     return remote_path
 
 
@@ -76,6 +100,13 @@ def remove_remote(device_name: str, remote_path: str, *, timeout: int = 12) -> N
         raise AdbError(stderr or f"failed to remove {remote_path}")
 
 
+def _canonical_media_path(remote_path: str) -> str:
+    stripped = remote_path.removeprefix("file://")
+    if stripped.startswith("/sdcard/"):
+        return "/storage/emulated/0/" + stripped[len("/sdcard/") :]
+    return stripped
+
+
 def media_scan(device_name: str, remote_path: str, *, timeout: int = 12) -> None:
     uri = remote_path if remote_path.startswith("file://") else f"file://{remote_path}"
     adb_ok(
@@ -93,10 +124,13 @@ def media_scan(device_name: str, remote_path: str, *, timeout: int = 12) -> None
 
 
 def _media_store_scan_file(device_name: str, remote_path: str, *, timeout: int) -> None:
-    args = [remote_path]
-    if not remote_path.startswith("file://"):
-        args.append(f"file://{remote_path}")
-    for arg in args:
+    canonical = _canonical_media_path(remote_path)
+    raw_path = remote_path.removeprefix("file://")
+    candidates: list[str] = []
+    for item in (canonical, raw_path, f"file://{canonical}", f"file://{raw_path}"):
+        if item and item not in candidates:
+            candidates.append(item)
+    for arg in candidates:
         try:
             result = run_adb(
                 device_name,
@@ -115,10 +149,55 @@ def _media_store_scan_file(device_name: str, remote_path: str, *, timeout: int) 
         except AdbError:
             LOGGER.info("mediastore scan_file skipped")
             continue
-        if result.returncode == 0:
+        stdout = result.stdout if isinstance(result.stdout, str) else ""
+        if result.returncode == 0 and "value=null" not in stdout.lower():
             LOGGER.info("mediastore scan_file accepted")
             return
     LOGGER.info("mediastore scan_file unavailable")
+
+
+def wait_for_mediastore_video(
+    device_name: str,
+    remote_path: str,
+    *,
+    timeout_seconds: float = 6.0,
+    poll_interval: float = 0.5,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> bool:
+    filename = Path(remote_path.removeprefix("file://")).name
+    if not _SAFE_MEDIA_FILENAME.fullmatch(filename):
+        return False
+    deadline = time.monotonic() + max(timeout_seconds, 0.0)
+    while True:
+        try:
+            result = run_adb(
+                device_name,
+                "shell",
+                "content",
+                "query",
+                "--uri",
+                "content://media/external/video/media",
+                "--projection",
+                "_id:duration:date_modified",
+                "--where",
+                f"_display_name='{filename}'",
+                timeout=8,
+                text=True,
+            )
+        except AdbError:
+            LOGGER.info("mediastore video query skipped")
+            return False
+        stdout = result.stdout if isinstance(result.stdout, str) else ""
+        if result.returncode != 0:
+            LOGGER.info("mediastore video query unavailable code=%s", result.returncode)
+            return False
+        if "Row:" in stdout:
+            LOGGER.info("mediastore video indexed name=%s", filename)
+            return True
+        if time.monotonic() >= deadline:
+            LOGGER.info("mediastore video index wait timed out name=%s", filename)
+            return False
+        sleeper(poll_interval)
 
 
 def pull(device_name: str, remote_path: str, local_path: Path, *, timeout: int = 60) -> Path:
@@ -180,7 +259,7 @@ def list_remote_files_with_mtime(
         "-type",
         "f",
         "-printf",
-        "%T@ %p\\n",
+        "%T@ %p\n",
         timeout=timeout,
         text=True,
     )

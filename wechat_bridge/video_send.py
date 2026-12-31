@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import re
 import subprocess
 import time
@@ -15,8 +16,18 @@ from typing import Any, Protocol
 
 from PIL import Image
 
-from wechat_bridge.adb import AdbError, media_scan, mkdir_p, push, remove_remote
+from wechat_bridge.adb import (
+    AdbError,
+    media_scan,
+    mkdir_p,
+    push,
+    remove_remote,
+    wait_for_mediastore_video,
+)
 from wechat_bridge.visual_chat import (
+    VISUAL_OCR_OEM,
+    VISUAL_OCR_OMP_THREAD_LIMIT,
+    VISUAL_OCR_TIMEOUT_SECONDS,
     compact_ocr_text,
     find_ocr_label_from_tsv,
     is_duration_badge,
@@ -41,13 +52,15 @@ POST_SCAN_SETTLE_SECONDS = 1.5
 POST_SEND_SETTLE_SECONDS = 5.0
 GALLERY_GRID_MARGIN = 5
 GALLERY_GRID_COLUMNS = 4
+GALLERY_SCAN_MAX_ROWS = 2
 GALLERY_TILE1_CHECKBOX_GREEN_MIN = 200
 GALLERY_OTHER_CHECKBOX_GREEN_MAX = 50
 SEND_BUTTON_GREEN_MIN = 1000
 DURATION_MATCH_TOLERANCE_SECONDS = 1
 _BOUNDS_PATTERN = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 _SEND_COUNT_PATTERN = re.compile(r"^(?:发送|完成)(?:[\(（]\d+[\)）])?$")
-_DURATION_SECONDS_PATTERN = re.compile(r"^(\d{1,2}):(\d{2})$")
+_DURATION_SECONDS_PATTERN = re.compile(r"^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})$")
+_EMBEDDED_DURATION_PATTERN = re.compile(r"(?<!\d)(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?!\d)")
 
 
 class VideoSendError(RuntimeError):
@@ -164,25 +177,64 @@ class AppiumVideoSurface:
             return False
         checkbox_x, checkbox_y, center_x, center_y, source = target
         LOGGER.info("gallery video selected source=%s", source)
-        tile = _row1_col1_tile(width, height, self._last_header_bottom)
-        if self.expected_duration_seconds is not None and tile is not None:
-            observed = self._ocr_tile1_duration_seconds(png, tile)
-            if not _duration_matches(observed, self.expected_duration_seconds):
+        selected_tile = _row1_col1_tile(width, height, self._last_header_bottom)
+        if self.expected_duration_seconds is not None and selected_tile is not None:
+            observed = self._ocr_tile1_duration_seconds(png, selected_tile)
+            if _duration_matches(observed, self.expected_duration_seconds):
+                LOGGER.info(
+                    "gallery video duration matched source=%s expected=%s observed=%s",
+                    source,
+                    self.expected_duration_seconds,
+                    observed,
+                )
+            else:
                 LOGGER.info(
                     "gallery tile 1 duration mismatch expected=%s observed=%s",
                     self.expected_duration_seconds,
                     observed,
                 )
-                self._back_out(driver)
-                raise VideoSendError("gallery_video_mismatch", retryable=True)
+                matched_candidate: tuple[str, dict[str, int], int] | None = None
+                for cand_source, cand_tile in _gallery_candidate_tiles(
+                    width,
+                    height,
+                    self._last_header_bottom,
+                    max_rows=GALLERY_SCAN_MAX_ROWS,
+                ):
+                    if cand_source == "row1-col1":
+                        continue
+                    cand_observed = self._ocr_tile_duration_seconds(png, cand_tile)
+                    if cand_observed is not None and _duration_matches(
+                        cand_observed,
+                        self.expected_duration_seconds,
+                    ):
+                        matched_candidate = (cand_source, cand_tile, cand_observed)
+                        break
+                if matched_candidate is None:
+                    self._back_out(driver)
+                    raise VideoSendError("gallery_video_mismatch", retryable=True)
+                cand_source, selected_tile, cand_observed = matched_candidate
+                checkbox_x, checkbox_y, center_x, center_y, source = _tile_taps(
+                    selected_tile,
+                    source=cand_source,
+                )
+                LOGGER.info(
+                    "gallery video duration matched source=%s expected=%s observed=%s",
+                    source,
+                    self.expected_duration_seconds,
+                    cand_observed,
+                )
         try:
             driver.tap([(checkbox_x, checkbox_y)])
         except Exception:
             LOGGER.info("gallery checkbox tap skipped")
         time.sleep(0.4)
         checked_png = self._screenshot_png(driver)
-        if tile is not None and not self._tile1_checkbox_verified(checked_png, width, tile):
-            LOGGER.info("gallery tile 1 checkbox green verification failed")
+        if selected_tile is not None and not self._tile1_checkbox_verified(
+            checked_png,
+            width,
+            selected_tile,
+        ):
+            LOGGER.info("gallery tile checkbox green verification failed source=%s", source)
             return False
         if self._find_send_label(driver, png=checked_png):
             return True
@@ -284,6 +336,9 @@ class AppiumVideoSurface:
         return tsv, ocr_bounds, ocr_boxes
 
     def _ocr_tile1_duration_seconds(self, png: bytes, tile: dict[str, int]) -> int | None:
+        return self._ocr_tile_duration_seconds(png, tile)
+
+    def _ocr_tile_duration_seconds(self, png: bytes, tile: dict[str, int]) -> int | None:
         crop = _tile1_duration_crop(tile)
         tsv, bounds = self._ocr_png(png, crop_bounds=crop)
         boxes = parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1]) if tsv else []
@@ -291,21 +346,31 @@ class AppiumVideoSurface:
             parsed = parse_duration_seconds(str(box.text))
             if parsed is not None:
                 return parsed
-        return None
+        for box in boxes:
+            parsed = extract_duration_seconds(str(box.text))
+            if parsed is not None:
+                return parsed
+        image = _load_rgb_image(png)
+        if image is None:
+            return None
+        return _ocr_tile_duration_badge_fallback(image, tile)
 
     def _tile1_checkbox_verified(self, png: bytes, width: int, tile: dict[str, int]) -> bool:
         image = _load_rgb_image(png)
         if image is None:
             return True
         tile_size = max(tile["right"] - tile["left"], 1)
-        tile1_green = _count_wechat_green(image, _checkbox_box(tile))
-        if tile1_green <= GALLERY_TILE1_CHECKBOX_GREEN_MIN:
+        tile_green = _count_wechat_green(image, _checkbox_box(tile))
+        if tile_green <= GALLERY_TILE1_CHECKBOX_GREEN_MIN:
             return False
-        for column in range(1, GALLERY_GRID_COLUMNS):
+        for column in range(GALLERY_GRID_COLUMNS):
+            other_left = GALLERY_GRID_MARGIN + column * tile_size
+            if abs(other_left - tile["left"]) < tile_size // 2:
+                continue
             other = {
-                "left": tile["left"] + column * tile_size,
+                "left": other_left,
                 "top": tile["top"],
-                "right": tile["right"] + column * tile_size,
+                "right": other_left + tile_size,
                 "bottom": tile["bottom"],
             }
             if other["right"] > width:
@@ -716,12 +781,49 @@ def _row1_col1_tile(
     }
 
 
+def _gallery_candidate_tiles(
+    width: int,
+    height: int,
+    header_bottom: int | None,
+    *,
+    max_rows: int = GALLERY_SCAN_MAX_ROWS,
+) -> list[tuple[str, dict[str, int]]]:
+    anchor = _row1_col1_tile(width, height, header_bottom)
+    if anchor is None:
+        return []
+    tile_size = max(anchor["right"] - anchor["left"], 1)
+    max_bottom = int(height * 0.88)
+    tiles: list[tuple[str, dict[str, int]]] = []
+    for row in range(max(max_rows, 1)):
+        top = anchor["top"] + row * tile_size
+        bottom = min(height - 1, top + tile_size)
+        if bottom >= max_bottom:
+            break
+        for col in range(GALLERY_GRID_COLUMNS):
+            left = anchor["left"] + col * tile_size
+            right = left + tile_size
+            if right > width:
+                break
+            tiles.append(
+                (
+                    f"row{row + 1}-col{col + 1}",
+                    {
+                        "left": left,
+                        "top": top,
+                        "right": right,
+                        "bottom": bottom,
+                    },
+                )
+            )
+    return tiles
+
+
 def _tile1_duration_crop(tile: dict[str, int]) -> tuple[int, int, int, int]:
     tile_size = max(tile["right"] - tile["left"], 1)
     left = tile["left"]
-    right = tile["left"] + int(tile_size * 0.55)
+    right = tile["right"]
     bottom = tile["bottom"]
-    top = tile["bottom"] - int(tile_size * 0.22)
+    top = tile["bottom"] - int(tile_size * 0.25)
     return (left, max(top, tile["top"]), max(right, left + 1), max(bottom, top + 1))
 
 
@@ -966,7 +1068,110 @@ def parse_duration_seconds(text: str) -> int | None:
     match = _DURATION_SECONDS_PATTERN.fullmatch((text or "").strip())
     if match is None:
         return None
-    return int(match.group(1)) * 60 + int(match.group(2))
+    hours_raw, minutes_raw, seconds_raw = match.group(1), match.group(2), match.group(3)
+    minutes = int(minutes_raw)
+    seconds = int(seconds_raw)
+    if seconds >= 60:
+        return None
+    if hours_raw is not None:
+        if minutes >= 60:
+            return None
+        return int(hours_raw) * 3600 + minutes * 60 + seconds
+    return minutes * 60 + seconds
+
+
+def extract_duration_seconds(text: str) -> int | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    normalized = raw.translate(str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1"}))
+    for candidate in (raw, normalized):
+        for match in _EMBEDDED_DURATION_PATTERN.finditer(candidate):
+            parsed = parse_duration_seconds(match.group(0))
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _ocr_tile_duration_badge_fallback(
+    image: Image.Image,
+    tile: dict[str, int],
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> int | None:
+    tile_size = max(tile["right"] - tile["left"], 1)
+    top = max(tile["top"], tile["bottom"] - int(tile_size * 0.30))
+    bottom = min(image.height, tile["bottom"] + int(tile_size * 0.06))
+    left = max(0, tile["left"])
+    right = min(image.width, tile["right"])
+    if right - left < 16 or bottom - top < 10:
+        return None
+    crop_boxes = [
+        (left, top, min(right, left + int(tile_size * 0.72)), bottom),
+        (left, top, right, bottom),
+    ]
+    seen_crops: set[tuple[int, int, int, int]] = set()
+    for crop_box in crop_boxes:
+        if (
+            crop_box in seen_crops
+            or crop_box[2] - crop_box[0] < 16
+            or crop_box[3] - crop_box[1] < 10
+        ):
+            continue
+        seen_crops.add(crop_box)
+        cropped = image.crop(crop_box).convert("L")
+        upscaled = cropped.resize(
+            (max(cropped.width * 3, 1), max(cropped.height * 3, 1)),
+            Image.Resampling.LANCZOS,
+        )
+        variants = [
+            upscaled.point(lambda p: 0 if p >= 185 else 255),
+            upscaled.point(lambda p: 0 if p >= 155 else 255),
+            upscaled.point(lambda p: 255 - p),
+        ]
+        for index, variant in enumerate(variants):
+            if index < 2:
+                pixels = list(variant.getdata())
+                if not pixels:
+                    continue
+                dark_ratio = sum(1 for value in pixels if value == 0) / len(pixels)
+                if dark_ratio < 0.002 or dark_ratio > 0.65:
+                    continue
+            buffer = io.BytesIO()
+            variant.save(buffer, format="PNG")
+            try:
+                result = runner(
+                    [
+                        "tesseract",
+                        "stdin",
+                        "stdout",
+                        "--oem",
+                        VISUAL_OCR_OEM,
+                        "--psm",
+                        "7",
+                        "-c",
+                        "tessedit_char_whitelist=0123456789:",
+                    ],
+                    input=buffer.getvalue(),
+                    capture_output=True,
+                    timeout=min(VISUAL_OCR_TIMEOUT_SECONDS, 5),
+                    env={**os.environ, "OMP_THREAD_LIMIT": VISUAL_OCR_OMP_THREAD_LIMIT},
+                    check=False,
+                )
+            except Exception:
+                continue
+            if getattr(result, "returncode", 1) != 0:
+                continue
+            raw_out = result.stdout
+            text = (
+                raw_out.decode("utf-8", errors="ignore")
+                if isinstance(raw_out, bytes)
+                else str(raw_out or "")
+            )
+            parsed = extract_duration_seconds(text)
+            if parsed is not None:
+                return parsed
+    return None
 
 
 def _duration_matches(observed: int | None, expected: int) -> bool:
@@ -1092,6 +1297,7 @@ class NativeVideoSender:
         mkdir: Callable[[str, str], None] = mkdir_p,
         sleeper: Callable[[float], None] = time.sleep,
         duration_reader: Callable[[Path], int | None] = read_local_video_duration_seconds,
+        mediastore_waiter: Callable[[str, str], bool] | None = None,
     ):
         self.device_name = device_name
         self.phone_dir = phone_dir
@@ -1102,6 +1308,7 @@ class NativeVideoSender:
         self.mkdir = mkdir
         self.sleeper = sleeper
         self.duration_reader = duration_reader
+        self.mediastore_waiter = mediastore_waiter
 
     def send(self, *, receiver: str, local_path: Path) -> str:
         if not local_path.is_file() or local_path.stat().st_size <= 0:
@@ -1114,6 +1321,14 @@ class NativeVideoSender:
             self.mkdir(self.device_name, self.phone_dir)
             self.pusher(self.device_name, local_path, remote_path)
             self.scanner(self.device_name, remote_path)
+            if self.mediastore_waiter is not None:
+                self.mediastore_waiter(self.device_name, remote_path)
+            elif self.scanner is media_scan:
+                wait_for_mediastore_video(
+                    self.device_name,
+                    remote_path,
+                    sleeper=self.sleeper,
+                )
             self.sleeper(POST_SCAN_SETTLE_SECONDS)
             if self.surface_factory is None:
                 raise VideoSendError("video_surface_unavailable", retryable=True)
