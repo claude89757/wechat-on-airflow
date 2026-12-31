@@ -9,10 +9,17 @@ from wechat_bridge.matching import (
     canonical_chat_name,
     chat_is_allowlisted,
     chat_is_group,
+    extract_user_reply_text,
     strip_unread_prefix,
 )
 
 VIDEO_MARKERS = ("[视频]", "[Video]", "视频", "[video]")
+IMAGE_MARKERS = ("[图片]", "[Image]", "[照片]", "[image]")
+VOICE_MARKERS = ("[语音]", "[Voice]", "[voice]")
+STICKER_MARKERS = ("[动画表情]", "[表情]", "[Sticker]", "[emoji]")
+FILE_MARKERS = ("[文件]", "[File]", "[file]")
+LINK_MARKERS = ("[链接]", "[Link]", "[小程序]", "[link]")
+VOICE_DURATION_PATTERN = re.compile(r"^\d{1,3}(?:\"|''|″|秒)$")
 TITLE_PATTERN = re.compile(r"android\.title(?:String)?=([^\n]+)")
 TEXT_PATTERN = re.compile(r"android\.text(?:String)?=([^\n]+)")
 WHEN_PATTERN = re.compile(r"\bwhen=(\d+)")
@@ -42,6 +49,20 @@ def classify_message_type(text: str) -> str:
     stripped = strip_unread_prefix(text)
     if stripped in VIDEO_MARKERS or stripped.startswith("[视频]"):
         return "video"
+    if stripped in IMAGE_MARKERS or stripped.startswith("[图片]"):
+        return "image"
+    if (
+        stripped in VOICE_MARKERS
+        or stripped.startswith("[语音]")
+        or VOICE_DURATION_PATTERN.fullmatch(stripped)
+    ):
+        return "voice"
+    if stripped in STICKER_MARKERS or stripped.startswith("[动画表情]"):
+        return "sticker"
+    if stripped in FILE_MARKERS or stripped.startswith("[文件]"):
+        return "file"
+    if stripped in LINK_MARKERS or stripped.startswith("[链接]") or stripped.startswith("[小程序]"):
+        return "link"
     return "text"
 
 
@@ -52,7 +73,6 @@ def parse_wechat_notifications(
     self_display_names: tuple[str, ...] = (),
     group_prefixes: tuple[str, ...] = (),
 ) -> list[ChatNotification]:
-    self_names = set(self_display_names)
     records = re.split(r"NotificationRecord\(", dumpsys_output)
     found: list[ChatNotification] = []
     seen: set[tuple[str, str, str]] = set()
@@ -75,16 +95,14 @@ def parse_wechat_notifications(
             allowlisted_chats=allowlisted_chats,
         )
         sender = chat_name
-        message_text = body
+        message_text = extract_user_reply_text(body)
         if ":" in body:
             maybe_sender, remainder = body.split(":", 1)
             maybe_sender = maybe_sender.strip()
             remainder = remainder.strip()
             if maybe_sender and remainder and len(maybe_sender) <= 64:
                 sender = maybe_sender
-                message_text = remainder
-        if sender in self_names or chat_name in self_names or raw_title in self_names:
-            continue
+                message_text = extract_user_reply_text(remainder)
         message_type = classify_message_type(message_text)
         when_match = WHEN_PATTERN.search(record)
         posted_at = when_match.group(1) if when_match else ""

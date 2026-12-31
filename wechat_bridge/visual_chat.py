@@ -121,6 +121,7 @@ class ChatBubble:
     bottom: int
     side: str
     message_type: str
+    role: str = "message"
 
     @property
     def tap_point(self) -> tuple[int, int]:
@@ -190,7 +191,14 @@ def header_matches_chat_name(header: str, chat_name: str) -> bool:
         return False
     if observed == requested:
         return True
-    return normalize_chat_header(observed) == normalize_chat_header(requested)
+    observed_key = normalize_chat_header(observed)
+    requested_key = normalize_chat_header(requested)
+    if observed_key == requested_key:
+        return True
+    shorter, longer = sorted((observed_key, requested_key), key=len)
+    if shorter and longer.startswith(shorter) and len(shorter) >= max(8, int(len(longer) * 0.6)):
+        return True
+    return False
 
 
 def join_ocr_header_text(lines: Sequence[OcrBox]) -> str:
@@ -388,10 +396,11 @@ def is_time_divider(text: str, *, centered: bool = False) -> bool:
 
 def classify_visual_text(text: str) -> str:
     stripped = text.strip()
-    if classify_message_type(stripped) == "video":
+    classified = classify_message_type(stripped)
+    if classified == "video" or is_duration_badge(stripped):
         return "video"
-    if is_duration_badge(stripped):
-        return "video"
+    if classified != "text":
+        return classified
     return "text"
 
 
@@ -907,16 +916,147 @@ def _line_side(
         )
     ):
         return "right"
+    if _is_incoming_left_box(box, screen_width):
+        return "left"
     ratio = box.center_x / max(screen_width, 1)
     if ratio <= LEFT_SIDE_RATIO:
         return "left"
     if ratio >= RIGHT_SIDE_RATIO:
         return "right"
+    if _is_centered_system_box(box, screen_width):
+        return "center"
     return "center"
+
+
+def _is_centered_system_box(box: OcrBox, screen_width: int) -> bool:
+    if screen_width <= 0:
+        return False
+    if box.left <= screen_width * 0.30:
+        return False
+    center = box.center_x / screen_width
+    if not (CENTER_BAND[0] <= center <= CENTER_BAND[1]):
+        return False
+    left_margin = box.left
+    right_margin = screen_width - box.right
+    return abs(left_margin - right_margin) <= screen_width * 0.12
+
+
+def _is_incoming_left_box(box: OcrBox, screen_width: int) -> bool:
+    if screen_width <= 0:
+        return False
+    if _is_centered_system_box(box, screen_width):
+        return False
+    return box.left <= screen_width * 0.32 and box.right > box.left
 
 
 def _boxes_overlap_x(left: OcrBox, right: OcrBox) -> bool:
     return not (left.right < right.left or right.right < left.left)
+
+
+def _is_chat_grey_pixel(pixel: tuple[int, int, int]) -> bool:
+    red, green, blue = pixel
+    return (
+        abs(red - 237) <= 18
+        and abs(green - 237) <= 18
+        and abs(blue - 237) <= 18
+        and max(red, green, blue) - min(red, green, blue) <= 16
+    )
+
+
+def box_background_kind(
+    box: OcrBox,
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+) -> str:
+    left = max(box.left - 6, 0)
+    top = max(box.top - 4, 0)
+    right = min(box.right + 6, width)
+    bottom = min(box.bottom + 4, height)
+    if right <= left or bottom <= top:
+        return "unknown"
+    white = 0
+    grey = 0
+    green = 0
+    sampled = 0
+    for y in range(top, bottom, 2):
+        row = y * width
+        for x in range(left, right, 2):
+            pixel = pixels[row + x]
+            sampled += 1
+            if is_wechat_outgoing_green(pixel):
+                green += 1
+            elif _is_near_white_pixel(pixel):
+                white += 1
+            elif _is_chat_grey_pixel(pixel):
+                grey += 1
+    if sampled <= 0:
+        return "unknown"
+    if green / sampled >= 0.15:
+        return "green"
+    if white / sampled >= 0.35:
+        return "white"
+    if grey / sampled >= 0.35:
+        return "grey"
+    return "unknown"
+
+
+def _looks_like_sender_label_geometry(upper: OcrBox, lower: OcrBox | None = None) -> bool:
+    if upper.height > 36 or len(upper.text.strip()) > 32:
+        return False
+    if lower is None:
+        return upper.width <= 220
+    gap = lower.top - upper.bottom
+    if gap < -4 or gap > 80:
+        return False
+    if upper.height > lower.height * 0.85 and upper.height > 28:
+        return False
+    return True
+
+
+def _line_is_sender_label(
+    line: OcrBox,
+    *,
+    side: str,
+    pixels: Sequence[tuple[int, int, int]] | None,
+    screen_width: int,
+    screen_height: int,
+    following: OcrBox | None = None,
+) -> bool:
+    if side != "left":
+        return False
+    if classify_visual_text(line.text) != "text":
+        return False
+    if pixels is not None and screen_height > 0:
+        kind = box_background_kind(line, pixels, width=screen_width, height=screen_height)
+        if kind == "white":
+            return False
+        if (
+            kind == "grey"
+            and following is not None
+            and _looks_like_sender_label_geometry(line, following)
+        ):
+            return True
+    return bool(following) and _looks_like_sender_label_geometry(line, following)
+
+
+def _should_split_nickname_and_bubble(
+    upper: OcrBox,
+    lower: OcrBox,
+    *,
+    pixels: Sequence[tuple[int, int, int]] | None,
+    screen_width: int,
+    screen_height: int,
+) -> bool:
+    if pixels is not None and screen_height > 0:
+        upper_kind = box_background_kind(upper, pixels, width=screen_width, height=screen_height)
+        lower_kind = box_background_kind(lower, pixels, width=screen_width, height=screen_height)
+        if upper_kind == "grey" and lower_kind == "white":
+            return True
+        if upper_kind == "white" and lower_kind == "white":
+            return False
+    return _looks_like_sender_label_geometry(upper, lower)
 
 
 def cluster_ocr_bubbles(
@@ -981,7 +1121,19 @@ def cluster_ocr_bubbles(
                 == side
             )
             close = line.top - last.bottom <= max(last.height, line.height) * 1.4
-            if same_side and close and (_boxes_overlap_x(last, line) or side != "center"):
+            split_nickname = _should_split_nickname_and_bubble(
+                last,
+                line,
+                pixels=pixels,
+                screen_width=screen_width,
+                screen_height=screen_height,
+            )
+            if (
+                same_side
+                and close
+                and not split_nickname
+                and (_boxes_overlap_x(last, line) or side != "center")
+            ):
                 cluster.append(line)
                 placed = True
                 break
@@ -1003,9 +1155,16 @@ def cluster_ocr_bubbles(
         )
         if side == "left" and is_garbled_ocr_text(text):
             continue
-        message_type = "text"
+        message_type = classify_visual_text(text)
+        if (
+            message_type == "video"
+            and classify_message_type(text) != "video"
+            and not any(is_duration_badge(item.text) for item in cluster)
+        ):
+            message_type = "text"
         duration_hit = any(is_duration_badge(item.text) for item in cluster)
-        media_hit = _cluster_overlaps_media(left, top, right, bottom, media_regions)
+        media_region = _matching_media_region(left, top, right, bottom, media_regions)
+        media_hit = media_region is not None
         outgoing_video = is_outgoing_video_bounds(
             left,
             top,
@@ -1031,18 +1190,27 @@ def cluster_ocr_bubbles(
                     require_min_size=False,
                 )
             )
-            media_ok = media_hit and is_plausible_inbound_video_bounds(
-                left,
-                top,
-                right,
-                bottom,
-                screen_width=screen_width,
-                require_min_size=True,
+            media_ok = (
+                media_hit
+                and media_region is not None
+                and media_region.has_play_button
+                and is_plausible_inbound_video_bounds(
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    screen_width=screen_width,
+                    require_min_size=True,
+                )
             )
             if duration_ok or media_ok:
                 message_type = "video"
                 if classify_message_type(text) != "video":
                     text = "[视频]"
+            elif media_hit and message_type == "text":
+                message_type = "image"
+                if not text or classify_visual_text(text) == "text":
+                    text = text or "[图片]"
         bubbles.append(
             ChatBubble(
                 text=text,
@@ -1067,7 +1235,7 @@ def cluster_ocr_bubbles(
             continue
         if any(
             bubble.side == "left"
-            and bubble.message_type == "video"
+            and bubble.message_type in {"video", "image"}
             and _overlap_ratio(
                 (bubble.left, bubble.top, bubble.right, bubble.bottom),
                 (region.left, region.top, region.right, region.bottom),
@@ -1076,19 +1244,37 @@ def cluster_ocr_bubbles(
             for bubble in bubbles
         ):
             continue
+        if region.has_play_button:
+            bubbles.append(
+                ChatBubble(
+                    text="[视频]",
+                    left=region.left,
+                    top=region.top,
+                    right=region.right,
+                    bottom=region.bottom,
+                    side="left",
+                    message_type="video",
+                )
+            )
+            continue
         bubbles.append(
             ChatBubble(
-                text="[视频]",
+                text="[图片]",
                 left=region.left,
                 top=region.top,
                 right=region.right,
                 bottom=region.bottom,
                 side="left",
-                message_type="video",
+                message_type="image",
             )
         )
     bubbles.sort(key=lambda item: (item.top, item.left))
-    return bubbles
+    return _mark_sender_label_bubbles(
+        bubbles,
+        pixels=pixels,
+        screen_width=screen_width,
+        screen_height=screen_height,
+    )
 
 
 def _cluster_overlaps_media(
@@ -1098,13 +1284,90 @@ def _cluster_overlaps_media(
     bottom: int,
     media_regions: Sequence[MediaRegion],
 ) -> bool:
-    return any(
-        _overlap_ratio(
-            (left, top, right, bottom), (region.left, region.top, region.right, region.bottom)
+    return _matching_media_region(left, top, right, bottom, media_regions) is not None
+
+
+def _matching_media_region(
+    left: int,
+    top: int,
+    right: int,
+    bottom: int,
+    media_regions: Sequence[MediaRegion],
+) -> MediaRegion | None:
+    for region in media_regions:
+        if (
+            _overlap_ratio(
+                (left, top, right, bottom), (region.left, region.top, region.right, region.bottom)
+            )
+            > 0.15
+        ):
+            return region
+    return None
+
+
+def _mark_sender_label_bubbles(
+    bubbles: Sequence[ChatBubble],
+    *,
+    pixels: Sequence[tuple[int, int, int]] | None,
+    screen_width: int,
+    screen_height: int,
+) -> list[ChatBubble]:
+    marked: list[ChatBubble] = []
+    ordered = list(bubbles)
+    for index, bubble in enumerate(ordered):
+        following = next(
+            (
+                item
+                for item in ordered[index + 1 :]
+                if item.side == "left" and item.role != "sender_label"
+            ),
+            None,
         )
-        > 0.15
-        for region in media_regions
-    )
+        following_box = (
+            OcrBox(
+                text=following.text,
+                left=following.left,
+                top=following.top,
+                right=following.right,
+                bottom=following.bottom,
+            )
+            if following is not None
+            else None
+        )
+        box = OcrBox(
+            text=bubble.text,
+            left=bubble.left,
+            top=bubble.top,
+            right=bubble.right,
+            bottom=bubble.bottom,
+        )
+        if (
+            bubble.side == "left"
+            and bubble.message_type == "text"
+            and _line_is_sender_label(
+                box,
+                side=bubble.side,
+                pixels=pixels,
+                screen_width=screen_width,
+                screen_height=screen_height,
+                following=following_box,
+            )
+        ):
+            marked.append(
+                ChatBubble(
+                    text=bubble.text,
+                    left=bubble.left,
+                    top=bubble.top,
+                    right=bubble.right,
+                    bottom=bubble.bottom,
+                    side=bubble.side,
+                    message_type=bubble.message_type,
+                    role="sender_label",
+                )
+            )
+            continue
+        marked.append(bubble)
+    return marked
 
 
 def _overlap_ratio(

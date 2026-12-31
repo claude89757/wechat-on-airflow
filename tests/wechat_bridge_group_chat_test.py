@@ -234,7 +234,7 @@ def test_group_video_then_mention_pairs_and_keeps_instruction(tmp_path):
     payload = event_payload(paired)
     assert payload["paired_text"] == "@Zacks\u2005请分析这个动作"
     assert payload["mentioned_bot"] is True
-    assert mention_row["delivery_status"] == "pending_webhook"
+    assert mention_row["delivery_status"] == "consumed"
 
 
 def test_group_mention_then_video_pairs(tmp_path):
@@ -328,6 +328,7 @@ def test_notification_parser_matches_zacks_prefix_and_member_count():
     assert [(item.chat_name, item.sender, item.is_group, item.text) for item in found] == [
         ("Zacks网球交流", "Alice", True, "@Zacks\u2005看视频"),
         ("Tt", "Tt", False, "私聊不用艾特"),
+        ("Zacks周末局", "Zacks", True, "【空场提醒】有场"),
     ]
 
 

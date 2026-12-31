@@ -27,7 +27,11 @@ INBOUND_STATUSES = {
     "ignored",
     "quota_blocked",
     "superseded",
+    "consumed",
+    "rate_limited",
 }
+CHAT_OPEN_BACKOFF_SECONDS = (120, 300, 900)
+COMPANION_HISTORY_TURNS = 6
 CALLBACK_STATUSES = {
     "queued",
     "downloading",
@@ -165,6 +169,19 @@ def _row_value(row: dict[str, Any], key: str, default: Any = None) -> Any:
     return default if value is None else value
 
 
+def _event_type_for_row(row: dict[str, Any]) -> str:
+    message_type = str(row.get("message_type") or "")
+    if message_type == "video":
+        return "video_task_created"
+    if message_type == "text" and (
+        _row_value(row, "paired_event_id")
+        or str(row.get("delivery_status") or "") == "pending_webhook"
+    ):
+        if str(row.get("task_id") or ""):
+            return "video_follow_up"
+    return "text"
+
+
 def event_payload(
     row: dict[str, Any],
     *,
@@ -186,6 +203,7 @@ def event_payload(
         "is_group": is_group,
         "mentioned_bot": bool(_row_value(row, "mentioned_bot")),
         "paired_text": _row_value(row, "paired_text"),
+        "event_type": _event_type_for_row(row),
     }
     payload.update(
         naming_metadata(
@@ -326,9 +344,26 @@ class BridgeLedger:
                 );
                 CREATE INDEX IF NOT EXISTS task_leases_chat_idx
                     ON task_leases(chat_name, sender, state, expires_at);
+                CREATE TABLE IF NOT EXISTS companion_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    context_key TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS companion_history_context_idx
+                    ON companion_history(context_key, id);
+                CREATE TABLE IF NOT EXISTS chat_open_failures (
+                    chat_name TEXT PRIMARY KEY,
+                    fail_count INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at TEXT,
+                    last_error TEXT,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             self._ensure_inbound_columns(database)
+            self._ensure_callback_columns(database)
         os.chmod(self.path, 0o600)
 
     def _ensure_inbound_columns(self, database: sqlite3.Connection) -> None:
@@ -342,6 +377,16 @@ class BridgeLedger:
         for name, declaration in additions.items():
             if name not in existing:
                 database.execute(f"ALTER TABLE inbound_events ADD COLUMN {name} {declaration}")
+
+    def _ensure_callback_columns(self, database: sqlite3.Connection) -> None:
+        existing = {row[1] for row in database.execute("PRAGMA table_info(video_callbacks)")}
+        additions = {
+            "task_id": "TEXT",
+            "sender": "TEXT",
+        }
+        for name, declaration in additions.items():
+            if name not in existing:
+                database.execute(f"ALTER TABLE video_callbacks ADD COLUMN {name} {declaration}")
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -454,7 +499,7 @@ class BridgeLedger:
                 WHERE chat_name=? AND sender=? AND is_group=1
                   AND message_type='text' AND mentioned_bot=1
                   AND (paired_event_id IS NULL OR paired_event_id='')
-                  AND delivery_status NOT IN ('ignored', 'failed', 'superseded')
+                  AND delivery_status NOT IN ('ignored', 'failed', 'superseded', 'consumed', 'delivered')
                 ORDER BY created_at
                 """,
                 (chat_name, sender),
@@ -805,6 +850,8 @@ class BridgeLedger:
         file_id: str,
         caption: str | None,
         filename: str | None,
+        task_id: str | None = None,
+        sender: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
         now = utc_now()
         with self.connection() as database:
@@ -825,8 +872,8 @@ class BridgeLedger:
                     """
                     INSERT INTO video_callbacks(
                         idempotency_key, payload_hash, receiver, file_id, caption, filename,
-                        status, created_at, updated_at
-                    ) VALUES (?,?,?,?,?,?,'queued',?,?)
+                        status, created_at, updated_at, task_id, sender
+                    ) VALUES (?,?,?,?,?,?,'queued',?,?,?,?)
                     """,
                     (
                         idempotency_key,
@@ -837,6 +884,8 @@ class BridgeLedger:
                         filename,
                         now,
                         now,
+                        task_id,
+                        sender,
                     ),
                 )
                 inserted = database.execute(
@@ -1147,6 +1196,12 @@ class BridgeLedger:
 
     def has_active_video_session(self, *, chat_name: str, sender: str) -> bool:
         return self.get_active_video_session(chat_name=chat_name, sender=sender) is not None
+
+    def close_video_session_for_task(self, task_id: str) -> None:
+        task = self.get_task_lease(task_id)
+        if task is None:
+            return
+        self.close_video_session(chat_name=str(task["chat_name"]), sender=str(task["sender"]))
 
     def close_video_sessions_for_chat(self, chat_name: str) -> None:
         with self.connection() as database:
@@ -1697,3 +1752,180 @@ class BridgeLedger:
                 """,
                 (chat_name, json.dumps(bubbles, ensure_ascii=False), utc_now()),
             )
+
+    def pair_group_video_with_mention(
+        self,
+        *,
+        video_event_id: str,
+        mention_event_id: str,
+        paired_text: str,
+    ) -> None:
+        now = utc_now()
+        with self.connection() as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                database.execute(
+                    """
+                    UPDATE inbound_events
+                    SET delivery_status='pending_export',
+                        paired_text=?,
+                        paired_event_id=?,
+                        mentioned_bot=1,
+                        last_error=NULL,
+                        updated_at=?
+                    WHERE event_id=?
+                    """,
+                    (paired_text, mention_event_id, now, video_event_id),
+                )
+                database.execute(
+                    """
+                    UPDATE inbound_events
+                    SET delivery_status='consumed',
+                        paired_event_id=?,
+                        last_error='paired_with_video',
+                        updated_at=?
+                    WHERE event_id=?
+                    """,
+                    (video_event_id, now, mention_event_id),
+                )
+                database.execute("COMMIT")
+            except BaseException:
+                database.execute("ROLLBACK")
+                raise
+
+    def consume_recent_pre_video_texts(
+        self,
+        *,
+        chat_name: str,
+        sender: str,
+        video_event_id: str,
+        video_received_at: str,
+        window_seconds: int,
+        is_group: bool,
+    ) -> str:
+        video_time = parse_received_at(video_received_at)
+        pending = self.pending_inbound_texts(chat_name=chat_name, sender=sender)
+        selected: list[dict[str, Any]] = []
+        for row in pending:
+            if is_group and not bool(row.get("mentioned_bot")):
+                continue
+            text_time = parse_received_at(str(row.get("received_at") or ""))
+            if video_time is not None and text_time is not None:
+                delta = (video_time - text_time).total_seconds()
+                if delta < 0 or delta > window_seconds:
+                    continue
+            elif not received_at_strictly_before(
+                str(row.get("received_at") or ""), video_received_at
+            ):
+                continue
+            selected.append(row)
+        if not selected:
+            return ""
+        combined = coalesce_pending_text_rows(selected)
+        paired_text = str(combined.get("text") or "").strip()
+        current = self.get_inbound(video_event_id) or {}
+        existing = str(current.get("paired_text") or "").strip()
+        merged = "\n".join(part for part in (existing, paired_text) if part)
+        self.update_inbound(video_event_id, paired_text=merged or None)
+        for row in selected:
+            self.update_inbound(
+                str(row["event_id"]),
+                delivery_status="consumed",
+                paired_event_id=video_event_id,
+                last_error="paired_with_video",
+            )
+        return merged
+
+    def chat_open_allowed(self, chat_name: str, *, now: datetime | None = None) -> bool:
+        stamp = (now or datetime.now(UTC)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        with self.connection() as database:
+            row = database.execute(
+                "SELECT next_attempt_at FROM chat_open_failures WHERE chat_name=?",
+                (chat_name,),
+            ).fetchone()
+        if row is None:
+            return True
+        next_attempt = str(row["next_attempt_at"] or "")
+        return not next_attempt or next_attempt <= stamp
+
+    def record_chat_open_failure(
+        self,
+        chat_name: str,
+        *,
+        reason: str,
+        now: datetime | None = None,
+    ) -> str:
+        current = now or datetime.now(UTC)
+        with self.connection() as database:
+            row = database.execute(
+                "SELECT fail_count FROM chat_open_failures WHERE chat_name=?",
+                (chat_name,),
+            ).fetchone()
+            fail_count = int(row["fail_count"] or 0) + 1 if row is not None else 1
+            index = min(fail_count, len(CHAT_OPEN_BACKOFF_SECONDS)) - 1
+            retry_at = (
+                (current + timedelta(seconds=CHAT_OPEN_BACKOFF_SECONDS[index]))
+                .replace(microsecond=0)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            stamp = current.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            database.execute(
+                """
+                INSERT INTO chat_open_failures(
+                    chat_name, fail_count, next_attempt_at, last_error, updated_at
+                ) VALUES (?,?,?,?,?)
+                ON CONFLICT(chat_name) DO UPDATE SET
+                    fail_count=excluded.fail_count,
+                    next_attempt_at=excluded.next_attempt_at,
+                    last_error=excluded.last_error,
+                    updated_at=excluded.updated_at
+                """,
+                (chat_name, fail_count, retry_at, reason, stamp),
+            )
+        return retry_at
+
+    def record_chat_open_success(self, chat_name: str) -> None:
+        with self.connection() as database:
+            database.execute("DELETE FROM chat_open_failures WHERE chat_name=?", (chat_name,))
+
+    def append_companion_history(self, context_key: str, *, role: str, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        with self.connection() as database:
+            database.execute(
+                """
+                INSERT INTO companion_history(context_key, role, text, created_at)
+                VALUES (?,?,?,?)
+                """,
+                (context_key, role, cleaned[:500], utc_now()),
+            )
+            rows = database.execute(
+                """
+                SELECT id FROM companion_history
+                WHERE context_key=?
+                ORDER BY id DESC
+                """,
+                (context_key,),
+            ).fetchall()
+            extra = [int(row["id"]) for row in rows[COMPANION_HISTORY_TURNS * 2 :]]
+            if extra:
+                placeholders = ",".join("?" for _ in extra)
+                database.execute(
+                    f"DELETE FROM companion_history WHERE id IN ({placeholders})",
+                    extra,
+                )
+
+    def companion_history(self, context_key: str) -> list[dict[str, str]]:
+        with self.connection() as database:
+            rows = database.execute(
+                """
+                SELECT role, text FROM companion_history
+                WHERE context_key=?
+                ORDER BY id ASC
+                """,
+                (context_key,),
+            ).fetchall()
+        history = [{"role": str(row["role"]), "text": str(row["text"])} for row in rows]
+        return history[-(COMPANION_HISTORY_TURNS * 2) :]

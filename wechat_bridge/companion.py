@@ -23,12 +23,17 @@ SYSTEM_PROMPT = (
 THINKING_DISABLED = {"type": "disabled"}
 
 
-def desk_context_key(*, chat_name: str, is_group: bool) -> str:
-    """Isolate desk rate-limit state: one private user, or one shared group."""
+def desk_context_key(*, chat_name: str, is_group: bool, sender: str = "") -> str:
+    """Isolate desk state: one private user, or one group member."""
     identity = canonical_chat_name(chat_name)
     if is_group:
-        return f"group:{identity}"
+        member = (sender or "unknown").strip() or "unknown"
+        return f"group:{identity}:{member}"
     return f"private:{identity}"
+
+
+def desk_group_key(*, chat_name: str) -> str:
+    return f"group:{canonical_chat_name(chat_name)}"
 
 
 class CompanionError(RuntimeError):
@@ -66,7 +71,13 @@ class CompanionAgent:
             "model": self.model,
         }
 
-    def reply(self, user_text: str) -> str | None:
+    def reply(
+        self,
+        user_text: str,
+        *,
+        history: list[dict[str, str]] | None = None,
+        group: bool = False,
+    ) -> str | None:
         if not self.enabled:
             return None
         if not self.configured:
@@ -74,7 +85,7 @@ class CompanionAgent:
                 return brief_reply(COMPANION_FALLBACK_REPLY)
             return None
         try:
-            content = self._complete(user_text)
+            content = self._complete(user_text, history=history, group=group)
         except CompanionError:
             LOGGER.warning("pre-sales desk completion failed; using fallback")
             if self.fallback_enabled:
@@ -82,8 +93,24 @@ class CompanionAgent:
             return None
         return brief_reply(content) or brief_reply(COMPANION_FALLBACK_REPLY)
 
-    def _complete(self, user_text: str) -> str:
+    def _complete(
+        self,
+        user_text: str,
+        *,
+        history: list[dict[str, str]] | None = None,
+        group: bool = False,
+    ) -> str:
         url = f"{self.base_url}/chat/completions"
+        prompt = SYSTEM_PROMPT
+        if group:
+            prompt += "这是群聊，只回应当前这位成员，语气更短，不要点名其他人。"
+        messages: list[dict[str, str]] = [{"role": "system", "content": prompt}]
+        for item in history or []:
+            role = str(item.get("role") or "")
+            text = str(item.get("text") or "").strip()
+            if role in {"user", "assistant"} and text:
+                messages.append({"role": role, "content": text[:500]})
+        messages.append({"role": "user", "content": user_text[:500]})
         try:
             response = self.session.post(
                 url,
@@ -93,10 +120,7 @@ class CompanionAgent:
                 },
                 json={
                     "model": self.model,
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": user_text[:500]},
-                    ],
+                    "messages": messages,
                     "max_tokens": 80,
                     "temperature": 0.4,
                     "thinking": THINKING_DISABLED,

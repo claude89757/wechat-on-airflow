@@ -8,7 +8,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from wechat_bridge.companion import CompanionAgent, desk_context_key
+from wechat_bridge.companion import CompanionAgent, desk_context_key, desk_group_key
 from wechat_bridge.device_lock import DeviceLock
 from wechat_bridge.drive import DriveClient, DriveUploadError, upload_with_retry
 from wechat_bridge.http import ensure_loopback_no_proxy
@@ -19,9 +19,14 @@ from wechat_bridge.media_cleanup import (
     protected_media_paths,
 )
 from wechat_bridge.naming import drive_filename, username_for_event
-from wechat_bridge.outbound import brief_reply
+from wechat_bridge.outbound import (
+    COMPANION_FALLBACK_REPLY,
+    MEDIA_HINT_REPLIES,
+    TASK_CANCELLED_REPLY,
+    brief_reply,
+)
 from wechat_bridge.quota import QuotaService
-from wechat_bridge.reader import AppiumChatSurface, InboundReader, is_recent_sent_echo
+from wechat_bridge.reader import AppiumChatSurface, InboundReader
 from wechat_bridge.replies import ReplyService
 from wechat_bridge.sender_client import SenderClient
 from wechat_bridge.settings import BridgeSettings, load_settings
@@ -31,6 +36,8 @@ from wechat_bridge.video_send import AppiumVideoSurface, NativeVideoSender
 from wechat_bridge.webhook import WebhookError, deliver_with_retry
 
 LOGGER = logging.getLogger(__name__)
+CANCEL_PHRASES = ("取消任务", "结束任务", "不用了", "取消")
+NON_VIDEO_MEDIA_TYPES = frozenset({"image", "voice", "sticker", "file", "link"})
 
 
 class BridgeRuntime:
@@ -101,7 +108,12 @@ class BridgeRuntime:
         self.callbacks.cleanup_stale_local()
 
     def _chat_surface(self) -> AppiumChatSurface:
-        return AppiumChatSurface(self.settings.appium_url, self.settings.device_name)
+        return AppiumChatSurface(
+            self.settings.appium_url,
+            self.settings.device_name,
+            ledger=self.ledger,
+            allowlisted_chats=self.settings.allowlisted_chats,
+        )
 
     def _video_surface(self) -> AppiumVideoSurface:
         return AppiumVideoSurface(self.settings.appium_url, self.settings.device_name)
@@ -254,12 +266,20 @@ class BridgeRuntime:
 
     def _deliver_webhooks(self) -> None:
         self._supersede_stale_texts_for_active_videos()
+        for row in self.ledger.due_inbound(("rate_limited",), limit=20):
+            self.ledger.update_inbound(
+                row["event_id"],
+                delivery_status="pending_webhook",
+                last_error=None,
+                next_attempt_at=None,
+            )
         processed: set[str] = set()
         for row in self.ledger.due_inbound(("pending_webhook",), limit=10):
             event_id = str(row["event_id"])
             if event_id in processed:
                 continue
-            if str(row.get("message_type") or "") == "text":
+            message_type = str(row.get("message_type") or "")
+            if message_type == "text":
                 batch = self.ledger.pending_inbound_texts(
                     chat_name=str(row.get("chat_name") or ""),
                     sender=str(row.get("sender") or ""),
@@ -272,18 +292,54 @@ class BridgeRuntime:
                 combined = coalesce_pending_text_rows(batch)
                 self._deliver_text_turn(combined, batch)
                 continue
+            if message_type in NON_VIDEO_MEDIA_TYPES:
+                processed.add(event_id)
+                self._deliver_media_hint(row)
+                continue
             processed.add(event_id)
+            if message_type != "video":
+                self.ledger.update_inbound(
+                    event_id,
+                    delivery_status="ignored",
+                    last_error="not_a_video_task",
+                )
+                LOGGER.info(
+                    "dropped inbound event_id=%s reason=not_a_video_task type=%s",
+                    event_id[:12],
+                    message_type,
+                )
+                continue
             self._deliver_webhook_row(row)
 
     def _deliver_text_turn(self, combined: dict, batch: list[dict]) -> None:
-        route = self.leases.route_follow_up_text(combined)
-        if route == "companion" and self._maybe_companion_reply(combined):
-            self._sync_text_batch_from_primary(combined, batch)
+        if self._maybe_cancel_active_task(combined, batch):
             return
-        if route == "companion" and self.settings.companion_enabled:
+        route = self.leases.route_follow_up_text(combined)
+        if route == "companion":
+            self._maybe_companion_reply(combined)
+            self._sync_text_batch_from_primary(combined, batch)
+            primary = self.ledger.get_inbound(str(combined["event_id"]))
+            if (
+                primary is not None
+                and str(primary.get("delivery_status") or "") == "pending_webhook"
+            ):
+                LOGGER.info(
+                    "companion text still pending event_id=%s reason=%s",
+                    str(combined["event_id"])[:12],
+                    primary.get("last_error") or "unhandled",
+                )
+            return
+        if route != "webhook" and route != "session":
+            LOGGER.info(
+                "dropped text turn event_id=%s reason=route_%s",
+                str(combined["event_id"])[:12],
+                route,
+            )
             return
         if not self.settings.webhook_configured:
             return
+        combined = dict(combined)
+        combined["event_type"] = "video_follow_up"
         delivered = self._deliver_webhook_row(combined, mark_delivered=False)
         if delivered:
             self.ledger.mark_inbound_events(
@@ -313,6 +369,10 @@ class BridgeRuntime:
             return False
         payload = event_payload(row, gpt_project_name=self.settings.gpt_project_name)
         payload["delivery_status"] = "delivered"
+        if str(row.get("message_type") or "") == "video":
+            payload["event_type"] = "video_task_created"
+        elif str(row.get("event_type") or "") == "video_follow_up":
+            payload["event_type"] = "video_follow_up"
         payload.update(self.leases.webhook_fields_for_event(row))
         try:
             deliver_with_retry(
@@ -359,7 +419,7 @@ class BridgeRuntime:
         if primary is None:
             return
         status = str(primary.get("delivery_status") or "")
-        if status not in {"delivered", "ignored"}:
+        if status not in {"delivered", "ignored", "consumed", "rate_limited"}:
             return
         siblings = [
             str(item["event_id"])
@@ -406,9 +466,81 @@ class BridgeRuntime:
             return None
         return str(video.get("received_at") or "") or None
 
-    def _maybe_companion_reply(self, row: dict) -> bool:
-        if not self.settings.companion_enabled:
+    def _maybe_cancel_active_task(self, combined: dict, batch: list[dict]) -> bool:
+        text = str(combined.get("text") or "").strip()
+        if text not in CANCEL_PHRASES:
             return False
+        chat_name = str(combined.get("chat_name") or "")
+        sender = str(combined.get("sender") or "")
+        task = self.ledger.get_active_task_lease(chat_name=chat_name, sender=sender)
+        if task is None:
+            return False
+        self.ledger.expire_task_lease(str(task["task_id"]), reason="user_cancelled")
+        self.ledger.close_video_session(chat_name=chat_name, sender=sender)
+        self.replies.enqueue(
+            receiver=chat_name,
+            messages=[brief_reply(TASK_CANCELLED_REPLY)],
+            device_name=self.settings.device_name,
+            idempotency_key=f"cancel:{combined['event_id']}",
+        )
+        self.ledger.mark_inbound_events(
+            [str(item["event_id"]) for item in batch],
+            delivery_status="delivered",
+            last_error="user_cancelled",
+        )
+        LOGGER.info(
+            "cancelled video task task_id=%s chat=%s sender=%s",
+            str(task["task_id"])[:12],
+            chat_name,
+            sender,
+        )
+        return True
+
+    def _deliver_media_hint(self, row: dict) -> None:
+        message_type = str(row.get("message_type") or "")
+        chat_name = str(row.get("chat_name") or "")
+        is_group = bool(row.get("is_group"))
+        mentioned = bool(row.get("mentioned_bot"))
+        if is_group and not mentioned:
+            self.ledger.update_inbound(
+                row["event_id"],
+                delivery_status="ignored",
+                last_error="group_media_without_mention",
+            )
+            LOGGER.info(
+                "dropped inbound event_id=%s reason=group_media_without_mention type=%s",
+                str(row["event_id"])[:12],
+                message_type,
+            )
+            return
+        hint = MEDIA_HINT_REPLIES.get(message_type, MEDIA_HINT_REPLIES["file"])
+        status, _payload = self.replies.enqueue(
+            receiver=chat_name,
+            messages=[brief_reply(hint)],
+            device_name=self.settings.device_name,
+            idempotency_key=f"media-hint:{row['event_id']}",
+        )
+        if status in {200, 202}:
+            self.ledger.update_inbound(
+                row["event_id"],
+                delivery_status="delivered",
+                last_error=None,
+            )
+            LOGGER.info(
+                "replied media hint event_id=%s type=%s chat=%s",
+                str(row["event_id"])[:12],
+                message_type,
+                chat_name,
+            )
+            return
+        LOGGER.info(
+            "media hint enqueue failed event_id=%s type=%s status=%s",
+            str(row["event_id"])[:12],
+            message_type,
+            status,
+        )
+
+    def _maybe_companion_reply(self, row: dict) -> bool:
         if str(row.get("message_type") or "") != "text":
             return False
         chat_name = str(row.get("chat_name") or "")
@@ -420,25 +552,49 @@ class BridgeRuntime:
             if latest is None:
                 return False
         text = str(row.get("text") or "")
+        is_group = bool(row.get("is_group"))
         context_key = desk_context_key(
             chat_name=chat_name,
-            is_group=bool(row.get("is_group")),
+            is_group=is_group,
+            sender=sender,
         )
-        last_reply = self.ledger.last_companion_reply(context_key)
-        if last_reply and is_recent_sent_echo(text, [last_reply]):
-            self.ledger.update_inbound(
-                row["event_id"], delivery_status="ignored", last_error="echo"
-            )
-            return True
-        if not self.ledger.companion_allowed(
+        allowed = self.ledger.companion_allowed(
             context_key,
             cooldown_seconds=self.settings.companion_cooldown_seconds,
             hourly_limit=self.settings.companion_hourly_limit,
-        ):
+        )
+        if is_group:
+            allowed = allowed and self.ledger.companion_allowed(
+                desk_group_key(chat_name=chat_name),
+                cooldown_seconds=self.settings.companion_cooldown_seconds,
+                hourly_limit=self.settings.companion_hourly_limit,
+            )
+        if not allowed:
+            retry_at = (
+                (datetime.now(UTC) + timedelta(seconds=self.settings.companion_cooldown_seconds))
+                .replace(microsecond=0)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            self.ledger.update_inbound(
+                row["event_id"],
+                delivery_status="rate_limited",
+                last_error="companion_rate_limited",
+                next_attempt_at=retry_at,
+            )
+            LOGGER.info(
+                "rate-limited companion event_id=%s chat=%s next_attempt_at=%s",
+                str(row["event_id"])[:12],
+                chat_name,
+                retry_at,
+            )
             return True
-        reply = self.companion.reply(text)
+        history = self.ledger.companion_history(context_key)
+        reply = None
+        if self.settings.companion_enabled:
+            reply = self.companion.reply(text, history=history, group=is_group)
         if not reply:
-            return False
+            reply = COMPANION_FALLBACK_REPLY
         status, _payload = self.replies.enqueue(
             receiver=chat_name,
             messages=[brief_reply(reply)],
@@ -447,10 +603,25 @@ class BridgeRuntime:
         )
         if status in {200, 202}:
             self.ledger.record_companion_reply(context_key, reply)
+            if is_group:
+                self.ledger.record_companion_reply(desk_group_key(chat_name=chat_name), reply)
+            self.ledger.append_companion_history(context_key, role="user", text=text)
+            self.ledger.append_companion_history(context_key, role="assistant", text=reply)
             self.ledger.update_inbound(
                 row["event_id"],
                 delivery_status="delivered",
                 last_error=None,
             )
+            LOGGER.info(
+                "companion replied event_id=%s chat=%s context=%s",
+                str(row["event_id"])[:12],
+                chat_name,
+                context_key,
+            )
             return True
+        LOGGER.info(
+            "companion enqueue failed event_id=%s status=%s",
+            str(row["event_id"])[:12],
+            status,
+        )
         return True

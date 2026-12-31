@@ -131,8 +131,14 @@ def test_desk_prompt_is_restrained_and_request_disables_thinking():
 def test_desk_context_keys_isolate_private_users_and_groups():
     assert desk_context_key(chat_name="Tt", is_group=False) == "private:Tt"
     assert desk_context_key(chat_name="Ann", is_group=False) == "private:Ann"
-    assert desk_context_key(chat_name="Zacks网球交流", is_group=True) == "group:Zacks网球交流"
-    assert desk_context_key(chat_name="Zacks训练营", is_group=True) == "group:Zacks训练营"
+    assert (
+        desk_context_key(chat_name="Zacks网球交流", is_group=True, sender="Alice")
+        == "group:Zacks网球交流:Alice"
+    )
+    assert (
+        desk_context_key(chat_name="Zacks训练营", is_group=True, sender="Bob")
+        == "group:Zacks训练营:Bob"
+    )
     assert desk_context_key(chat_name="Tt", is_group=False) != desk_context_key(
         chat_name="Tt", is_group=True
     )
@@ -194,6 +200,6 @@ def test_desk_rate_limit_does_not_mix_private_users_or_groups(tmp_path):
     assert [call["receiver"] for call in sender.calls] == ["Tt", "Ann", "Zacks网球交流"]
     assert ledger.last_companion_reply("private:Tt")
     assert ledger.last_companion_reply("private:Ann")
-    assert ledger.last_companion_reply("group:Zacks网球交流")
+    assert ledger.last_companion_reply("group:Zacks网球交流:Alice")
     assert ledger.last_companion_reply("private:Zacks网球交流") == ""
     assert brief_reply(COMPANION_FALLBACK_REPLY) == COMPANION_FALLBACK_REPLY

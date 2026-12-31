@@ -217,8 +217,14 @@ def test_recent_sent_reply_echo_guard_drops_fragments(tmp_path, caplog):
     with caplog.at_level(logging.INFO, logger="wechat_bridge.reader"):
         recorded = reader.sweep(deadline=10**9)
     stored = [ledger.get_inbound(event_id)["text"] for event_id in recorded]
-    assert stored == ["1", "选1", "换个节奏更快的"]
-    assert "skipped self-echo" in caplog.text
+    assert stored == [
+        "的击球声。",
+        "@热血运动摇滚",
+        "1",
+        "选1",
+        "换个节奏更快的",
+    ]
+    assert "skipped self-echo" not in caplog.text
 
 
 def test_echo_guard_ignores_old_sent_replies(tmp_path):

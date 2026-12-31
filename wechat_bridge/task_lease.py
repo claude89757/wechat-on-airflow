@@ -230,13 +230,15 @@ class TaskLeaseService:
             caption=caption,
             filename=filename,
             idempotency_key=key,
+            task_id=str(task["task_id"]),
+            sender=str(task["sender"]),
         )
         if status == 200:
             self.ledger.consume_task_lease(
                 str(task["task_id"]),
                 idempotency_key=key,
             )
-            self.ledger.close_video_sessions_for_chat(bound_receiver)
+            self.ledger.close_video_session_for_task(str(task["task_id"]))
             self.ledger.forget_issued_lease_token(str(task["task_id"]))
             return status, payload
         if status == 202:
@@ -247,7 +249,7 @@ class TaskLeaseService:
                 str(task["task_id"]),
                 idempotency_key=key,
             )
-            self.ledger.close_video_sessions_for_chat(bound_receiver)
+            self.ledger.close_video_session_for_task(str(task["task_id"]))
             self.ledger.forget_issued_lease_token(str(task["task_id"]))
             return status, payload
         self.ledger.release_task_lease_reservation(str(task["task_id"]))

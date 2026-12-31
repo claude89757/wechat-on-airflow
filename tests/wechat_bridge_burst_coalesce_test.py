@@ -44,9 +44,9 @@ class RecordingCompanion(CompanionAgent):
         super().__init__(**kwargs)
         self.seen: list[str] = []
 
-    def reply(self, user_text: str) -> str | None:
+    def reply(self, user_text: str, **kwargs) -> str | None:
         self.seen.append(user_text)
-        return super().reply(user_text)
+        return super().reply(user_text, **kwargs)
 
 
 def _settings(tmp_path, **overrides) -> BridgeSettings:
@@ -218,7 +218,7 @@ def test_stale_pre_video_text_is_superseded_and_does_not_consume_turns(tmp_path)
 
 
 def test_webhook_path_coalesces_pending_texts_into_one_turn(tmp_path):
-    runtime, ledger, _sender, companion = _runtime(tmp_path, companion_enabled=False)
+    runtime, ledger, sender, companion = _runtime(tmp_path, companion_enabled=False)
     runtime.reader.notification_surface = FakeSurface(
         [
             _text("ji", received_at="2026-12-30T13:23:00Z", fingerprint="hook-ji"),
@@ -236,12 +236,13 @@ def test_webhook_path_coalesces_pending_texts_into_one_turn(tmp_path):
         runtime._deliver_webhooks()
     stored = [ledger.get_inbound(event_id) for event_id in recorded]
     assert all(row is not None and row["delivery_status"] == "delivered" for row in stored)
-    assert len(delivered) == 1
-    assert delivered[0]["text"] == "ji\nhi\n在么"
+    assert delivered == []
     assert companion.seen == []
+    assert sender.calls
+    assert sender.calls[0]["messages"] == [COMPANION_FALLBACK_REPLY]
     with patch("wechat_bridge.runtime.deliver_with_retry", side_effect=fake_deliver):
         runtime._deliver_webhooks()
-    assert len(delivered) == 1
+    assert delivered == []
 
 
 def test_desk_prompt_forbids_call_center_openings_and_stays_concise():
