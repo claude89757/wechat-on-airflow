@@ -93,6 +93,16 @@ CHAT_LIST_TITLE_PITCH = 70
 CHAT_LIST_ROW_PAD = 28
 DIRECT_CHAT_TAP_WAIT_SECONDS = 0.7
 DEFAULT_FULL_SCAN_INTERVAL_SECONDS = 300
+WECHAT_PACKAGE = "com.tencent.mm"
+WECHAT_LAUNCHER_ACTIVITY = ".ui.LauncherUI"
+WECHAT_LAUNCHER_COMPONENT = "com.tencent.mm/.ui.LauncherUI"
+LAUNCHER_UI_RECOVERY_SLEEP_SECONDS = 0.6
+ADB_CURRENT_ACTIVITY_TIMEOUT_SECONDS = 5
+ADB_LAUNCHER_RECOVERY_TIMEOUT_SECONDS = 8
+_WECHAT_COMPONENT_PATTERN = re.compile(r"(com\.tencent\.mm)/([A-Za-z0-9._$]+)")
+_CURRENT_FOCUS_LINE_PATTERN = re.compile(r"mCurrentFocus")
+_RESUMED_ACTIVITY_LINE_PATTERN = re.compile(r"(?:mResumedActivity|topResumedActivity)")
+_FOCUSED_APP_LINE_PATTERN = re.compile(r"mFocusedApp")
 
 
 @dataclass(frozen=True)
@@ -354,12 +364,104 @@ class AppiumChatSurface:
         except Exception:
             LOGGER.warning("unable to bring WeChat to the foreground")
 
+    def _driver_current_activity(self) -> str | None:
+        driver = getattr(getattr(self, "operator", None), "driver", None)
+        if driver is None:
+            return None
+        try:
+            raw = driver.current_activity
+        except Exception:
+            return None
+        value = str(raw or "").strip()
+        return value or None
+
+    def _adb_current_activity(self) -> str | None:
+        serial = str(getattr(self, "device_name", "") or "").strip()
+        if not serial:
+            return None
+        try:
+            dump = adb_ok(
+                serial,
+                "shell",
+                "dumpsys",
+                "window",
+                timeout=ADB_CURRENT_ACTIVITY_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            return None
+        parsed = parse_wechat_activity_from_adb_dump(dump)
+        return parsed or None
+
+    def _current_wechat_activity(self) -> str | None:
+        driver_activity = self._driver_current_activity()
+        if driver_activity:
+            return driver_activity
+        return self._adb_current_activity()
+
+    def _invalidate_chat_list_cache(self) -> None:
+        self._ensure_scan_state()
+        self._chat_list_rows = []
+        self._chat_list_scanned = False
+        self._chat_list_readable = False
+        self._chat_list_dirty = True
+        self._verified_chat_png = b""
+
+    def _recover_wechat_launcher_ui(self, *, reason: str, observed_activity: str = "") -> None:
+        LOGGER.warning(
+            "recovering WeChat to LauncherUI reason=%s observed_activity=%s",
+            reason,
+            observed_activity or "<unknown>",
+        )
+        serial = str(getattr(self, "device_name", "") or "").strip()
+        if serial:
+            try:
+                adb_ok(
+                    serial,
+                    "shell",
+                    "am",
+                    "start",
+                    "-n",
+                    WECHAT_LAUNCHER_COMPONENT,
+                    "--activity-clear-top",
+                    "--activity-single-top",
+                    timeout=ADB_LAUNCHER_RECOVERY_TIMEOUT_SECONDS,
+                )
+                time.sleep(LAUNCHER_UI_RECOVERY_SLEEP_SECONDS)
+            except Exception as exc:
+                LOGGER.warning(
+                    "WeChat LauncherUI ADB recovery failed error=%s",
+                    type(exc).__name__,
+                )
+        self._invalidate_chat_list_cache()
+
+    def _ensure_wechat_launcher_ui(
+        self,
+        *,
+        reason: str,
+        recover_if_unknown: bool = False,
+    ) -> bool:
+        activity = self._current_wechat_activity()
+        if activity and is_wechat_launcher_activity(activity):
+            return True
+        if activity or recover_if_unknown:
+            self._recover_wechat_launcher_ui(
+                reason=reason,
+                observed_activity=activity or "",
+            )
+        return False
+
     def _return_to_chats(self) -> None:
+        failed = False
         try:
             self.operator.return_to_chats()
         except Exception:
             LOGGER.info("return to chat list skipped")
+            failed = True
         self._ensure_scan_state()
+        self._ensure_wechat_launcher_ui(
+            reason="return_to_chats_failed" if failed else "not_launcher_ui_after_return",
+            recover_if_unknown=failed,
+        )
         self._chat_list_dirty = True
 
     def note_tick_notifications(self, chat_names: Sequence[str]) -> None:
@@ -390,7 +492,7 @@ class AppiumChatSurface:
             self._return_to_chats()
         try:
             if not self.operator.is_at_main_page():
-                self.operator.return_to_chats()
+                self._return_to_chats()
             opened = self.operator.is_contact_in_recent_chats(chat_name)
             if not opened:
                 self.operator._search_and_open_chat(chat_name)
@@ -400,11 +502,13 @@ class AppiumChatSurface:
                 chat_name,
                 type(exc).__name__,
             )
+            self._return_to_chats()
             return False
         self._open_via = "search"
         if self._header_matches(chat_name):
             return True
         LOGGER.warning("opened chat failed header verification chat=%s", chat_name)
+        self._return_to_chats()
         return False
 
     def _open_chat_by_row_tap(self, chat_name: str, row: ChatListRow) -> bool:
@@ -541,6 +645,7 @@ class AppiumChatSurface:
 
     def _ensure_fresh_chat_list(self) -> None:
         self._ensure_scan_state()
+        self._ensure_wechat_launcher_ui(reason="chat_list_scan_not_launcher_ui")
         if self._chat_list_scanned and not self._chat_list_dirty:
             return
         self._ensure_wechat_foreground()
@@ -549,6 +654,7 @@ class AppiumChatSurface:
 
     def _scan_chat_list(self) -> list[ChatListRow]:
         self._ensure_scan_state()
+        self._ensure_wechat_launcher_ui(reason="chat_list_scan_not_launcher_ui")
         started = time.monotonic()
         png = self._screenshot_png()
         rows: list[ChatListRow] = []
@@ -924,6 +1030,54 @@ class AppiumChatSurface:
         recorder = getattr(ledger, "record_chat_list_scan", None)
         if callable(recorder):
             recorder(chat_name, preview_digest=digest, last_scanned_at=scanned_at)
+
+
+def normalize_wechat_activity(activity: str) -> str:
+    value = str(activity or "").strip()
+    if not value:
+        return ""
+    if "/" in value:
+        package, _, remainder = value.partition("/")
+        package = package.strip()
+        remainder = remainder.strip()
+        if package and package != WECHAT_PACKAGE:
+            return value
+        value = remainder
+    if value.startswith(f"{WECHAT_PACKAGE}."):
+        value = value[len(WECHAT_PACKAGE) :]
+    elif value == WECHAT_PACKAGE:
+        return ""
+    if value.startswith("ui."):
+        value = f".{value}"
+    return value
+
+
+def is_wechat_launcher_activity(activity: str | None) -> bool:
+    return normalize_wechat_activity(activity or "") == WECHAT_LAUNCHER_ACTIVITY
+
+
+def parse_wechat_activity_from_adb_dump(dump: str) -> str:
+    current_focus: list[str] = []
+    resumed: list[str] = []
+    focused_app: list[str] = []
+    fallback: list[str] = []
+    for line in str(dump or "").splitlines():
+        match = _WECHAT_COMPONENT_PATTERN.search(line)
+        if match is None:
+            continue
+        component = f"{match.group(1)}/{match.group(2)}"
+        if _CURRENT_FOCUS_LINE_PATTERN.search(line):
+            current_focus.append(component)
+        elif _RESUMED_ACTIVITY_LINE_PATTERN.search(line):
+            resumed.append(component)
+        elif _FOCUSED_APP_LINE_PATTERN.search(line):
+            focused_app.append(component)
+        else:
+            fallback.append(component)
+    for candidates in (current_focus, resumed, focused_app, fallback):
+        if candidates:
+            return candidates[0]
+    return ""
 
 
 def parse_recent_chat_names(source: str) -> list[str]:
