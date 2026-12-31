@@ -134,8 +134,31 @@ class TaskLeaseService:
             public_base_url=self.settings.public_base_url,
         )
 
+    def _parent_video_readiness(self, event_id: str) -> str:
+        """Return 'ready', 'pending', or 'invalid' for a parent video event."""
+        if not event_id:
+            return "invalid"
+        parent = self.ledger.get_inbound(event_id)
+        if parent is None:
+            # Admin-minted or synthetic task leases/sessions have no inbound_events row.
+            return "ready"
+        if str(parent.get("message_type") or "") != "video":
+            return "ready"
+        status = str(parent.get("delivery_status") or "")
+        if status in {"pending_export", "pending_pair", "pending_upload"}:
+            return "pending"
+        if status in {"export_failed", "quota_blocked", "ignored", "failed"}:
+            return "invalid"
+        if (
+            self.settings.drive_configured
+            and self.settings.worker_dispatch_enabled
+            and not str(parent.get("google_drive_file_id") or "").strip()
+        ):
+            return "pending"
+        return "ready"
+
     def route_follow_up_text(self, row: dict[str, Any]) -> str:
-        """Return webhook, companion, or session for a follow-up text event."""
+        """Return webhook, companion, session, or wait_for_video for a follow-up text event."""
         self.ledger.expire_stale_task_leases()
         chat_name = str(row.get("chat_name") or "")
         sender = str(row.get("sender") or "")
@@ -147,10 +170,23 @@ class TaskLeaseService:
             return "companion"
         task = self.ledger.get_active_task_lease(chat_name=chat_name, sender=sender)
         if task is None:
-            if self.ledger.has_active_video_session(chat_name=chat_name, sender=sender):
+            session = self.ledger.get_active_video_session(chat_name=chat_name, sender=sender)
+            if session is not None:
                 latest = self.ledger.get_latest_task_lease(chat_name=chat_name, sender=sender)
                 if latest is None:
-                    return "session"
+                    readiness = self._parent_video_readiness(str(session.get("event_id") or ""))
+                    if readiness == "ready":
+                        return "session"
+                    if readiness == "pending":
+                        return "wait_for_video"
+                    self.ledger.close_video_session_for_event(str(session.get("event_id") or ""))
+            return "companion"
+        readiness = self._parent_video_readiness(str(task.get("event_id") or ""))
+        if readiness == "pending":
+            return "wait_for_video"
+        if readiness == "invalid":
+            self.ledger.expire_task_lease(str(task["task_id"]), reason="parent_video_unavailable")
+            self.ledger.close_video_session_for_event(str(task["event_id"]))
             return "companion"
         if str(task.get("last_turn_event_id") or "") == event_id:
             return "webhook"
