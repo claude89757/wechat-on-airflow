@@ -26,9 +26,10 @@ VISUAL_OCR_TIMEOUT_SECONDS = 20
 CHAT_VIEWPORT = (0.0, 0.105, 1.0, 0.925)
 # Exclude the unread-count badge, back arrow, "..." menu, status bar, and chat content.
 CHAT_HEADER_VIEWPORT = (0.20, 0.045, 0.80, 0.095)
-# Main chat list: skip avatars, keep titles/previews/timestamps, drop search and tabs.
-CHAT_LIST_VIEWPORT = (0.16, 0.13, 0.96, 0.91)
-CHAT_LIST_UNREAD_MIN_PIXELS = 8
+# Main chat list: skip avatars and unread badges (x<=184 on 1080px), keep titles/previews/timestamps.
+CHAT_LIST_VIEWPORT = (0.175, 0.13, 0.96, 0.91)
+CHAT_LIST_UNREAD_MIN_PIXELS = 36
+CHAT_LIST_AVATAR_LEFT_RATIO = 0.095
 CHAT_LIST_AVATAR_RIGHT_RATIO = 0.22
 CHAT_LIST_UNREAD_BAND_RATIO = 0.62
 VISUAL_OCR_OEM = "1"
@@ -123,10 +124,13 @@ _OCR_NOISE_SYMBOLS = frozenset("|°+=＝·•")
 _OCR_WORD_LIKE_TOKEN = re.compile(r"[A-Za-z0-9]{2,}")
 _OCR_ALNUM_CORE = re.compile(r"[A-Za-z0-9]+")
 _OCR_DASH_BOX_PATTERN = re.compile(r"[—–―−‐‑‒─━═]+")
-_SHORT_USER_REPLY_WORDS = frozenset({"ok", "yes", "bgm"})
+_SHORT_USER_REPLY_WORDS = frozenset({"ok", "yes", "no", "hi", "bgm"})
 OCR_STRETCHED_ASCII_CHAR_ASPECT_MIN = 0.95
 OCR_STRETCHED_ASCII_MIN_HEIGHT = 18
 OCR_LOW_CONFIDENCE_ASCII_MAX = 45.0
+OCR_SHORT_UPPER_ASCII_MAX_LEN = 4
+OCR_SHORT_UPPER_ASCII_CHAR_ASPECT_MIN = 0.62
+OCR_SHORT_UPPER_ASCII_CONF_MAX = 85.0
 
 
 @dataclass(frozen=True)
@@ -470,6 +474,15 @@ def is_suspicious_ascii_ocr_box(box: OcrBox) -> bool:
     ):
         char_aspect = box.width / (len(stripped) * box.height)
         if char_aspect >= OCR_STRETCHED_ASCII_CHAR_ASPECT_MIN:
+            return True
+        if (
+            2 <= len(stripped) <= OCR_SHORT_UPPER_ASCII_MAX_LEN
+            and stripped.isascii()
+            and stripped.isalpha()
+            and stripped.isupper()
+            and char_aspect >= OCR_SHORT_UPPER_ASCII_CHAR_ASPECT_MIN
+            and (box.conf is None or box.conf < OCR_SHORT_UPPER_ASCII_CONF_MAX)
+        ):
             return True
     return False
 
@@ -902,6 +915,7 @@ def run_tesseract_tsv(
     timeout: int = VISUAL_OCR_TIMEOUT_SECONDS,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     psm: str = "6",
+    lang: str = "chi_sim+eng",
 ) -> str:
     try:
         result = runner(
@@ -910,7 +924,7 @@ def run_tesseract_tsv(
                 str(image_path),
                 "stdout",
                 "-l",
-                "chi_sim+eng",
+                lang,
                 "--oem",
                 VISUAL_OCR_OEM,
                 "--psm",
@@ -1119,6 +1133,7 @@ def chat_list_row_has_unread(
         return False
     _left, top, _right, bottom = row_bounds
     scan_right = min(width, max(round(width * CHAT_LIST_AVATAR_RIGHT_RATIO), 1))
+    scan_left = min(max(round(width * CHAT_LIST_AVATAR_LEFT_RATIO), 0), scan_right)
     scan_top = min(max(top, 0), height)
     row_height = max(bottom - top, 1)
     scan_bottom = min(
@@ -1127,7 +1142,7 @@ def chat_list_row_has_unread(
     hits = 0
     for y in range(scan_top, scan_bottom):
         row = y * width
-        for x in range(0, scan_right):
+        for x in range(scan_left, scan_right):
             pixel = pixels[row + x]
             if len(pixel) < 3:
                 continue
@@ -2687,15 +2702,7 @@ def _cached_white_bubble_ocr(key: str) -> str | None:
     return _WHITE_BUBBLE_OCR_CACHE[key]
 
 
-def _ocr_padded_white_bubble(
-    cropped: Any,
-    *,
-    runner: Callable[..., subprocess.CompletedProcess[str]],
-) -> str:
-    with tempfile.TemporaryDirectory() as tmp:
-        image_path = Path(tmp) / "bubble.png"
-        _prepare_ocr_image(cropped).save(image_path)
-        tsv = run_tesseract_tsv(image_path, runner=runner, psm="6")
+def _extract_white_bubble_text_from_tsv(tsv: str) -> str:
     lines = [
         item
         for item in parse_tesseract_tsv(tsv)
@@ -2712,12 +2719,40 @@ def _ocr_padded_white_bubble(
     return text
 
 
+def _ocr_padded_white_bubble(
+    cropped: Any,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        image_path = Path(tmp) / "bubble.png"
+        _prepare_ocr_image(cropped).save(image_path)
+        tsv = run_tesseract_tsv(image_path, runner=runner, psm="6")
+        text = _extract_white_bubble_text_from_tsv(tsv)
+        if text:
+            return text
+        zh_tsv = run_tesseract_tsv(image_path, runner=runner, psm="7", lang="chi_sim")
+        return _extract_white_bubble_text_from_tsv(zh_tsv)
+
+
 def _bubble_overlaps_bounds(bubble: ChatBubble, bounds: tuple[int, int, int, int]) -> bool:
     return (
         _overlap_ratio((bubble.left, bubble.top, bubble.right, bubble.bottom), bounds)
         > WHITE_BUBBLE_OVERLAP_RATIO
         or _overlap_ratio(bounds, (bubble.left, bubble.top, bubble.right, bubble.bottom))
         > WHITE_BUBBLE_OVERLAP_RATIO
+    )
+
+
+def _is_suspicious_chat_bubble(bubble: ChatBubble) -> bool:
+    return is_garbled_ocr_text(bubble.text) or is_suspicious_ascii_ocr_box(
+        OcrBox(
+            text=bubble.text,
+            left=bubble.left,
+            top=bubble.top,
+            right=bubble.right,
+            bottom=bubble.bottom,
+        )
     )
 
 
@@ -2729,7 +2764,7 @@ def _has_usable_left_text_bubble(
         bubble.side == "left"
         and bubble.message_type in {"text", "voice"}
         and bubble.text.strip()
-        and not is_garbled_ocr_text(bubble.text)
+        and not _is_suspicious_chat_bubble(bubble)
         and _bubble_overlaps_bounds(bubble, bounds)
         for bubble in bubbles
     )
@@ -2782,7 +2817,7 @@ def apply_incoming_white_bubble_fallback(
             if not (
                 bubble.side == "left"
                 and bubble.message_type == "text"
-                and is_garbled_ocr_text(bubble.text)
+                and _is_suspicious_chat_bubble(bubble)
                 and any(_bubble_overlaps_bounds(bubble, bounds) for bounds in missing)
             )
         ]
