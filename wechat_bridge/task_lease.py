@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import quote
 
 from wechat_bridge.ledger import BridgeLedger, hash_lease_token, utc_now
+from wechat_bridge.matching import is_ephemeral_group_identity
 from wechat_bridge.settings import BridgeSettings
 from wechat_bridge.video_callback import VideoCallbackService, callback_idempotency_key
 
@@ -139,6 +140,11 @@ class TaskLeaseService:
         chat_name = str(row.get("chat_name") or "")
         sender = str(row.get("sender") or "")
         event_id = str(row.get("event_id") or "")
+        if is_ephemeral_group_identity(
+            is_group=bool(row.get("is_group")),
+            sender=sender,
+        ):
+            return "companion"
         task = self.ledger.get_active_task_lease(chat_name=chat_name, sender=sender)
         if task is None:
             if self.ledger.has_active_video_session(chat_name=chat_name, sender=sender):
@@ -150,7 +156,7 @@ class TaskLeaseService:
             return "webhook"
         if int(task["turn_count"]) >= int(task["max_turns"]):
             self.ledger.expire_task_lease(str(task["task_id"]), reason="max_turns")
-            self.ledger.close_video_session(chat_name=chat_name, sender=sender)
+            self.ledger.close_video_session_for_event(str(task["event_id"]))
             return "companion"
         self.ledger.record_task_follow_up(str(task["task_id"]), event_id=event_id)
         return "webhook"

@@ -77,7 +77,13 @@ class ReplyService:
 
     def dispatch_due(self) -> None:
         for row in self.ledger.due_replies():
-            self.dispatch(row["idempotency_key"])
+            try:
+                self.dispatch(row["idempotency_key"])
+            except Exception:
+                LOGGER.exception(
+                    "reply dispatch isolated failure key=%s",
+                    str(row.get("idempotency_key") or "")[:12],
+                )
 
     def dispatch(self, idempotency_key: str) -> dict[str, Any]:
         row = self.ledger.begin_reply_dispatch(idempotency_key)

@@ -35,7 +35,7 @@ def short_task_label(task: str | None, *, fallback: str = DEFAULT_TASK_LABEL) ->
     return cleaned[:16]
 
 
-def short_id(value: str, *, length: int = 8) -> str:
+def short_id(value: str, *, length: int = 16) -> str:
     compact = _SHORT_ID_SAFE.sub("", value or "")
     if not compact:
         compact = "task"

@@ -110,6 +110,7 @@ class BridgeSettings:
     public_base_url: str = ""
     task_lease_ttl_seconds: int = 1800
     task_max_turns: int = 2
+    video_export_max_attempts: int = 3
 
     @property
     def chats_configured(self) -> bool:
@@ -255,6 +256,12 @@ def load_settings() -> BridgeSettings:
             2,
             minimum=0,
             maximum=20,
+        ),
+        video_export_max_attempts=_env_int(
+            "WECHAT_BRIDGE_VIDEO_EXPORT_MAX_ATTEMPTS",
+            3,
+            minimum=1,
+            maximum=10,
         ),
     )
 

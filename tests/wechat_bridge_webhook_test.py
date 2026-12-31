@@ -52,6 +52,8 @@ def test_webhook_headers_include_bearer_and_hmac():
     assert headers["Authorization"] == "Bearer secret"
     assert headers["X-Wechat-Bridge-Signature"] == f"sha256={expected}"
     assert headers["X-Wechat-Bridge-Signature"] == sign_body("secret", "1710000000", body)
+    keyed = webhook_headers("secret", body, timestamp="1710000000", idempotency_key="abc")
+    assert keyed["X-Idempotency-Key"] == "abc"
     assert b'"message_type":"text"' in body
 
 
@@ -69,6 +71,7 @@ def test_webhook_retries_transient_failures_then_succeeds():
     assert len(session.calls) == 3
     assert sleeps == [1.0, 2.0]
     assert session.calls[0]["headers"]["Authorization"] == "Bearer secret"
+    assert session.calls[0]["headers"]["X-Idempotency-Key"] == "abc"
 
 
 def test_webhook_does_not_retry_permanent_rejection():

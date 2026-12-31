@@ -461,10 +461,11 @@ def test_runtime_sweeps_when_only_group_prefixes_are_configured(tmp_path):
         runtime = BridgeRuntime(load_settings())
         called = {"sweep": False}
 
-        def mark_sweep(*, deadline):
+        def mark_notifications():
             called["sweep"] = True
             return []
 
-        runtime.reader.sweep = mark_sweep  # type: ignore[method-assign]
+        runtime.reader.collect_notifications = mark_notifications  # type: ignore[method-assign]
+        runtime.reader.chat_surface_factory = None
         runtime._sweep_phone()
         assert called["sweep"] is True

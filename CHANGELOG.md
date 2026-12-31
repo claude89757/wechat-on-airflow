@@ -39,6 +39,12 @@ and operational changes.
 
 ### Fixed
 
+- WeChat bridge now exports the inbound video that belongs to the recorded
+  event, keeps concurrent task leases alive until each callback finishes, and
+  isolates unknown group senders so they cannot share history, pairing, quota,
+  follow-ups, or cancel scope. The phone lock is released between chats, crash
+  recovery clears leaked callback reservations, and group `@Zacks 取消` cancels
+  only that member's active task.
 - WeChat bridge native album send now targets the half-sheet gallery's first
   tile, verifies the pushed video duration and WeChat-green checkbox/`发送(1)`
   pixels, dismisses the `退出后将不保留已选内容` confirmation, and stops video

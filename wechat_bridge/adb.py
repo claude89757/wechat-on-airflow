@@ -123,19 +123,26 @@ def _media_store_scan_file(device_name: str, remote_path: str, *, timeout: int) 
 
 def pull(device_name: str, remote_path: str, local_path: Path, *, timeout: int = 60) -> Path:
     local_path.parent.mkdir(parents=True, exist_ok=True)
-    result = run_adb(
-        device_name,
-        "pull",
-        remote_path,
-        str(local_path),
-        timeout=timeout,
-        text=True,
-    )
-    if result.returncode != 0 or not local_path.is_file():
-        stderr = result.stderr.strip() if isinstance(result.stderr, str) else ""
-        raise AdbError(stderr or f"failed to pull {remote_path}")
-    LOGGER.info("pulled WeChat media bytes=%s", local_path.stat().st_size)
-    return local_path
+    try:
+        result = run_adb(
+            device_name,
+            "pull",
+            remote_path,
+            str(local_path),
+            timeout=timeout,
+            text=True,
+        )
+        if result.returncode != 0 or not local_path.is_file():
+            stderr = result.stderr.strip() if isinstance(result.stderr, str) else ""
+            raise AdbError(stderr or f"failed to pull {remote_path}")
+        LOGGER.info("pulled WeChat media bytes=%s", local_path.stat().st_size)
+        return local_path
+    except Exception:
+        try:
+            local_path.unlink(missing_ok=True)
+        except OSError:
+            LOGGER.warning("partial adb pull cleanup failed path=%s", local_path.name)
+        raise
 
 
 def list_remote_files(device_name: str, remote_dir: str, *, timeout: int = 20) -> list[str]:
@@ -157,3 +164,38 @@ def list_remote_files(device_name: str, remote_dir: str, *, timeout: int = 20) -
         if path:
             files.append(path)
     return files
+
+
+def list_remote_files_with_mtime(
+    device_name: str,
+    remote_dir: str,
+    *,
+    timeout: int = 20,
+) -> dict[str, float]:
+    result = run_adb(
+        device_name,
+        "shell",
+        "find",
+        remote_dir,
+        "-type",
+        "f",
+        "-printf",
+        "%T@ %p\\n",
+        timeout=timeout,
+        text=True,
+    )
+    found: dict[str, float] = {}
+    if result.returncode == 0 and isinstance(result.stdout, str) and result.stdout.strip():
+        for line in result.stdout.splitlines():
+            stamp, _, path = line.strip().partition(" ")
+            if not path:
+                continue
+            try:
+                found[path] = float(stamp)
+            except ValueError:
+                found[path] = 0.0
+        if found:
+            return found
+    for path in list_remote_files(device_name, remote_dir, timeout=timeout):
+        found[path] = 0.0
+    return found

@@ -151,6 +151,7 @@ Required and optional names:
 | `WECHAT_BRIDGE_PUBLIC_BASE_URL` | Optional public origin used to build `callback_url`; live intended value `https://bridge.claude89757.cc` |
 | `WECHAT_BRIDGE_TASK_LEASE_TTL_SECONDS` | One-time callback lease TTL; default `1800` |
 | `WECHAT_BRIDGE_TASK_MAX_TURNS` | Follow-up text turns allowed while a video task is active; default `2` |
+| `WECHAT_BRIDGE_VIDEO_EXPORT_MAX_ATTEMPTS` | Video export retry cap; default `3`. Exhausted or ambiguous exports become `export_failed` |
 | `GROK_BOT_WEBHOOK_URL` | Grok Bot inbound webhook |
 | `GROK_BOT_WEBHOOK_SECRET` | Optional Bearer and HMAC secret |
 | `GOOGLE_DRIVE_AUTH_MODE` | `auto` (default), `oauth`, or `service_account` |

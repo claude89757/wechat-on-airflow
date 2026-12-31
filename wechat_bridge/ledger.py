@@ -30,6 +30,7 @@ INBOUND_STATUSES = {
     "superseded",
     "consumed",
     "rate_limited",
+    "export_failed",
 }
 CHAT_OPEN_BACKOFF_SECONDS = (120, 300, 900, 3600)
 COMPANION_HISTORY_TURNS = 6
@@ -254,7 +255,12 @@ class BridgeLedger:
                     is_group INTEGER NOT NULL DEFAULT 0,
                     mentioned_bot INTEGER NOT NULL DEFAULT 0,
                     paired_text TEXT,
-                    paired_event_id TEXT
+                    paired_event_id TEXT,
+                    bubble_left INTEGER NOT NULL DEFAULT 0,
+                    bubble_top INTEGER NOT NULL DEFAULT 0,
+                    bubble_right INTEGER NOT NULL DEFAULT 0,
+                    bubble_bottom INTEGER NOT NULL DEFAULT 0,
+                    duration_seconds INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS inbound_events_status_idx
                     ON inbound_events(delivery_status, next_attempt_at, created_at);
@@ -384,6 +390,11 @@ class BridgeLedger:
             "mentioned_bot": "INTEGER NOT NULL DEFAULT 0",
             "paired_text": "TEXT",
             "paired_event_id": "TEXT",
+            "bubble_left": "INTEGER NOT NULL DEFAULT 0",
+            "bubble_top": "INTEGER NOT NULL DEFAULT 0",
+            "bubble_right": "INTEGER NOT NULL DEFAULT 0",
+            "bubble_bottom": "INTEGER NOT NULL DEFAULT 0",
+            "duration_seconds": "INTEGER",
         }
         for name, declaration in additions.items():
             if name not in existing:
@@ -439,8 +450,9 @@ class BridgeLedger:
                         event_id, chat_name, sender, message_type, text, received_at,
                         local_file_path, google_drive_file_id, google_drive_web_view_link,
                         delivery_status, fingerprint, created_at, updated_at,
-                        is_group, mentioned_bot, paired_text, paired_event_id
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        is_group, mentioned_bot, paired_text, paired_event_id,
+                        bubble_left, bubble_top, bubble_right, bubble_bottom, duration_seconds
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         event_id,
@@ -460,6 +472,11 @@ class BridgeLedger:
                         1 if event.get("mentioned_bot") else 0,
                         event.get("paired_text"),
                         event.get("paired_event_id"),
+                        int(event.get("bubble_left") or event.get("left") or 0),
+                        int(event.get("bubble_top") or event.get("top") or 0),
+                        int(event.get("bubble_right") or event.get("right") or 0),
+                        int(event.get("bubble_bottom") or event.get("bottom") or 0),
+                        event.get("duration_seconds"),
                     ),
                 )
                 row = database.execute(
@@ -989,17 +1006,41 @@ class BridgeLedger:
         return stored
 
     def recover_interrupted_callbacks(self) -> int:
+        now = utc_now()
         with self.connection() as database:
-            changed = database.execute(
+            rows = database.execute(
                 """
-                UPDATE video_callbacks
-                SET status='submission_unknown', last_error='interrupted_dispatch',
-                    updated_at=?
+                SELECT idempotency_key, status, task_id FROM video_callbacks
                 WHERE status IN ('downloading', 'sending')
-                """,
-                (utc_now(),),
-            ).rowcount
-        return int(changed or 0)
+                """
+            ).fetchall()
+            if not rows:
+                return 0
+            for row in rows:
+                status = str(row["status"] or "")
+                next_status = "queued" if status == "downloading" else "submission_unknown"
+                last_error = (
+                    "interrupted_download" if status == "downloading" else "interrupted_dispatch"
+                )
+                database.execute(
+                    """
+                    UPDATE video_callbacks
+                    SET status=?, last_error=?, updated_at=?
+                    WHERE idempotency_key=?
+                    """,
+                    (next_status, last_error, now, row["idempotency_key"]),
+                )
+                task_id = str(row["task_id"] or "")
+                if task_id:
+                    database.execute(
+                        """
+                        UPDATE task_leases
+                        SET reserved=0, updated_at=?
+                        WHERE task_id=? AND state IN ('awaiting_option', 'processing')
+                        """,
+                        (now, task_id),
+                    )
+        return len(rows)
 
     def get_user_quota(self, user_key: str, *, free_limit: int) -> dict[str, Any]:
         now = utc_now()
@@ -1163,7 +1204,7 @@ class BridgeLedger:
         now = datetime.now(UTC)
         expires = (now + timedelta(seconds=max(ttl_seconds, 60))).replace(microsecond=0)
         stamp = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
-        session_key = f"{chat_name}\0{sender}"
+        session_key = event_id or f"{chat_name}\0{sender}"
         with self.connection() as database:
             database.execute(
                 """
@@ -1171,6 +1212,8 @@ class BridgeLedger:
                     session_key, chat_name, sender, event_id, status, expires_at, created_at, updated_at
                 ) VALUES (?,?,?,?, 'active', ?, ?, ?)
                 ON CONFLICT(session_key) DO UPDATE SET
+                    chat_name=excluded.chat_name,
+                    sender=excluded.sender,
                     event_id=excluded.event_id,
                     status='active',
                     expires_at=excluded.expires_at,
@@ -1188,22 +1231,32 @@ class BridgeLedger:
             )
 
     def get_active_video_session(self, *, chat_name: str, sender: str) -> dict[str, Any] | None:
-        session_key = f"{chat_name}\0{sender}"
         now = utc_now()
         with self.connection() as database:
             row = database.execute(
                 """
                 SELECT * FROM video_sessions
-                WHERE session_key=?
+                WHERE chat_name=? AND sender=? AND status='active' AND expires_at > ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
                 """,
-                (session_key,),
+                (chat_name, sender, now),
             ).fetchone()
         if row is None:
             return None
-        current = dict(row)
-        if str(current["status"]) != "active" or str(current["expires_at"]) <= now:
-            return None
-        return current
+        return dict(row)
+
+    def get_video_session_by_event(self, event_id: str) -> dict[str, Any] | None:
+        now = utc_now()
+        with self.connection() as database:
+            row = database.execute(
+                """
+                SELECT * FROM video_sessions
+                WHERE event_id=? AND status='active' AND expires_at > ?
+                """,
+                (event_id, now),
+            ).fetchone()
+        return dict(row) if row else None
 
     def has_active_video_session(self, *, chat_name: str, sender: str) -> bool:
         return self.get_active_video_session(chat_name=chat_name, sender=sender) is not None
@@ -1212,7 +1265,20 @@ class BridgeLedger:
         task = self.get_task_lease(task_id)
         if task is None:
             return
-        self.close_video_session(chat_name=str(task["chat_name"]), sender=str(task["sender"]))
+        self.close_video_session_for_event(str(task["event_id"]))
+
+    def close_video_session_for_event(self, event_id: str) -> None:
+        if not event_id:
+            return
+        with self.connection() as database:
+            database.execute(
+                """
+                UPDATE video_sessions
+                SET status='closed', updated_at=?
+                WHERE event_id=? AND status='active'
+                """,
+                (utc_now(), event_id),
+            )
 
     def close_video_sessions_for_chat(self, chat_name: str) -> None:
         with self.connection() as database:
@@ -1276,7 +1342,7 @@ class BridgeLedger:
                 """
                 SELECT * FROM task_leases
                 WHERE chat_name=? AND sender=?
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, rowid DESC
                 LIMIT 1
                 """,
                 (chat_name, sender),
@@ -1294,7 +1360,7 @@ class BridgeLedger:
                   AND state IN ({placeholders})
                   AND expires_at > ?
                   AND uses_count < max_uses
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, rowid DESC
                 LIMIT 1
                 """,
                 (chat_name, sender, *ACTIVE_TASK_LEASE_STATES, now),
@@ -1307,7 +1373,7 @@ class BridgeLedger:
         with self.connection() as database:
             rows = database.execute(
                 f"""
-                SELECT task_id, chat_name, sender FROM task_leases
+                SELECT task_id, chat_name, sender, event_id FROM task_leases
                 WHERE state IN ({placeholders})
                   AND expires_at <= ?
                 """,
@@ -1325,7 +1391,11 @@ class BridgeLedger:
                 (now, *ACTIVE_TASK_LEASE_STATES, now),
             )
         for row in rows:
-            self.close_video_session(chat_name=str(row["chat_name"]), sender=str(row["sender"]))
+            event_id = str(row["event_id"] or "")
+            if event_id:
+                self.close_video_session_for_event(event_id)
+            else:
+                self.close_video_session(chat_name=str(row["chat_name"]), sender=str(row["sender"]))
             self.forget_issued_lease_token(str(row["task_id"]))
         return len(rows)
 
@@ -1418,16 +1488,6 @@ class BridgeLedger:
                             "DELETE FROM task_leases WHERE event_id=?",
                             (event_id,),
                         )
-                else:
-                    database.execute(
-                        """
-                        UPDATE task_leases
-                        SET state='expired', reserved=0, updated_at=?
-                        WHERE chat_name=? AND sender=?
-                          AND state IN ('awaiting_option', 'processing')
-                        """,
-                        (stamp, chat_name, sender),
-                    )
                 database.execute(
                     """
                     INSERT INTO task_leases(
