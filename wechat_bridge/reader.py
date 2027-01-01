@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from difflib import SequenceMatcher
 from typing import Any, Protocol
 
 from wechat_bridge.adb import AdbError, adb_ok
@@ -2504,8 +2505,57 @@ def _bounds_value(bounds: str, index: int) -> int:
     return int(match.group(index + 1))
 
 
+_VISUAL_JITTER_STRIP_RE = re.compile(r"[\s.,，。…!?！？:：'\"·•~～\-_]+")
+
+
 def normalize_visual_text(text: str) -> str:
     return " ".join((text or "").split()).casefold()
+
+
+def _normalize_visual_text_loose(text: str) -> str:
+    return _VISUAL_JITTER_STRIP_RE.sub("", normalize_visual_text(text))
+
+
+def _text_bounds_compatible_for_scroll_shift(bubble: IncomingMessage, snapshot: dict) -> bool:
+    bw = max(bubble.right - bubble.left, 0)
+    bh = max(bubble.bottom - bubble.top, 0)
+    snap_left = int(snapshot.get("left") or 0)
+    snap_top = int(snapshot.get("top") or 0)
+    sw = max(int(snapshot.get("right") or 0) - snap_left, 0)
+    sh = max(int(snapshot.get("bottom") or 0) - snap_top, 0)
+    if bw == 0 or bh == 0 or sw == 0 or sh == 0:
+        return False
+    if abs(bubble.left - snap_left) > 24:
+        return False
+    if abs(bw - sw) > 28 or abs(bh - sh) > 28:
+        return False
+    return bubble.top <= snap_top + 40
+
+
+def _text_sender_compatible(bubble: IncomingMessage, snapshot: dict) -> bool:
+    b_sender = (bubble.sender or "").strip()
+    s_sender = str(snapshot.get("sender") or "").strip()
+    if b_sender and s_sender and b_sender != "unknown" and s_sender != "unknown":
+        return b_sender.casefold() == s_sender.casefold()
+    return True
+
+
+def _text_ocr_jitter_matches(bubble: IncomingMessage, snapshot: dict) -> bool:
+    if bubble.message_type != "text" or str(snapshot.get("message_type") or "text") != "text":
+        return False
+    if not _text_sender_compatible(bubble, snapshot):
+        return False
+    if not _text_bounds_compatible_for_scroll_shift(bubble, snapshot):
+        return False
+    left_loose = _normalize_visual_text_loose(bubble.text)
+    right_loose = _normalize_visual_text_loose(str(snapshot.get("text") or ""))
+    if not left_loose or not right_loose:
+        return False
+    if left_loose == right_loose:
+        return True
+    if min(len(left_loose), len(right_loose)) < 8:
+        return False
+    return SequenceMatcher(None, left_loose, right_loose).ratio() >= 0.88
 
 
 def _visual_identity(message_type: str, text: str) -> tuple[str, str]:
@@ -2565,20 +2615,29 @@ def _align_visual_duplicates(
         else:
             unmatched_current.append(bubble)
     for bubble in unmatched_current:
-        if bubble.message_type != "video":
+        if bubble.message_type == "video":
+            matched_idx = None
+            for idx, item in enumerate(unmatched_baseline):
+                if str(item.get("message_type") or "") != "video":
+                    continue
+                if _video_placeholder_matches_duration(
+                    bubble.text, str(item.get("text") or "")
+                ) and _video_bounds_compatible(bubble, item):
+                    matched_idx = idx
+                    break
+            if matched_idx is not None:
+                unmatched_baseline.pop(matched_idx)
+                skipped.add(id(bubble))
             continue
-        matched_idx = None
-        for idx, item in enumerate(unmatched_baseline):
-            if str(item.get("message_type") or "") != "video":
-                continue
-            if _video_placeholder_matches_duration(
-                bubble.text, str(item.get("text") or "")
-            ) and _video_bounds_compatible(bubble, item):
-                matched_idx = idx
-                break
-        if matched_idx is not None:
-            unmatched_baseline.pop(matched_idx)
-            skipped.add(id(bubble))
+        if bubble.message_type == "text":
+            matched_idx = None
+            for idx, item in enumerate(unmatched_baseline):
+                if _text_ocr_jitter_matches(bubble, item):
+                    matched_idx = idx
+                    break
+            if matched_idx is not None:
+                unmatched_baseline.pop(matched_idx)
+                skipped.add(id(bubble))
     return skipped
 
 

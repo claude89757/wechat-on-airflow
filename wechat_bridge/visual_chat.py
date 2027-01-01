@@ -1363,14 +1363,64 @@ def _boxes_overlap_x(left: OcrBox, right: OcrBox) -> bool:
     return not (left.right < right.left or right.right < left.left)
 
 
+QUOTE_BOX_GREY_MIN = 210
+QUOTE_BOX_GREY_MAX = 235
+QUOTE_BOX_GREY_FRACTION = 0.35
+
+
 def _is_chat_grey_pixel(pixel: tuple[int, int, int]) -> bool:
     red, green, blue = pixel
     return (
-        abs(red - 237) <= 18
-        and abs(green - 237) <= 18
-        and abs(blue - 237) <= 18
+        QUOTE_BOX_GREY_MIN <= red <= 245
+        and QUOTE_BOX_GREY_MIN <= green <= 245
+        and QUOTE_BOX_GREY_MIN <= blue <= 245
         and max(red, green, blue) - min(red, green, blue) <= 16
     )
+
+
+def _is_quote_box_grey_pixel(pixel: tuple[int, int, int]) -> bool:
+    red, green, blue = pixel
+    return (
+        QUOTE_BOX_GREY_MIN <= red <= QUOTE_BOX_GREY_MAX
+        and QUOTE_BOX_GREY_MIN <= green <= QUOTE_BOX_GREY_MAX
+        and QUOTE_BOX_GREY_MIN <= blue <= QUOTE_BOX_GREY_MAX
+        and max(red, green, blue) - min(red, green, blue) <= 16
+    )
+
+
+def box_has_quote_box_grey(
+    box: OcrBox,
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+) -> bool:
+    left = max(box.left - 4, 0)
+    top = max(box.top - 4, 0)
+    right = min(box.right + 4, width)
+    bottom = min(box.bottom + 4, height)
+    if right <= left or bottom <= top:
+        return False
+    quote_grey = 0
+    white = 0
+    green = 0
+    sampled = 0
+    for y in range(top, bottom, 2):
+        row = y * width
+        for x in range(left, right, 2):
+            pixel = pixels[row + x]
+            sampled += 1
+            if is_wechat_outgoing_green(pixel):
+                green += 1
+            elif _is_near_white_pixel(pixel):
+                white += 1
+            elif _is_quote_box_grey_pixel(pixel):
+                quote_grey += 1
+    if sampled <= 0:
+        return False
+    if green / sampled >= 0.15 or white / sampled >= 0.35:
+        return False
+    return (quote_grey / sampled) >= QUOTE_BOX_GREY_FRACTION
 
 
 def box_background_kind(
@@ -1512,6 +1562,8 @@ def _should_split_nickname_and_bubble(
         upper_kind = box_background_kind(upper, pixels, width=screen_width, height=screen_height)
         lower_kind = box_background_kind(lower, pixels, width=screen_width, height=screen_height)
         if upper_kind == "grey" and lower_kind in {"white", "unknown"}:
+            return True
+        if upper_kind in {"white", "green"} and lower_kind == "grey":
             return True
         if upper_kind == "white" and lower_kind == "white":
             return False
@@ -1823,6 +1875,17 @@ def cluster_ocr_bubbles(
         centered = side == "center" or CENTER_BAND[0] <= ratio <= CENTER_BAND[1]
         if is_time_divider(text, centered=centered):
             continue
+        if (
+            pixels is not None
+            and screen_height > 0
+            and box_has_quote_box_grey(
+                line,
+                pixels,
+                width=screen_width,
+                height=screen_height,
+            )
+        ):
+            continue
         usable.append(line)
 
     media_bubbles, usable = _collapse_ocr_lines_into_media_cards(
@@ -2028,8 +2091,14 @@ def cluster_ocr_bubbles(
             )
         )
     bubbles.sort(key=lambda item: (item.top, item.left))
-    return _mark_sender_label_bubbles(
+    marked = _mark_sender_label_bubbles(
         bubbles,
+        pixels=pixels,
+        screen_width=screen_width,
+        screen_height=screen_height,
+    )
+    return _drop_quote_reply_bubbles(
+        marked,
         pixels=pixels,
         screen_width=screen_width,
         screen_height=screen_height,
@@ -2167,6 +2236,48 @@ def _matching_media_region(
         ):
             return region
     return None
+
+
+def _drop_quote_reply_bubbles(
+    bubbles: Sequence[ChatBubble],
+    *,
+    pixels: Sequence[tuple[int, int, int]] | None,
+    screen_width: int,
+    screen_height: int,
+) -> list[ChatBubble]:
+    if pixels is None or screen_height <= 0:
+        return list(bubbles)
+    max_gap = max(100, round(screen_height * 0.05))
+    kept: list[ChatBubble] = []
+    prev_message_kind: str | None = None
+    prev_message_bottom = -1
+    for bubble in bubbles:
+        box = OcrBox(
+            text=bubble.text,
+            left=bubble.left,
+            top=bubble.top,
+            right=bubble.right,
+            bottom=bubble.bottom,
+        )
+        kind = box_background_kind(box, pixels, width=screen_width, height=screen_height)
+        if (
+            bubble.message_type == "text"
+            and bubble.role != "sender_label"
+            and (
+                box_has_quote_box_grey(box, pixels, width=screen_width, height=screen_height)
+                or (
+                    kind == "grey"
+                    and prev_message_kind in {"white", "green"}
+                    and -8 <= (bubble.top - prev_message_bottom) <= max_gap
+                )
+            )
+        ):
+            continue
+        kept.append(bubble)
+        if bubble.role != "sender_label":
+            prev_message_kind = kind
+            prev_message_bottom = bubble.bottom
+    return kept
 
 
 def _mark_sender_label_bubbles(
