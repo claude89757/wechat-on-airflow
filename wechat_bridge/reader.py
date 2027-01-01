@@ -731,6 +731,7 @@ class AppiumChatSurface:
                     png,
                     crop_chat_viewport=False,
                     crop_bounds=chat_list_ocr_bounds(width, height),
+                    suppress_chat_list_icons=True,
                 )
                 lines = (
                     parse_tesseract_tsv(tsv, origin_x=bounds[0], origin_y=bounds[1])

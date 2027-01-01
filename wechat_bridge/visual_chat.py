@@ -27,7 +27,10 @@ CHAT_VIEWPORT = (0.0, 0.105, 1.0, 0.925)
 # Exclude the unread-count badge, back arrow, "..." menu, status bar, and chat content.
 CHAT_HEADER_VIEWPORT = (0.20, 0.045, 0.80, 0.095)
 # Main chat list: skip avatars and unread badges (x<=184 on 1080px), keep titles/previews/timestamps.
-CHAT_LIST_VIEWPORT = (0.175, 0.13, 0.96, 0.91)
+# Top sits below the "微信(N)" app bar (text ends near y=188 on 1080x2340) and above the
+# pinned first row title (ink starts near y=280). The previous 0.13 top (y=304) cut through
+# that title and OCR turned it into Latin garbage that was dropped as noise.
+CHAT_LIST_VIEWPORT = (0.175, 0.095, 0.96, 0.91)
 CHAT_LIST_UNREAD_MIN_PIXELS = 36
 CHAT_LIST_AVATAR_LEFT_RATIO = 0.095
 CHAT_LIST_AVATAR_RIGHT_RATIO = 0.22
@@ -989,6 +992,37 @@ def png_rgb_pixels(png: bytes) -> tuple[list[tuple[int, int, int]], int, int] | 
     return rgb_pixels, width, height
 
 
+def _suppress_chat_list_icon_pixels(image: Any) -> Any:
+    """Whiten yellow/green title icons that make chi_sim+eng misread the next glyphs.
+
+    The green badge beside 大沙河分支机构 is inside the chat-list OCR crop. After the
+    crop top is raised to include the pinned first row, that icon is read as Latin
+    garbage (SADDAM) together with the title. Red mention text is left intact.
+    """
+    load = getattr(image, "load", None)
+    size = getattr(image, "size", None)
+    if not callable(load) or not isinstance(size, tuple):
+        return image
+    pixels = load()
+    width, height = size
+    for y in range(height):
+        for x in range(width):
+            pixel = pixels[x, y]
+            if not isinstance(pixel, tuple) or len(pixel) < 3:
+                continue
+            red, green, blue = int(pixel[0]), int(pixel[1]), int(pixel[2])
+            if (
+                green > 140
+                and red > 120
+                and blue < 150
+                and green > blue + 35
+                and red > blue + 15
+                and not (red > 170 and green < 120 and blue < 120)
+            ):
+                pixels[x, y] = (255, 255, 255)
+    return image
+
+
 def ocr_image_tsv(
     png: bytes,
     *,
@@ -998,6 +1032,7 @@ def ocr_image_tsv(
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     psm: str = "6",
     scale: float = 1.0,
+    suppress_chat_list_icons: bool = False,
 ) -> tuple[str, tuple[int, int, int, int], tuple[int, int]]:
     image = _load_rgb_image(png)
     if image is None:
@@ -1010,6 +1045,8 @@ def ocr_image_tsv(
     else:
         bounds = (0, 0, width, height)
     cropped = image.crop(bounds)
+    if suppress_chat_list_icons:
+        cropped = _suppress_chat_list_icon_pixels(cropped)
     if scale != 1.0:
         cropped = _scale_ocr_image(cropped, scale)
         if cropped is None:
