@@ -1375,23 +1375,42 @@ def box_background_kind(
     return "unknown"
 
 
-def _looks_like_sender_label_geometry(upper: OcrBox, lower: OcrBox | None = None) -> bool:
-    if upper.height > 36 or len(upper.text.strip()) > 32:
+def _max_sender_label_height(screen_height: int = 0) -> int:
+    if screen_height > 0:
+        return max(68, round(screen_height * 0.032))
+    return 68
+
+
+def _looks_like_sender_label_geometry(
+    upper: OcrBox,
+    lower: OcrBox | None = None,
+    *,
+    screen_height: int = 0,
+    allow_equal_height: bool = False,
+) -> bool:
+    max_height = _max_sender_label_height(screen_height)
+    if upper.height > max_height or len(upper.text.strip()) > 32:
         return False
     if lower is None:
-        return upper.width <= 220
+        return upper.width <= 260
     gap = lower.top - upper.bottom
     if gap < -4 or gap > 80:
         return False
-    if upper.height > lower.height * 0.85 and upper.height > 28:
+    if not allow_equal_height and upper.height > lower.height * 0.85 and upper.height > 28:
         return False
     return True
 
 
-def _looks_like_group_sender_label_box(line: OcrBox, screen_width: int) -> bool:
+def _looks_like_group_sender_label_box(
+    line: OcrBox,
+    screen_width: int,
+    screen_height: int = 0,
+) -> bool:
     if screen_width <= 0:
         return False
-    if line.height > 36 or len(line.text.strip()) > 32 or line.width > 220:
+    max_height = _max_sender_label_height(screen_height)
+    max_width = max(220, round(screen_width * 0.35))
+    if line.height > max_height or len(line.text.strip()) > 32 or line.width > max_width:
         return False
     left_ratio = line.left / screen_width
     return SENDER_LABEL_LEFT_RATIO[0] <= left_ratio <= SENDER_LABEL_LEFT_RATIO[1]
@@ -1414,20 +1433,34 @@ def _line_is_sender_label(
         kind = box_background_kind(line, pixels, width=screen_width, height=screen_height)
         if kind == "white":
             return False
-        if kind == "grey" and _looks_like_group_sender_label_box(line, screen_width):
+        if kind == "grey" and _looks_like_group_sender_label_box(line, screen_width, screen_height):
             if following is None:
                 return line.height <= 28
-            if _looks_like_sender_label_geometry(line, following):
+            if _looks_like_sender_label_geometry(
+                line,
+                following,
+                screen_height=screen_height,
+                allow_equal_height=True,
+            ):
                 return True
         if (
             kind == "grey"
             and following is not None
-            and _looks_like_sender_label_geometry(line, following)
+            and _looks_like_sender_label_geometry(
+                line,
+                following,
+                screen_height=screen_height,
+                allow_equal_height=True,
+            )
         ):
             return True
     if following is None:
         return False
-    return _looks_like_sender_label_geometry(line, following)
+    return _looks_like_sender_label_geometry(
+        line,
+        following,
+        screen_height=screen_height,
+    )
 
 
 def _should_split_nickname_and_bubble(
@@ -3117,6 +3150,7 @@ def match_inbound_video_bubble(
             )
         candidates = attributed
     bounds_known = _has_target_bounds(left, top, right, bottom)
+    bounds_matched = False
     if bounds_known:
         overlapping = [
             item
@@ -3126,22 +3160,40 @@ def match_inbound_video_bubble(
         ]
         if overlapping:
             candidates = overlapping
+            bounds_matched = True
         elif len(candidates) > 1:
             raise VideoBubbleAmbiguityError(
                 "stored video bounds did not uniquely match a visible bubble"
             )
+    duration_matched = False
     if duration_seconds is not None:
+        target_duration = int(duration_seconds)
         duration_matches = [
             item
             for item in candidates
-            if video_duration_seconds_from_text(item.text) == int(duration_seconds)
+            if video_duration_seconds_from_text(item.text) == target_duration
         ]
         if duration_matches:
             candidates = duration_matches
+            duration_matched = True
         elif len(candidates) > 1:
             raise VideoBubbleAmbiguityError(
                 "stored video duration did not uniquely match a visible bubble"
             )
+        else:
+            observed_duration = video_duration_seconds_from_text(candidates[0].text)
+            if observed_duration is not None and observed_duration != target_duration:
+                raise VideoBubbleAmbiguityError(
+                    "stored video duration did not match the visible bubble"
+                )
+            if bounds_known and not bounds_matched:
+                raise VideoBubbleAmbiguityError(
+                    "stored video bounds and duration did not match any visible bubble"
+                )
+    if is_group and bounds_known and not bounds_matched and not duration_matched:
+        raise VideoBubbleAmbiguityError(
+            "stored group video bounds did not match any visible bubble"
+        )
     if len(candidates) == 1:
         return candidates[0]
     if not is_group and not bounds_known and duration_seconds is None:

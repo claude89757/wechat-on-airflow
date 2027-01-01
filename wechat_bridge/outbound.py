@@ -75,3 +75,24 @@ def normalize_outbound_text(
 
 def brief_reply(text: str) -> str:
     return normalize_outbound_text(text)
+
+
+def format_group_reply_text(
+    text: str,
+    *,
+    is_group: bool,
+    sender: str | None,
+    chat_name: str | None = None,
+) -> str:
+    cleaned = (text or "").strip()
+    if not cleaned or not is_group:
+        return cleaned
+    cleaned_sender = (sender or "").strip()
+    if not cleaned_sender or cleaned_sender.casefold() == "unknown":
+        return cleaned
+    if chat_name and cleaned_sender.casefold() == chat_name.strip().casefold():
+        return cleaned
+    prefix = f"@{cleaned_sender}"
+    if cleaned.startswith(prefix):
+        return cleaned
+    return f"{prefix} {cleaned}"

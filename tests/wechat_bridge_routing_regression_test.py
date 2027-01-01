@@ -281,7 +281,7 @@ def test_non_video_media_private_gets_hint_group_ignored_unless_mentioned(tmp_pa
     runtime._deliver_webhooks()
     replies = [call["messages"][0] for call in sender.calls]
     assert MEDIA_HINT_REPLIES["voice"] in replies
-    assert MEDIA_HINT_REPLIES["image"] in replies
+    assert f"@Tt {MEDIA_HINT_REPLIES['image']}" in replies
     texts = [ledger.get_inbound(event_id)["text"] for event_id in recorded]
     assert "[图片]" not in texts
     assert "[图片] @Zacks" in texts
