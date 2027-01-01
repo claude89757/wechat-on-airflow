@@ -2428,9 +2428,14 @@ class InboundReader:
                 "video export failed event_id=%s error=%s", event_id[:12], type(exc).__name__
             )
             attempt_count = int(row.get("attempt_count") or 0) + 1
-            unrecoverable = isinstance(exc, VideoBubbleAmbiguityError)
+            # VideoBubbleAmbiguityError is often transient: OCR duration badges drift by
+            # a second, the chat scrolls so stored bounds miss, or a second bubble is
+            # briefly visible. Treating it as immediately unrecoverable permanently
+            # drops the inbound video on the first mismatched single-candidate read.
+            # Keep retrying until video_export_max_attempts; genuine multi-bubble
+            # ambiguity still fails closed once attempts are exhausted.
             exhausted = attempt_count >= self.settings.video_export_max_attempts
-            if unrecoverable or exhausted:
+            if exhausted:
                 self.ledger.update_inbound(
                     event_id,
                     last_error=type(exc).__name__,

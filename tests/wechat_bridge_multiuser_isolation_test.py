@@ -574,6 +574,64 @@ def test_pending_export_becomes_export_failed_after_max_attempts(tmp_path, monke
             assert stored["delivery_status"] == "export_failed"
 
 
+def test_video_bubble_ambiguity_backs_off_instead_of_immediate_export_failed(
+    tmp_path, monkeypatch
+):
+    """OCR duration/bounds misses must not permanently drop the video on attempt 1."""
+    settings = _settings(tmp_path, video_export_max_attempts=3)
+    ledger = BridgeLedger(settings.ledger_path)
+    event_id = "export-ambiguity-1"
+    ledger.record_inbound(
+        {
+            "event_id": event_id,
+            "chat_name": "Tt",
+            "sender": "Tt",
+            "message_type": "video",
+            "text": "0:15",
+            "received_at": "1",
+            "delivery_status": "pending_export",
+            "duration_seconds": 15,
+            "left": 180,
+            "top": 400,
+            "right": 460,
+            "bottom": 620,
+        }
+    )
+    surface = FakeSurface()
+
+    def mismatch(**_kwargs):
+        raise VideoBubbleAmbiguityError(
+            "stored video duration did not match the visible bubble"
+        )
+
+    monkeypatch.setattr("wechat_bridge.reader.export_video", mismatch)
+    reader = InboundReader(
+        settings,
+        ledger,
+        notification_surface=FakeSurface([]),
+        chat_surface_factory=lambda: surface,
+    )
+    ledger.update_inbound(event_id, next_attempt_at=None)
+    reader.export_pending(surface, deadline=10**9)
+    first = ledger.get_inbound(event_id)
+    assert first is not None
+    assert first["attempt_count"] == 1
+    assert first["delivery_status"] == "pending_export"
+    assert first["last_error"] == "VideoBubbleAmbiguityError"
+    assert first["next_attempt_at"]
+
+    for attempt in range(2, 4):
+        ledger.update_inbound(event_id, next_attempt_at=None)
+        reader.export_pending(surface, deadline=10**9)
+        stored = ledger.get_inbound(event_id)
+        assert stored is not None
+        assert stored["attempt_count"] == attempt
+        if attempt < 3:
+            assert stored["delivery_status"] == "pending_export"
+        else:
+            assert stored["delivery_status"] == "export_failed"
+
+
 def test_group_quota_is_scoped_by_chat_and_sender():
     alice_a = normalize_user_key(chat_name="ZacksA", sender="Alice", is_group=True, event_id="e1")
     alice_b = normalize_user_key(chat_name="ZacksB", sender="Alice", is_group=True, event_id="e2")
