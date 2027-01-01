@@ -278,55 +278,100 @@ class BridgeRuntime:
                     messages = [*messages, *ui_messages]
         finally:
             self._release_phone_lock(lock)
-        self.reader.persist_messages(messages)
+        recorded_notifications = self.reader.persist_messages(messages)
+        if recorded_notifications:
+            self._deliver_webhooks()
         self._dispatch_queued_phone_work()
         collect_chat = getattr(surface, "collect_chat", None) if surface is not None else None
         try:
+            if surface is not None:
+                self.reader.pair_group_videos()
+                self._promote_paired_private_video_leases()
+                self._export_pending_in_dedicated_lock(surface, reason="sweep_priority")
             if callable(collect_chat):
                 for chat_name in chats:
                     chat_lock = self._acquire_phone_lock()
                     if chat_lock is None:
                         LOGGER.info("chat sweep deferred; phone is busy chat=%s", chat_name)
                         break
+                    recorded: list[str] = []
+                    paired: list[str] = []
                     try:
-                        deadline = time.monotonic() + self.settings.max_lock_seconds
                         ui_messages = collect_chat(
                             chat_name,
                             self.settings.allowlisted_chats,
                             self.settings.self_display_names,
                             self.settings.group_prefixes,
                         )
-                        self.reader.persist_messages(ui_messages)
-                        self.reader.pair_group_videos()
+                        recorded = self.reader.persist_messages(ui_messages)
+                        paired = self.reader.pair_group_videos()
                         self._promote_paired_private_video_leases()
-                        self._export_pending_for_chat(surface, chat_name, deadline=deadline)
                     finally:
                         self._release_phone_lock(chat_lock)
+                    if self._has_due_pending_export(chat_name):
+                        time.sleep(CHAT_LOCK_YIELD_SECONDS)
+                        self._export_pending_in_dedicated_lock(
+                            surface,
+                            chat_name=chat_name,
+                            reason="post_chat_read",
+                        )
+                    if recorded or paired:
+                        self._deliver_webhooks()
                     self._dispatch_queued_phone_work()
                     time.sleep(CHAT_LOCK_YIELD_SECONDS)
             else:
-                export_lock = self._acquire_phone_lock()
-                if export_lock is not None:
-                    try:
-                        deadline = time.monotonic() + self.settings.max_lock_seconds
-                        self.reader.pair_group_videos()
-                        self._promote_paired_private_video_leases()
-                        pending_video = self.ledger.due_inbound(("pending_export",), limit=1)
-                        if pending_video and surface is not None:
-                            self.reader.export_pending(surface, deadline=deadline)
-                    finally:
-                        self._release_phone_lock(export_lock)
+                self.reader.pair_group_videos()
+                self._promote_paired_private_video_leases()
+                self._export_pending_in_dedicated_lock(surface, reason="non_per_chat_sweep")
             if surface is not None:
-                remain_lock = self._acquire_phone_lock()
-                if remain_lock is not None:
-                    try:
-                        deadline = time.monotonic() + self.settings.max_lock_seconds
-                        self.reader.export_pending(surface, deadline=deadline)
-                    finally:
-                        self._release_phone_lock(remain_lock)
+                self._export_pending_in_dedicated_lock(surface, reason="sweep_remainder")
         finally:
             if surface is not None:
                 surface.close()
+
+    def _export_lock_budget_seconds(self) -> float:
+        return max(
+            float(self.settings.max_lock_seconds),
+            float(self.settings.video_export_timeout_seconds),
+        )
+
+    def _has_due_pending_export(self, chat_name: str | None = None) -> bool:
+        rows = self.ledger.due_inbound(("pending_export",), limit=3)
+        if chat_name is None:
+            return bool(rows)
+        return any(str(row.get("chat_name") or "") == chat_name for row in rows)
+
+    def _wake_upload_worker(self) -> None:
+        if self._upload_thread is not None and self._upload_thread.is_alive():
+            self._upload_wake.set()
+
+    def _export_pending_in_dedicated_lock(
+        self,
+        surface,
+        *,
+        chat_name: str | None = None,
+        reason: str = "dedicated",
+    ) -> bool:
+        if surface is None or not self._has_due_pending_export(chat_name):
+            return False
+        export_lock = self._acquire_phone_lock()
+        if export_lock is None:
+            LOGGER.info(
+                "video export deferred; phone is busy chat=%s reason=%s",
+                chat_name or "*",
+                reason,
+            )
+            return False
+        try:
+            deadline = time.monotonic() + self._export_lock_budget_seconds()
+            if chat_name is not None:
+                self._export_pending_for_chat(surface, chat_name, deadline=deadline)
+            else:
+                self.reader.export_pending(surface, deadline=deadline)
+        finally:
+            self._release_phone_lock(export_lock)
+        self._wake_upload_worker()
+        return True
 
     def _export_pending_for_chat(self, surface, chat_name: str, *, deadline: float) -> None:
         for row in self.ledger.due_inbound(("pending_export",), limit=3):
