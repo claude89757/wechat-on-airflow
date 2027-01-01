@@ -357,7 +357,7 @@ def test_unknown_group_senders_do_not_share_history_pairing_or_cancel(tmp_path):
     stored = ledger.get_task_lease(lease_a["task_id"])
     assert stored is not None
     assert stored["state"] == "processing"
-    assert sender.calls
+    assert sender.calls == []
 
 
 def test_same_user_second_video_keeps_first_lease_and_session(tmp_path):

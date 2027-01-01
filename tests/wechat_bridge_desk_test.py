@@ -199,9 +199,9 @@ def test_desk_rate_limit_does_not_mix_private_users_or_groups(tmp_path):
     runtime.reader.notification_surface = FakeSurface([group])
     runtime.reader.sweep(deadline=10**9)
     runtime._deliver_webhooks()
-    assert [call["receiver"] for call in sender.calls] == ["Tt", "Ann", "Zacks网球交流"]
+    assert [call["receiver"] for call in sender.calls] == ["Tt", "Ann"]
     assert ledger.last_companion_reply("private:Tt")
     assert ledger.last_companion_reply("private:Ann")
-    assert ledger.last_companion_reply("group:Zacks网球交流:Alice")
+    assert ledger.last_companion_reply("group:Zacks网球交流:Alice") == ""
     assert ledger.last_companion_reply("private:Zacks网球交流") == ""
     assert brief_reply(COMPANION_FALLBACK_REPLY) == COMPANION_FALLBACK_REPLY

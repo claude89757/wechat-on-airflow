@@ -396,7 +396,7 @@ def test_plain_text_and_group_consultation_never_wake(tmp_path):
     assert runtime.worker_queue.store.status_counts()["queued"] == 0
     receivers = [call["receiver"] for call in sender.calls]
     assert "Tt" in receivers
-    assert "Zacks交流" in receivers
+    assert "Zacks交流" not in receivers
     for event_id in recorded:
         stored = runtime.ledger.get_inbound(event_id)
         assert stored is not None

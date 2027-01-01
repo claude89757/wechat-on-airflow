@@ -892,6 +892,18 @@ class BridgeRuntime:
         chat_name = str(row.get("chat_name") or "")
         sender = str(row.get("sender") or "")
         is_group = bool(row.get("is_group"))
+        if is_group:
+            self.ledger.update_inbound(
+                row["event_id"],
+                delivery_status="delivered",
+                last_error="group_companion_disabled",
+            )
+            LOGGER.info(
+                "suppressed group companion reply event_id=%s chat=%s",
+                str(row["event_id"])[:12],
+                chat_name,
+            )
+            return True
         ephemeral = is_ephemeral_group_identity(is_group=is_group, sender=sender)
         if not ephemeral and self.ledger.get_active_task_lease(chat_name=chat_name, sender=sender):
             return False

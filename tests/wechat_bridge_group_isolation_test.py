@@ -304,8 +304,9 @@ def test_user_b_followup_does_not_route_to_user_a_video_or_lease(tmp_path: Path)
     alice_lease = runtime.ledger.get_active_task_lease(chat_name=group, sender="Alice")
     assert alice_lease is not None
     assert alice_lease["event_id"] == alice_video_id
-    # Bob's companion reply should attribute @Bob
-    assert any(call["messages"][0].startswith("@Bob ") for call in sender.calls)
+    # Group ordinary text suppresses companion replies
+    assert bob_row["last_error"] == "group_companion_disabled"
+    assert not any(call["messages"][0].startswith("@Bob ") for call in sender.calls)
 
 
 def test_user_b_video_does_not_steal_user_a_unpaired_mention(tmp_path: Path):

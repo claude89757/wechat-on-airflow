@@ -2221,6 +2221,8 @@ class BridgeLedger:
         ).fetchone()
         if lease_turn is not None:
             return True
+        if str(row.get("last_error") or "").strip() == "group_companion_disabled":
+            return False
         created_at = str(row.get("created_at") or "").strip()
         if created_at and chat_name:
             exclude_ack = f"video-ack:{exclude_video_event_id}" if exclude_video_event_id else ""
@@ -2271,7 +2273,11 @@ class BridgeLedger:
                     continue
                 if str(row.get("paired_event_id") or "").strip():
                     continue
-                if not is_backfill_instruction_text(str(row.get("text") or "")):
+                if str(
+                    row.get("last_error") or ""
+                ).strip() != "group_companion_disabled" and not is_backfill_instruction_text(
+                    str(row.get("text") or "")
+                ):
                     continue
                 if self._text_event_already_independently_handled(
                     database,
