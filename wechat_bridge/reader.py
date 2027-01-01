@@ -23,11 +23,15 @@ from wechat_bridge.ledger import (
     video_export_retry_at,
 )
 from wechat_bridge.matching import (
+    EXCLUDED_CHAT_DIGEST_PREFIX,
     canonical_chat_name,
     chat_is_allowlisted,
     chat_is_group,
+    chat_is_monitored,
     extract_user_reply_text,
+    is_dynamic_private_chat_candidate,
     is_ephemeral_group_identity,
+    is_system_chat_name,
     matches_group_prefix,
     mentions_bot,
     names_contain,
@@ -198,6 +202,7 @@ class NotificationSurface:
             allowlisted_chats=allowlisted_chats,
             self_display_names=self_display_names,
             group_prefixes=group_prefixes,
+            allow_all_private_chats=bool(getattr(self, "allow_all_private_chats", False)),
         ):
             messages.append(_from_notification(item, fallback_received_at))
         return messages
@@ -249,6 +254,7 @@ class AppiumChatSurface:
         allowlisted_chats: tuple[str, ...] = (),
         clock: Callable[[], datetime] | None = None,
         full_scan_interval_seconds: int = DEFAULT_FULL_SCAN_INTERVAL_SECONDS,
+        allow_all_private_chats: bool = False,
     ):
         from wechat_sender.appium_text_sender import TextWeChatOperator
 
@@ -258,6 +264,8 @@ class AppiumChatSurface:
         self.allowlisted_chats = allowlisted_chats
         self.clock = clock or (lambda: datetime.now(UTC))
         self.full_scan_interval_seconds = full_scan_interval_seconds
+        self.allow_all_private_chats = allow_all_private_chats
+        self._excluded_dynamic_chats: set[str] = set()
         self._chat_list_rows: list[ChatListRow] = []
         self._chat_list_screen_size = (1080, 2340)
         self._preview_digests: dict[str, str] = {}
@@ -283,6 +291,7 @@ class AppiumChatSurface:
             list(getattr(self, "_notified_chats", ())),
             allowlisted_chats,
             group_prefixes,
+            bool(getattr(self, "allow_all_private_chats", False)),
         )
         for chat_name in chats:
             messages.extend(
@@ -316,8 +325,14 @@ class AppiumChatSurface:
             LOGGER.info("skipping backed-off chat=%s reason=open_failure_backoff", chat_name)
             return []
         self._ensure_fresh_chat_list()
-        should_open, skip_reason = self._chat_open_decision(chat_name)
+        dynamic = self._is_dynamic_private_chat(chat_name, allowlisted_chats, group_prefixes)
+        if dynamic and self._dynamic_chat_excluded(chat_name):
+            LOGGER.info("skipping chat=%s reason=excluded_dynamic_chat", chat_name)
+            return []
+        should_open, skip_reason = self._chat_open_decision(chat_name, dynamic_private=dynamic)
         if not should_open:
+            if dynamic and skip_reason == "dynamic_baseline_seeded":
+                self._seed_dynamic_chat_baseline(chat_name)
             if skip_reason == "chat_list_unchanged":
                 LOGGER.info("skipping unchanged chat=%s reason=chat_list_unchanged", chat_name)
             else:
@@ -338,6 +353,10 @@ class AppiumChatSurface:
                 self._return_to_chats()
                 return []
             self._record_chat_open_success(chat_name)
+            if dynamic and self._opened_dynamic_chat_is_excluded(chat_name):
+                self._remember_dynamic_chat_exclusion(chat_name)
+                self._return_to_chats()
+                return []
             ocr_started = time.monotonic()
             messages = self._read_open_chat(
                 chat_name,
@@ -628,16 +647,29 @@ class AppiumChatSurface:
             if canonical and key not in seen:
                 seen.add(key)
                 targets.append(canonical)
+        allow_all = bool(getattr(self, "allow_all_private_chats", False))
+        self._include_private_rows = allow_all
         recent_names = self._recent_chat_names(group_prefixes)
-        if not group_prefixes:
+        if not group_prefixes and not allow_all:
             return targets
         for name in recent_names:
             canonical = canonical_chat_name(name)
             key = canonical.casefold()
+            dynamic = allow_all and is_dynamic_private_chat_candidate(
+                name, allowlisted_chats, group_prefixes
+            )
+            if dynamic and self._dynamic_chat_excluded(canonical):
+                continue
             if (
                 canonical
                 and key not in seen
-                and chat_is_allowlisted(name, allowlisted_chats, group_prefixes)
+                and (
+                    (
+                        group_prefixes
+                        and chat_is_allowlisted(name, allowlisted_chats, group_prefixes)
+                    )
+                    or dynamic
+                )
             ):
                 if self._should_skip_backed_off_chat(canonical, allowlisted_chats):
                     LOGGER.info(
@@ -657,11 +689,13 @@ class AppiumChatSurface:
         return self._ocr_recent_group_chat_names(group_prefixes)
 
     def _ocr_recent_group_chat_names(self, group_prefixes: tuple[str, ...]) -> list[str]:
+        include_private = bool(getattr(self, "_include_private_rows", False))
         rows = self._scan_chat_list()
         names = [
             row.chat_name
             for row in rows
-            if group_prefixes and matches_group_prefix(row.chat_name, group_prefixes)
+            if (group_prefixes and matches_group_prefix(row.chat_name, group_prefixes))
+            or include_private
         ]
         if names:
             LOGGER.info("chat-list OCR discovered prefix groups count=%s", len(names))
@@ -1005,7 +1039,90 @@ class AppiumChatSurface:
             return False
         return bool(checker(chat_name))
 
-    def _chat_open_decision(self, chat_name: str) -> tuple[bool, str]:
+    def _is_dynamic_private_chat(
+        self,
+        chat_name: str,
+        allowlisted_chats: tuple[str, ...],
+        group_prefixes: tuple[str, ...],
+    ) -> bool:
+        if not bool(getattr(self, "allow_all_private_chats", False)):
+            return False
+        return is_dynamic_private_chat_candidate(chat_name, allowlisted_chats, group_prefixes)
+
+    def _dynamic_chat_excluded(self, chat_name: str) -> bool:
+        key = self._chat_key(chat_name)
+        if key in getattr(self, "_excluded_dynamic_chats", set()):
+            return True
+        previous_digest, _last = self._load_chat_scan_state(chat_name)
+        return bool(previous_digest and previous_digest.startswith(EXCLUDED_CHAT_DIGEST_PREFIX))
+
+    def _opened_dynamic_chat_is_excluded(self, chat_name: str) -> bool:
+        """Post-open guard for dynamically discovered chats.
+
+        Group chats often show the member count only in the opened header, and official
+        accounts open pages that are not ordinary chats.
+        """
+        png = getattr(self, "_verified_chat_png", b"") or b""
+        if not png:
+            LOGGER.info("dynamic chat header unavailable chat=%s; not recording", chat_name)
+            return True
+        _matched, observed = verify_chat_header(png, chat_name)
+        header = (observed or "").strip()
+        if title_has_member_count(header) or title_has_member_count(chat_name):
+            LOGGER.info(
+                "dynamic chat excluded chat=%s reason=group_header header=%s",
+                chat_name,
+                header or "<empty>",
+            )
+            return True
+        if header and is_system_chat_name(header):
+            LOGGER.info(
+                "dynamic chat excluded chat=%s reason=system_header header=%s",
+                chat_name,
+                header,
+            )
+            return True
+        return False
+
+    def _remember_dynamic_chat_exclusion(self, chat_name: str) -> None:
+        self._ensure_scan_state()
+        if not hasattr(self, "_excluded_dynamic_chats"):
+            self._excluded_dynamic_chats = set()
+        key = self._chat_key(chat_name)
+        self._excluded_dynamic_chats.add(key)
+        clock = getattr(self, "clock", None)
+        now = clock() if callable(clock) else datetime.now(UTC)
+        ledger = getattr(self, "ledger", None)
+        recorder = getattr(ledger, "record_chat_list_scan", None)
+        if callable(recorder):
+            recorder(
+                chat_name,
+                preview_digest=f"{EXCLUDED_CHAT_DIGEST_PREFIX}dynamic",
+                last_scanned_at=now,
+            )
+
+    def _seed_dynamic_chat_baseline(self, chat_name: str) -> None:
+        row = self._visible_chat_row(chat_name)
+        if row is None:
+            return
+        digest = (row.preview_digest or "").strip()
+        if not digest or digest == EMPTY_CHAT_LIST_PREVIEW_DIGEST:
+            return
+        self._ensure_scan_state()
+        key = self._chat_key(chat_name)
+        clock = getattr(self, "clock", None)
+        now = clock() if callable(clock) else datetime.now(UTC)
+        self._preview_digests[key] = digest
+        self._last_scanned_at[key] = now
+        ledger = getattr(self, "ledger", None)
+        recorder = getattr(ledger, "record_chat_list_scan", None)
+        if callable(recorder):
+            recorder(chat_name, preview_digest=digest, last_scanned_at=now)
+        LOGGER.info("seeded dynamic private chat baseline chat=%s", chat_name)
+
+    def _chat_open_decision(
+        self, chat_name: str, *, dynamic_private: bool = False
+    ) -> tuple[bool, str]:
         self._ensure_scan_state()
         interval = int(
             getattr(self, "full_scan_interval_seconds", DEFAULT_FULL_SCAN_INTERVAL_SECONDS)
@@ -1019,6 +1136,13 @@ class AppiumChatSurface:
         previous_digest, last_scanned = self._load_chat_scan_state(chat_name)
         clock = getattr(self, "clock", None)
         now = clock() if callable(clock) else datetime.now(UTC)
+        if dynamic_private:
+            return dynamic_private_chat_should_open(
+                visible_row=row,
+                previous_digest=previous_digest,
+                has_notification=notified,
+                has_pending_video=pending,
+            )
         return chat_should_open(
             visible_row=row,
             previous_digest=previous_digest,
@@ -1557,6 +1681,7 @@ class InboundReader:
         self.notification_surface = notification_surface or NotificationSurface(
             settings.device_name
         )
+        self.notification_surface.allow_all_private_chats = settings.allow_all_private_chats
         self.chat_surface_factory = chat_surface_factory
         self.clock = clock or (lambda: datetime.now(UTC))
         self.quota = quota
@@ -1790,13 +1915,36 @@ class InboundReader:
                 item.text[:80],
             )
             return None
-        if not chat_is_allowlisted(
+        if not chat_is_monitored(
             item.chat_name,
             self.settings.allowlisted_chats,
             self.settings.group_prefixes,
+            allow_all_private_chats=self.settings.allow_all_private_chats,
         ):
             LOGGER.info(
                 "dropped inbound chat=%s reason=not_allowlisted",
+                item.chat_name,
+            )
+            return None
+        if (
+            self.settings.allow_all_private_chats
+            and item.fingerprint.startswith("notification:")
+            and is_dynamic_private_chat_candidate(
+                item.chat_name,
+                self.settings.allowlisted_chats,
+                self.settings.group_prefixes,
+            )
+        ):
+            # Notification text cannot prove the chat is not an unnamed group or an
+            # official account; the chat is opened and header-checked instead.
+            LOGGER.info(
+                "deferred inbound chat=%s reason=dynamic_private_notification",
+                item.chat_name,
+            )
+            return None
+        if self._dynamic_chat_marked_excluded(item.chat_name):
+            LOGGER.info(
+                "dropped inbound chat=%s reason=excluded_dynamic_chat",
                 item.chat_name,
             )
             return None
@@ -1823,6 +1971,23 @@ class InboundReader:
             )
             return None
         return replace(item, is_group=is_group, mentioned_bot=mentioned)
+
+    def _dynamic_chat_marked_excluded(self, chat_name: str) -> bool:
+        if not self.settings.allow_all_private_chats:
+            return False
+        if not is_dynamic_private_chat_candidate(
+            chat_name,
+            self.settings.allowlisted_chats,
+            self.settings.group_prefixes,
+        ):
+            return False
+        getter = getattr(self.ledger, "get_chat_list_scan_state", None)
+        if not callable(getter):
+            return False
+        stored = getter(chat_name)
+        if not stored:
+            return False
+        return str(stored.get("preview_digest") or "").startswith(EXCLUDED_CHAT_DIGEST_PREFIX)
 
     def _is_self_echo(self, item: IncomingMessage) -> bool:
         if item.outgoing:
@@ -2440,11 +2605,45 @@ def chat_should_open(
     return False, "chat_list_unchanged"
 
 
+def dynamic_private_chat_should_open(
+    *,
+    visible_row: ChatListRow | None,
+    previous_digest: str | None,
+    has_notification: bool,
+    has_pending_video: bool,
+) -> tuple[bool, str]:
+    """Open policy for dynamically discovered private chats.
+
+    Never opens on first sight without an unread badge, never opens on the periodic
+    full-scan interval, and never opens when the chat list cannot be read.
+    """
+    if previous_digest and previous_digest.startswith(EXCLUDED_CHAT_DIGEST_PREFIX):
+        return False, "excluded_dynamic_chat"
+    if has_notification:
+        return True, "notification"
+    if has_pending_video:
+        return True, "pending_video"
+    if visible_row is None:
+        return False, "dynamic_chat_not_visible"
+    if visible_row.has_unread:
+        return True, "unread"
+    baseline = (previous_digest or "").strip()
+    if not baseline or baseline == EMPTY_CHAT_LIST_PREVIEW_DIGEST:
+        return False, "dynamic_baseline_seeded"
+    current = (visible_row.preview_digest or "").strip()
+    if not current or current == EMPTY_CHAT_LIST_PREVIEW_DIGEST:
+        return False, "dynamic_preview_unreadable"
+    if current != baseline:
+        return True, "preview_changed"
+    return False, "chat_list_unchanged"
+
+
 def merge_notified_target_chats(
     chats: Sequence[str],
     notified_chat_names: Sequence[str],
     allowlisted_chats: tuple[str, ...] = (),
     group_prefixes: tuple[str, ...] = (),
+    allow_all_private_chats: bool = False,
 ) -> list[str]:
     merged = list(chats)
     seen = {canonical_chat_name(chat).casefold() for chat in merged}
@@ -2453,7 +2652,12 @@ def merge_notified_target_chats(
         key = canonical.casefold()
         if not canonical or key in seen:
             continue
-        if chat_is_allowlisted(name, allowlisted_chats, group_prefixes):
+        if chat_is_monitored(
+            name,
+            allowlisted_chats,
+            group_prefixes,
+            allow_all_private_chats=allow_all_private_chats,
+        ):
             merged.append(canonical)
             seen.add(key)
     return prioritize_notified_chats(merged, notified_chat_names)

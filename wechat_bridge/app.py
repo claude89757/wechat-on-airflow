@@ -14,6 +14,10 @@ from pydantic import BaseModel, Field, field_validator
 
 from wechat_bridge import APP_NAME
 from wechat_bridge.http import ensure_loopback_no_proxy
+from wechat_bridge.matching import (
+    EXCLUDED_CHAT_DIGEST_PREFIX,
+    outbound_receiver_allowed,
+)
 from wechat_bridge.quota import normalize_user_key
 from wechat_bridge.runtime import BridgeRuntime
 from wechat_bridge.settings import load_settings
@@ -310,6 +314,24 @@ def _authorized(authorization: str | None, token: str | None = None) -> bool:
     return bool(provided) and hmac.compare_digest(provided.encode(), expected.encode())
 
 
+def _receiver_rejection(receiver: str):
+    settings = load_settings()
+    if not settings.allow_all_private_chats:
+        return None
+    if outbound_receiver_allowed(
+        receiver,
+        settings.allowlisted_chats,
+        settings.group_prefixes,
+        allow_all_private_chats=True,
+    ):
+        getter = getattr(get_runtime().ledger, "get_chat_list_scan_state", None)
+        stored = getter(receiver) if callable(getter) else None
+        digest = str((stored or {}).get("preview_digest") or "")
+        if not digest.startswith(EXCLUDED_CHAT_DIGEST_PREFIX):
+            return None
+    return _json_error(403, "chat_not_allowed", "receiver is not an allowed chat")
+
+
 @app.exception_handler(RequestValidationError)
 def validation_exception_handler(_request, _exc):
     return _json_error(400, "invalid_request", "request payload is invalid")
@@ -325,6 +347,7 @@ def healthz():
         "ledger": runtime.ledger.ready(),
         "allowlisted_chats": len(settings.allowlisted_chats),
         "group_prefixes": len(settings.group_prefixes),
+        "allow_all_private_chats": settings.allow_all_private_chats,
         "webhook_configured": settings.webhook_configured,
         "drive_configured": settings.drive_configured,
         "companion": runtime.companion.status(),
@@ -347,6 +370,9 @@ def reply_wechat(request: ReplyRequest, authorization: str | None = Header(defau
     settings = load_settings()
     if request.device_name and settings.device_name and request.device_name != settings.device_name:
         return _json_error(403, "device_not_allowed", "requested device is not allowed")
+    rejection = _receiver_rejection(request.receiver)
+    if rejection is not None:
+        return rejection
     status, payload = get_runtime().replies.enqueue(
         receiver=request.receiver,
         messages=request.messages,
@@ -364,6 +390,9 @@ def video_callback(
     settings = load_settings()
     if not _authorized(authorization, settings.video_callback_token or settings.reply_token):
         return _json_error(401, "unauthorized", "callback token is missing or invalid")
+    rejection = _receiver_rejection(request.receiver)
+    if rejection is not None:
+        return rejection
     status, payload = get_runtime().callbacks.enqueue(
         receiver=request.receiver,
         file_id=request.file_id,
