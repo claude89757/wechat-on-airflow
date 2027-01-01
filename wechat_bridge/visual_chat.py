@@ -1159,6 +1159,40 @@ def chat_list_row_visual_digest(
     return "visual:" + hashlib.sha256(bytes(buckets)).hexdigest()[:16]
 
 
+def video_bubble_visual_digest(
+    pixels: Sequence[tuple[int, int, int]],
+    *,
+    width: int,
+    height: int,
+    bounds: tuple[int, int, int, int],
+) -> str:
+    """Hash the thumbnail body of a video bubble, ignoring the duration badge strip.
+
+    Distinct clips occupying the same chat slot must not collide with the previous
+    card; the same clip reread as ``[视频]`` vs ``7:32`` should keep the same digest.
+    """
+    if width <= 0 or height <= 0 or len(pixels) < width * height:
+        return ""
+    left, top, right, bottom = bounds
+    box_h = max(bottom - top, 1)
+    box_w = max(right - left, 1)
+    if box_h < 24 or box_w < 24:
+        return ""
+    media_bottom = max(top + 16, bottom - max(int(box_h * 0.22), 8))
+    buckets = _quantized_band_luma(
+        pixels,
+        width=width,
+        height=height,
+        bounds=(left, top, right, media_bottom),
+        cols=8,
+        rows=8,
+        bucket_size=12,
+    )
+    if not buckets:
+        return ""
+    return "vdigest:" + hashlib.sha256(bytes(buckets)).hexdigest()[:16]
+
+
 def chat_list_row_has_unread(
     pixels: Sequence[tuple[int, int, int]],
     *,

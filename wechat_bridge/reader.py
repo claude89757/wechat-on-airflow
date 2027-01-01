@@ -79,6 +79,7 @@ from wechat_bridge.visual_chat import (
     png_image_size,
     png_rgb_pixels,
     verify_chat_header,
+    video_bubble_visual_digest,
     video_duration_seconds_from_text,
 )
 
@@ -120,6 +121,7 @@ _FOCUSED_APP_LINE_PATTERN = re.compile(r"mFocusedApp")
 
 MAX_VIDEO_EXPORT_TIMEOUT_SECONDS = 120.0
 DUPLICATE_VIDEO_EXPORT_PROBE_TIMEOUT_SECONDS = 15.0
+VIDEO_SCROLL_UP_MIN_PX = 40
 LARGE_VIDEO_DURATION_BASELINE_SECONDS = 30
 LARGE_VIDEO_TIMEOUT_SECONDS_PER_DURATION_SECOND = 0.25
 
@@ -156,6 +158,7 @@ class IncomingMessage:
     bottom: int = 0
     duration_seconds: int | None = None
     downloading: bool = False
+    visual_digest: str = ""
 
 
 class ChatSurface(Protocol):
@@ -1591,12 +1594,17 @@ def verified_visual_messages(
         tsv=tsv,
         media_regions=media_regions,
     )
+    pixels_pack = png_rgb_pixels(png)
+    pixels, pixel_width, pixel_height = pixels_pack if pixels_pack is not None else ([], 0, 0)
     return visual_bubbles_to_messages(
         bubbles,
         chat_name=chat_name,
         received_at=received_at,
         is_group=is_group,
         screen_width=size[0],
+        pixels=pixels,
+        pixel_width=pixel_width,
+        pixel_height=pixel_height,
     )
 
 
@@ -1607,6 +1615,9 @@ def visual_bubbles_to_messages(
     received_at: str,
     is_group: bool,
     screen_width: int,
+    pixels: Sequence[tuple[int, int, int]] | None = None,
+    pixel_width: int = 0,
+    pixel_height: int = 0,
 ) -> list[IncomingMessage]:
     messages: list[IncomingMessage] = []
     pending_sender = UNKNOWN_SENDER if is_group else chat_name
@@ -1647,6 +1658,14 @@ def visual_bubbles_to_messages(
             else:
                 sender = UNKNOWN_SENDER
         reply_text = extract_user_reply_text(bubble.text)
+        digest = ""
+        if bubble.message_type == "video" and pixels and pixel_width > 0 and pixel_height > 0:
+            digest = video_bubble_visual_digest(
+                pixels,
+                width=pixel_width,
+                height=pixel_height,
+                bounds=(bubble.left, bubble.top, bubble.right, bubble.bottom),
+            )
         messages.append(
             IncomingMessage(
                 chat_name=chat_name,
@@ -1665,6 +1684,7 @@ def visual_bubbles_to_messages(
                 bottom=bubble.bottom,
                 duration_seconds=video_duration_seconds_from_text(reply_text),
                 downloading=bubble.is_downloading,
+                visual_digest=digest,
             )
         )
         previous_bottom = bubble.bottom
@@ -1871,6 +1891,7 @@ class InboundReader:
                     "right": bubble.right,
                     "top": bubble.top,
                     "bottom": bubble.bottom,
+                    "visual_digest": bubble.visual_digest,
                 }
                 for bubble in bubbles
             ]
@@ -2586,6 +2607,30 @@ def _video_bounds_compatible(bubble: IncomingMessage, snapshot: dict) -> bool:
     return abs(bw - sw) <= 24 and abs(bh - sh) <= 24
 
 
+def _video_scrolled_up(bubble: IncomingMessage, snapshot: dict) -> bool:
+    snap_top = int(snapshot.get("top") or 0)
+    return snap_top > 0 and bubble.top <= snap_top - VIDEO_SCROLL_UP_MIN_PX
+
+
+def _video_looks_like_same_instance(bubble: IncomingMessage, snapshot: dict) -> bool:
+    """True when the visible card is the same clip as the snapshot entry.
+
+    Same-size WeChat video bubbles are not enough: a new clip often lands in the
+    previous newest slot after the last card scrolls off. Thumbnail digests
+    separate those clips. Without a digest, placeholder↔duration matching is
+    limited to scroll-up so a new ``[视频]`` in the same slot is kept.
+    """
+    if not _video_bounds_compatible(bubble, snapshot):
+        return False
+    bubble_digest = (bubble.visual_digest or "").strip()
+    snap_digest = str(snapshot.get("visual_digest") or "").strip()
+    if bubble_digest and snap_digest:
+        return bubble_digest == snap_digest
+    if _video_placeholder_matches_duration(bubble.text, str(snapshot.get("text") or "")):
+        return _video_scrolled_up(bubble, snapshot)
+    return True
+
+
 def _align_visual_duplicates(
     bubbles: list[IncomingMessage],
     previous: list[dict],
@@ -2606,9 +2651,12 @@ def _align_visual_duplicates(
         identity = _visual_identity(bubble.message_type, bubble.text)
         matched_idx: int | None = None
         for idx, item in enumerate(unmatched_baseline):
-            if _snapshot_identity(item) == identity:
-                matched_idx = idx
-                break
+            if _snapshot_identity(item) != identity:
+                continue
+            if bubble.message_type == "video" and not _video_looks_like_same_instance(bubble, item):
+                continue
+            matched_idx = idx
+            break
         if matched_idx is not None:
             unmatched_baseline.pop(matched_idx)
             skipped.add(id(bubble))
@@ -2622,7 +2670,7 @@ def _align_visual_duplicates(
                     continue
                 if _video_placeholder_matches_duration(
                     bubble.text, str(item.get("text") or "")
-                ) and _video_bounds_compatible(bubble, item):
+                ) and _video_looks_like_same_instance(bubble, item):
                     matched_idx = idx
                     break
             if matched_idx is not None:

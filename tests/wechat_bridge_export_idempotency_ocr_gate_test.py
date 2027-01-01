@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from PIL import Image, ImageDraw
 
 from wechat_bridge.ledger import BridgeLedger
 from wechat_bridge.reader import (
@@ -23,6 +25,8 @@ from wechat_bridge.visual_chat import (
     cluster_ocr_bubbles,
     is_suspicious_ascii_ocr_box,
     parse_tesseract_tsv,
+    png_rgb_pixels,
+    video_bubble_visual_digest,
 )
 
 
@@ -191,6 +195,146 @@ def test_align_visual_duplicates_does_not_skip_legitimate_new_video():
     skipped = _align_visual_duplicates([existing, brand_new], previous, [])
     assert id(existing) in skipped
     assert id(brand_new) not in skipped
+
+
+def test_align_visual_duplicates_keeps_new_placeholder_in_previous_newest_slot():
+    previous = [
+        {
+            "message_type": "video",
+            "text": "7:32",
+            "left": 172,
+            "top": 1854,
+            "right": 712,
+            "bottom": 2158,
+        }
+    ]
+    replacement = IncomingMessage(
+        chat_name="Tt",
+        sender="Tt",
+        message_type="video",
+        text="[视频]",
+        received_at="2026-12-31T14:55:00Z",
+        fingerprint="ocr:Tt:172,1854,712,2158:[视频]",
+        left=172,
+        top=1854,
+        right=712,
+        bottom=2158,
+    )
+    skipped = _align_visual_duplicates([replacement], previous, [])
+    assert id(replacement) not in skipped
+
+
+def test_align_visual_duplicates_keeps_same_duration_clip_when_thumbnail_digest_differs():
+    previous = [
+        {
+            "message_type": "video",
+            "text": "0:08",
+            "left": 172,
+            "top": 1854,
+            "right": 712,
+            "bottom": 2158,
+            "visual_digest": "vdigest:serve-one",
+        }
+    ]
+    still_visible = IncomingMessage(
+        chat_name="Tt",
+        sender="Tt",
+        message_type="video",
+        text="0:08",
+        received_at="1",
+        fingerprint="ocr:Tt:172,1854,712,2158:0:08",
+        left=172,
+        top=1854,
+        right=712,
+        bottom=2158,
+        visual_digest="vdigest:serve-one",
+    )
+    replacement = IncomingMessage(
+        chat_name="Tt",
+        sender="Tt",
+        message_type="video",
+        text="0:08",
+        received_at="2",
+        fingerprint="ocr:Tt:172,1854,712,2158:0:08",
+        left=172,
+        top=1854,
+        right=712,
+        bottom=2158,
+        visual_digest="vdigest:serve-two",
+    )
+    skipped_same = _align_visual_duplicates([still_visible], previous, [])
+    assert id(still_visible) in skipped_same
+    skipped_new = _align_visual_duplicates([replacement], previous, [])
+    assert id(replacement) not in skipped_new
+
+
+def test_reader_records_second_same_slot_video_when_thumbnail_digest_differs(tmp_path):
+    settings = _settings(tmp_path, drive_folder_id="")
+    ledger = BridgeLedger(settings.ledger_path)
+    first = IncomingMessage(
+        chat_name="Tt",
+        sender="Tt",
+        message_type="video",
+        text="0:08",
+        received_at="2026-12-31T14:51:26Z",
+        fingerprint="ocr:Tt:172,1854,712,2158:0:08",
+        left=172,
+        top=1854,
+        right=712,
+        bottom=2158,
+        duration_seconds=8,
+        visual_digest="vdigest:serve-one",
+    )
+    reader = InboundReader(
+        settings,
+        ledger,
+        notification_surface=_FakeSurface([]),
+    )
+    first_ids = reader.persist_messages([first])
+    assert len(first_ids) == 1
+
+    second = IncomingMessage(
+        chat_name="Tt",
+        sender="Tt",
+        message_type="video",
+        text="0:08",
+        received_at="2026-12-31T14:55:00Z",
+        fingerprint="ocr:Tt:172,1854,712,2158:0:08",
+        left=172,
+        top=1854,
+        right=712,
+        bottom=2158,
+        duration_seconds=8,
+        visual_digest="vdigest:serve-two",
+    )
+    second_ids = reader.persist_messages([second])
+    assert len(second_ids) == 1
+    assert second_ids[0] != first_ids[0]
+    stored = ledger.get_inbound(second_ids[0])
+    assert stored is not None
+    assert stored["delivery_status"] == "pending_export"
+
+
+def test_video_bubble_visual_digest_ignores_badge_and_separates_clips():
+    bounds = (172, 1854, 712, 2158)
+
+    def digest_for(*, fill: tuple[int, int, int], badge: bool) -> str:
+        image = Image.new("RGB", (1080, 2340), (237, 237, 237))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle(bounds, fill=fill)
+        if badge:
+            draw.rectangle((180, 2110, 280, 2150), fill=(250, 250, 250))
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        pixels, width, height = png_rgb_pixels(buf.getvalue()) or ([], 0, 0)
+        return video_bubble_visual_digest(pixels, width=width, height=height, bounds=bounds)
+
+    first = digest_for(fill=(30, 80, 40), badge=False)
+    first_badged = digest_for(fill=(30, 80, 40), badge=True)
+    other = digest_for(fill=(180, 40, 40), badge=False)
+    assert first
+    assert first == first_badged
+    assert first != other
 
 
 # ---------------------------------------------------------------------------
