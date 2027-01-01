@@ -451,6 +451,70 @@ def test_group_ordinary_mention_suppresses_companion_but_still_pairs_with_video(
     assert video_row["delivery_status"] == "pending_export"
 
 
+def test_group_companion_disabled_junk_mention_does_not_steal_video_pair(tmp_path: Path):
+    """Later non-instruction @Zacks must not displace an earlier real edit ask."""
+    runtime, sender, _worker_queue = _build_group_policy_runtime(tmp_path)
+    group = "Zacks网球场预定小助手"
+    instruction = IncomingMessage(
+        chat_name=group,
+        sender="Alice",
+        message_type="text",
+        text="@Zacks 帮我剪辑成日漫风格",
+        received_at="2027-01-01T07:50:00Z",
+        fingerprint="grp-mention-real",
+        is_group=True,
+        mentioned_bot=True,
+    )
+    junk = IncomingMessage(
+        chat_name=group,
+        sender="Alice",
+        message_type="text",
+        text="@Zacks 2",
+        received_at="2027-01-01T07:50:10Z",
+        fingerprint="grp-mention-junk",
+        is_group=True,
+        mentioned_bot=True,
+    )
+    runtime.reader.notification_surface = _FakeNotificationSurface([instruction])
+    instruction_ids = runtime.reader.sweep(deadline=10**9)
+    runtime._deliver_webhooks()
+    assert len(instruction_ids) == 1
+    instruction_row = runtime.ledger.get_inbound(instruction_ids[0])
+    assert instruction_row is not None
+    assert instruction_row["last_error"] == "group_companion_disabled"
+
+    runtime.reader.notification_surface = _FakeNotificationSurface([junk])
+    junk_ids = runtime.reader.sweep(deadline=10**9)
+    runtime._deliver_webhooks()
+    assert len(junk_ids) == 1
+    junk_row = runtime.ledger.get_inbound(junk_ids[0])
+    assert junk_row is not None
+    assert junk_row["last_error"] == "group_companion_disabled"
+    assert sender.calls == []
+
+    video = IncomingMessage(
+        chat_name=group,
+        sender="Alice",
+        message_type="video",
+        text="0:15",
+        received_at="2027-01-01T07:50:30Z",
+        fingerprint="grp-video-after-junk",
+        is_group=True,
+        left=200,
+        top=1200,
+        right=520,
+        bottom=1620,
+    )
+    runtime.reader.notification_surface = _FakeNotificationSurface([video])
+    video_ids = runtime.reader.sweep(deadline=10**9)
+    assert len(video_ids) == 1
+    video_row = runtime.ledger.get_inbound(video_ids[0])
+    assert video_row is not None
+    assert video_row["paired_event_id"] == instruction_ids[0]
+    assert video_row["paired_text"] == "@Zacks 帮我剪辑成日漫风格"
+    assert video_row["delivery_status"] == "pending_export"
+
+
 def test_group_video_followup_and_cancel_still_work_and_private_companion_works(tmp_path: Path):
     runtime, sender, worker_queue = _build_group_policy_runtime(tmp_path)
     group = "Zacks网球场预定小助手"

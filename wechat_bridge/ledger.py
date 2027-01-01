@@ -2273,11 +2273,12 @@ class BridgeLedger:
                     continue
                 if str(row.get("paired_event_id") or "").strip():
                     continue
-                if str(
-                    row.get("last_error") or ""
-                ).strip() != "group_companion_disabled" and not is_backfill_instruction_text(
-                    str(row.get("text") or "")
-                ):
+                # group_companion_disabled rows stay eligible via
+                # _text_event_already_independently_handled, but they must still
+                # look like edit instructions. Otherwise a later junk "@Zacks 2"
+                # (created_at DESC) steals the video pair from a real earlier
+                # instruction that companion suppressed.
+                if not is_backfill_instruction_text(str(row.get("text") or "")):
                     continue
                 if self._text_event_already_independently_handled(
                     database,
