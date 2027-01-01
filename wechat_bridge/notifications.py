@@ -7,8 +7,8 @@ from dataclasses import dataclass
 
 from wechat_bridge.matching import (
     canonical_chat_name,
-    chat_is_allowlisted,
     chat_is_group,
+    chat_is_monitored,
     extract_user_reply_text,
     strip_unread_prefix,
 )
@@ -72,6 +72,7 @@ def parse_wechat_notifications(
     allowlisted_chats: tuple[str, ...],
     self_display_names: tuple[str, ...] = (),
     group_prefixes: tuple[str, ...] = (),
+    allow_all_private_chats: bool = False,
 ) -> list[ChatNotification]:
     records = re.split(r"NotificationRecord\(", dumpsys_output)
     found: list[ChatNotification] = []
@@ -85,7 +86,15 @@ def parse_wechat_notifications(
             continue
         raw_title = _clean(title_match.group(1))
         body = strip_unread_prefix(_clean(text_match.group(1)))
-        if not chat_is_allowlisted(raw_title, allowlisted_chats, group_prefixes) or not body:
+        if (
+            not chat_is_monitored(
+                raw_title,
+                allowlisted_chats,
+                group_prefixes,
+                allow_all_private_chats=allow_all_private_chats,
+            )
+            or not body
+        ):
             continue
         chat_name = canonical_chat_name(raw_title)
         is_group = chat_is_group(

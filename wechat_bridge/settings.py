@@ -120,10 +120,11 @@ class BridgeSettings:
     drive_upload_chunk_bytes: int = 2 * 1024 * 1024
     drive_upload_chunk_timeout_seconds: float = 60.0
     drive_upload_chunk_attempts: int = 3
+    allow_all_private_chats: bool = False
 
     @property
     def chats_configured(self) -> bool:
-        return bool(self.allowlisted_chats or self.group_prefixes)
+        return bool(self.allowlisted_chats or self.group_prefixes or self.allow_all_private_chats)
 
     @property
     def drive_configured(self) -> bool:
@@ -160,6 +161,7 @@ def load_settings() -> BridgeSettings:
         appium_url=_env("WECHAT_APPIUM_URL", "http://127.0.0.1:6002"),
         allowlisted_chats=_csv("WECHAT_BRIDGE_ALLOWLIST"),
         group_prefixes=_csv("WECHAT_BRIDGE_GROUP_PREFIXES"),
+        allow_all_private_chats=_env_bool("WECHAT_BRIDGE_ALLOW_ALL_PRIVATE_CHATS"),
         self_display_names=self_display_names,
         mention_names=mention_names,
         group_video_pair_window_seconds=_env_int(

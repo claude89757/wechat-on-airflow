@@ -125,6 +125,7 @@ class BridgeRuntime:
             ledger=self.ledger,
             allowlisted_chats=self.settings.allowlisted_chats,
             full_scan_interval_seconds=self.settings.full_scan_interval_seconds,
+            allow_all_private_chats=self.settings.allow_all_private_chats,
         )
 
     def _video_surface(self) -> AppiumVideoSurface:
@@ -268,6 +269,7 @@ class BridgeRuntime:
                         [item.chat_name for item in messages],
                         self.settings.allowlisted_chats,
                         self.settings.group_prefixes,
+                        self.settings.allow_all_private_chats,
                     )
                 else:
                     ui_messages = surface.collect(

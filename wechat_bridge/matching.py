@@ -98,6 +98,142 @@ def chat_is_group(
     return False
 
 
+SYSTEM_CHAT_NAMES = frozenset(
+    {
+        "服务号",
+        "订阅号",
+        "订阅号消息",
+        "微信支付",
+        "微信团队",
+        "微信运动",
+        "腾讯新闻",
+        "文件传输助手",
+        "公众号",
+        "折叠置顶聊天",
+        "折叠的群聊",
+        "折叠置顶的聊天",
+        "微信游戏",
+        "微信安全中心",
+        "微信收款助手",
+        "企业微信通知",
+        "服务通知",
+        "小程序",
+        "视频号",
+        "新的朋友",
+        "群聊",
+        "语音记事本",
+        "qq邮箱提醒",
+        "漂流瓶",
+        "摇一摇",
+        "搜一搜",
+        "看一看",
+        "微信转账助手",
+        "腾讯客服",
+        "微信",
+        "通讯录",
+        "发现",
+        "我",
+        "搜索",
+    }
+)
+# Folder-style system rows may carry a suffix such as "订阅号消息".
+SYSTEM_CHAT_PREFIXES = ("订阅号", "服务号", "公众号", "折叠的", "折叠置顶")
+_CHAT_LIST_TIMESTAMP_TITLE = re.compile(
+    r"^(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|"
+    r"(?:上午|下午|晚上|凌晨|中午)?\s*\d{1,2}[:：]\d{2}|"
+    r"\d{4}年\d{1,2}月\d{1,2}日|\d{1,2}月\d{1,2}日)$"
+)
+_CJK_CHAR = re.compile(r"[\u3400-\u9fff]")
+EXCLUDED_CHAT_DIGEST_PREFIX = "excluded:"
+
+
+def is_system_chat_name(chat_name: str) -> bool:
+    """True for WeChat system, official-account, and folder rows."""
+    canonical = canonical_chat_name(chat_name).casefold()
+    if not canonical:
+        return False
+    if canonical in SYSTEM_CHAT_NAMES or chat_name.strip().casefold() in SYSTEM_CHAT_NAMES:
+        return True
+    return any(canonical.startswith(prefix) for prefix in SYSTEM_CHAT_PREFIXES)
+
+
+def is_noise_chat_title(chat_name: str) -> bool:
+    """True for empty, timestamp-only, punctuation-only, or OCR-garbage titles."""
+    stripped = chat_name.strip()
+    if not stripped:
+        return True
+    if _CHAT_LIST_TIMESTAMP_TITLE.fullmatch(stripped):
+        return True
+    if not any(character.isalnum() for character in stripped):
+        return True
+    if _CJK_CHAR.search(stripped) is None:
+        tokens = stripped.split()
+        # Chat-list OCR of an icon/avatar row yields many short uppercase Latin tokens.
+        if len(tokens) >= 4 and all(
+            token.isascii() and token.isalpha() and token.isupper() and len(token) <= 5
+            for token in tokens
+        ):
+            return True
+    return False
+
+
+def is_dynamic_private_chat_candidate(
+    chat_name: str,
+    allowlisted_chats: tuple[str, ...],
+    group_prefixes: tuple[str, ...] = (),
+) -> bool:
+    """True when a chat may be treated as an ordinary friend private chat.
+
+    Explicit allowlist entries and prefix groups keep their existing handling and are
+    not dynamic candidates. System chats, group-looking titles, and OCR noise are not.
+    """
+    if not chat_name.strip():
+        return False
+    if chat_is_allowlisted(chat_name, allowlisted_chats, group_prefixes):
+        return False
+    if is_system_chat_name(chat_name):
+        return False
+    if title_has_member_count(chat_name):
+        return False
+    if is_noise_chat_title(chat_name):
+        return False
+    return True
+
+
+def chat_is_monitored(
+    chat_name: str,
+    allowlisted_chats: tuple[str, ...],
+    group_prefixes: tuple[str, ...] = (),
+    *,
+    allow_all_private_chats: bool = False,
+) -> bool:
+    if chat_is_allowlisted(chat_name, allowlisted_chats, group_prefixes):
+        return True
+    if not allow_all_private_chats:
+        return False
+    return is_dynamic_private_chat_candidate(chat_name, allowlisted_chats, group_prefixes)
+
+
+def outbound_receiver_allowed(
+    receiver: str,
+    allowlisted_chats: tuple[str, ...],
+    group_prefixes: tuple[str, ...] = (),
+    *,
+    allow_all_private_chats: bool = False,
+) -> bool:
+    """Gate replies/video callbacks.
+
+    With the toggle off, behaviour is unchanged. With it on, ordinary private chats are
+    allowed, while system chats and group-looking titles outside the allowlist/prefixes
+    are rejected.
+    """
+    if not allow_all_private_chats:
+        return True
+    if chat_is_allowlisted(receiver, allowlisted_chats, group_prefixes):
+        return True
+    return is_dynamic_private_chat_candidate(receiver, allowlisted_chats, group_prefixes)
+
+
 def names_contain(value: str, names: tuple[str, ...]) -> bool:
     key = value.strip().casefold()
     if not key:
