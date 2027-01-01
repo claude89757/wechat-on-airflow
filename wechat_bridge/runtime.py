@@ -127,9 +127,16 @@ class BridgeRuntime:
             allowlisted_chats=self.settings.allowlisted_chats,
             full_scan_interval_seconds=self.settings.full_scan_interval_seconds,
             allow_all_private_chats=self.settings.allow_all_private_chats,
+            group_prefixes=self.settings.group_prefixes,
         )
 
     def _video_surface(self) -> AppiumVideoSurface:
+        if self.settings.group_prefixes:
+            return AppiumVideoSurface(
+                self.settings.appium_url,
+                self.settings.device_name,
+                group_prefixes=self.settings.group_prefixes,
+            )
         return AppiumVideoSurface(self.settings.appium_url, self.settings.device_name)
 
     def start(self) -> None:

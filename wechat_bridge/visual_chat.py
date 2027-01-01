@@ -16,7 +16,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from wechat_bridge.matching import canonical_chat_name
+from wechat_bridge.matching import (
+    OCR_CONFUSABLE_PREFIX_MIN_LENGTH,
+    canonical_chat_name,
+    is_ocr_confusable,
+)
 from wechat_bridge.notifications import VOICE_DURATION_PATTERN, classify_message_type
 
 LOGGER = logging.getLogger(__name__)
@@ -324,7 +328,35 @@ def header_matches_chat_name(header: str, chat_name: str) -> bool:
     shorter, longer = sorted((observed_key, requested_key), key=len)
     if _prefix_header_covers(shorter, longer):
         return True
-    return _ellipsis_header_matches(observed_key, requested_key)
+    if _ellipsis_header_matches(observed_key, requested_key):
+        return True
+
+    # Permit one OCR confusable only within the leading alphanumeric token.
+    left = re.match(r"[a-z0-9]+", observed_key)
+    right = re.match(r"[a-z0-9]+", requested_key)
+    if left is None or right is None:
+        return False
+    a, b = left.group(), right.group()
+    if len(a) != len(b) or len(a) < OCR_CONFUSABLE_PREFIX_MIN_LENGTH:
+        return False
+    differences = [index for index in range(len(a)) if a[index] != b[index]]
+    if len(differences) != 1:
+        return False
+    index = differences[0]
+    if not is_ocr_confusable(a[index], b[index]):
+        return False
+    matching_letters = sum(
+        1 for offset, character in enumerate(a) if offset != index and "a" <= character <= "z"
+    )
+    if matching_letters < 2:
+        return False
+    corrected = observed_key[:index] + b[index] + observed_key[index + 1 :]
+    if corrected == requested_key:
+        return True
+    shorter, longer = sorted((corrected, requested_key), key=len)
+    return _prefix_header_covers(shorter, longer) or _ellipsis_header_matches(
+        corrected, requested_key
+    )
 
 
 def join_ocr_header_text(lines: Sequence[OcrBox]) -> str:

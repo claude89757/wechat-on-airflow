@@ -87,11 +87,15 @@ class AppiumVideoSurface:
         device_name: str = "",
         *,
         chat: Any | None = None,
+        group_prefixes: tuple[str, ...] = (),
     ):
         if chat is None:
             from wechat_bridge.reader import AppiumChatSurface
 
-            chat = AppiumChatSurface(appium_url, device_name)
+            if group_prefixes:
+                chat = AppiumChatSurface(appium_url, device_name, group_prefixes=group_prefixes)
+            else:
+                chat = AppiumChatSurface(appium_url, device_name)
         self.chat = chat
         self.device_name = device_name
         self.chat_name = ""
