@@ -2189,6 +2189,56 @@ class BridgeLedger:
             )
         return merged
 
+    def _text_event_already_independently_handled(
+        self,
+        database: sqlite3.Connection,
+        *,
+        row: dict[str, Any],
+        chat_name: str,
+        exclude_video_event_id: str = "",
+    ) -> bool:
+        event_id = str(row.get("event_id") or "").strip()
+        if not event_id:
+            return False
+        direct_reply = database.execute(
+            """
+            SELECT 1 FROM replies
+            WHERE idempotency_key IN (?, ?)
+              AND status IN ('queued', 'dispatching', 'sent', 'submission_unknown')
+            LIMIT 1
+            """,
+            (f"companion:{event_id}", f"cancel:{event_id}"),
+        ).fetchone()
+        if direct_reply is not None:
+            return True
+        lease_turn = database.execute(
+            """
+            SELECT 1 FROM task_leases
+            WHERE last_turn_event_id=?
+            LIMIT 1
+            """,
+            (event_id,),
+        ).fetchone()
+        if lease_turn is not None:
+            return True
+        created_at = str(row.get("created_at") or "").strip()
+        if created_at and chat_name:
+            exclude_ack = f"video-ack:{exclude_video_event_id}" if exclude_video_event_id else ""
+            subsequent_reply = database.execute(
+                """
+                SELECT 1 FROM replies
+                WHERE receiver=?
+                  AND status IN ('sent', 'dispatching', 'submission_unknown')
+                  AND created_at >= ?
+                  AND idempotency_key != ?
+                LIMIT 1
+                """,
+                (chat_name, created_at, exclude_ack),
+            ).fetchone()
+            if subsequent_reply is not None:
+                return True
+        return False
+
     def recent_delivered_unpaired_group_mentions(
         self,
         *,
@@ -2197,6 +2247,7 @@ class BridgeLedger:
         before_event_id: str = "",
         limit: int = 20,
     ) -> list[dict[str, Any]]:
+        candidates: list[dict[str, Any]] = []
         with self.connection() as database:
             rows = database.execute(
                 """
@@ -2208,22 +2259,28 @@ class BridgeLedger:
                 """,
                 (chat_name, sender, before_event_id, max(int(limit), 1)),
             ).fetchall()
-        candidates: list[dict[str, Any]] = []
-        for raw in rows:
-            row = dict(raw)
-            if str(row.get("message_type") or "") == "video":
-                break
-            if str(row.get("message_type") or "") != "text":
-                continue
-            if not bool(row.get("mentioned_bot")):
-                continue
-            if str(row.get("delivery_status") or "") != "delivered":
-                continue
-            if str(row.get("paired_event_id") or "").strip():
-                continue
-            if not is_backfill_instruction_text(str(row.get("text") or "")):
-                continue
-            candidates.append(row)
+            for raw in rows:
+                row = dict(raw)
+                if str(row.get("message_type") or "") == "video":
+                    break
+                if str(row.get("message_type") or "") != "text":
+                    continue
+                if not bool(row.get("mentioned_bot")):
+                    continue
+                if str(row.get("delivery_status") or "") != "delivered":
+                    continue
+                if str(row.get("paired_event_id") or "").strip():
+                    continue
+                if not is_backfill_instruction_text(str(row.get("text") or "")):
+                    continue
+                if self._text_event_already_independently_handled(
+                    database,
+                    row=row,
+                    chat_name=chat_name,
+                    exclude_video_event_id=before_event_id,
+                ):
+                    continue
+                candidates.append(row)
         return candidates
 
     def backfill_recent_delivered_pre_video_text(
@@ -2242,6 +2299,7 @@ class BridgeLedger:
         video_time = parse_received_at(video_received_at) or parse_received_at(
             str(current.get("created_at") or "")
         )
+        matched: dict[str, Any] | None = None
         with self.connection() as database:
             rows = database.execute(
                 """
@@ -2252,41 +2310,47 @@ class BridgeLedger:
                 """,
                 (chat_name, sender, video_event_id),
             ).fetchall()
-        matched: dict[str, Any] | None = None
-        for raw in rows:
-            row = dict(raw)
-            msg_type = str(row.get("message_type") or "")
-            row_time = parse_received_at(str(row.get("received_at") or "")) or parse_received_at(
-                str(row.get("created_at") or "")
-            )
-            if video_time is not None and row_time is not None:
-                delta = (video_time - row_time).total_seconds()
-                if delta < 0:
+            for raw in rows:
+                row = dict(raw)
+                msg_type = str(row.get("message_type") or "")
+                row_time = parse_received_at(
+                    str(row.get("received_at") or "")
+                ) or parse_received_at(str(row.get("created_at") or ""))
+                if video_time is not None and row_time is not None:
+                    delta = (video_time - row_time).total_seconds()
+                    if delta < 0:
+                        continue
+                    if delta > window_seconds:
+                        if msg_type == "video":
+                            break
+                        continue
+                elif not received_at_strictly_before(
+                    str(row.get("received_at") or ""), video_received_at
+                ):
                     continue
-                if delta > window_seconds:
-                    if msg_type == "video":
-                        break
+                # Never look past an earlier video from the same sender in the same chat.
+                if msg_type == "video":
+                    break
+                if msg_type != "text":
                     continue
-            elif not received_at_strictly_before(
-                str(row.get("received_at") or ""), video_received_at
-            ):
-                continue
-            # Never look past an earlier video from the same sender in the same chat.
-            if msg_type == "video":
+                if str(row.get("delivery_status") or "") != "delivered":
+                    continue
+                if is_group and not bool(row.get("mentioned_bot")):
+                    continue
+                if str(row.get("paired_event_id") or "").strip():
+                    continue
+                text = str(row.get("text") or "").strip()
+                if not is_backfill_instruction_text(text):
+                    continue
+                if self._text_event_already_independently_handled(
+                    database,
+                    row=row,
+                    chat_name=chat_name,
+                    exclude_video_event_id=video_event_id,
+                ):
+                    continue
+                matched = row
                 break
-            if msg_type != "text":
-                continue
-            if str(row.get("delivery_status") or "") != "delivered":
-                continue
-            if is_group and not bool(row.get("mentioned_bot")):
-                continue
-            if str(row.get("paired_event_id") or "").strip():
-                continue
-            text = str(row.get("text") or "").strip()
-            if not is_backfill_instruction_text(text):
-                continue
-            matched = row
-            break
         if matched is None:
             return ""
         paired_text = str(matched.get("text") or "").strip()
