@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from wechat_bridge.ledger import BridgeLedger
+from wechat_bridge.outbound import format_group_reply_text
 from wechat_bridge.quota import normalize_user_key
 from wechat_bridge.replies import ReplyService
 from wechat_bridge.video_callback import VideoCallbackService
@@ -1031,6 +1032,8 @@ class WorkerQueueService:
             }
         key = (idempotency_key or "").strip() or f"worker-result:{row['event_id']}"
         status = 200
+        is_group = bool(row.get("is_group"))
+        row_sender = str(row.get("sender") or "")
         if cleaned_file:
             if self.callbacks is None:
                 return 503, {
@@ -1038,14 +1041,25 @@ class WorkerQueueService:
                     "error": "callback_unavailable",
                     "message": "video callback service is unavailable",
                 }
+            raw_caption = caption or (cleaned_messages[0] if cleaned_messages else None)
+            formatted_caption = (
+                format_group_reply_text(
+                    raw_caption,
+                    is_group=is_group,
+                    sender=row_sender,
+                    chat_name=bound_receiver,
+                )
+                if raw_caption
+                else None
+            )
             status, payload = self.callbacks.enqueue(
                 receiver=bound_receiver,
                 file_id=cleaned_file,
-                caption=caption or (cleaned_messages[0] if cleaned_messages else None),
+                caption=formatted_caption,
                 filename=filename,
                 idempotency_key=key,
                 task_id=str(row["task_id"]),
-                sender=str(row["sender"]),
+                sender=row_sender,
             )
             delivery.update(payload)
         elif cleaned_messages:
@@ -1055,9 +1069,16 @@ class WorkerQueueService:
                     "error": "reply_unavailable",
                     "message": "reply service is unavailable",
                 }
+            outbound_messages = list(cleaned_messages)
+            outbound_messages[0] = format_group_reply_text(
+                outbound_messages[0],
+                is_group=is_group,
+                sender=row_sender,
+                chat_name=bound_receiver,
+            )
             status, payload = self.replies.enqueue(
                 receiver=bound_receiver,
-                messages=cleaned_messages,
+                messages=outbound_messages,
                 device_name=self.device_name or None,
                 idempotency_key=key,
             )

@@ -36,13 +36,21 @@ class ChatNotification:
     is_group: bool = False
 
 
+_TYPED_EXTRA_PATTERN = re.compile(r"^(?:String|CharSequence|SpannableString)\s*\((.*)\)$")
+_REDACTED_PLACEHOLDERS = frozenset({"string", "null", "charsequence", "spannablestring"})
+
+
 def _clean(value: str) -> str:
     cleaned = value.strip()
-    if cleaned.startswith("String ("):
-        cleaned = cleaned[len("String (") :]
-        if cleaned.endswith(")"):
-            cleaned = cleaned[:-1]
-    return cleaned.strip().strip('"')
+    match = _TYPED_EXTRA_PATTERN.match(cleaned)
+    if match:
+        cleaned = match.group(1).strip()
+    elif cleaned.startswith("String ("):
+        cleaned = cleaned[len("String (") :].rstrip(")").strip()
+    cleaned = cleaned.strip().strip('"').strip()
+    if cleaned.casefold() in _REDACTED_PLACEHOLDERS:
+        return ""
+    return cleaned
 
 
 def classify_message_type(text: str) -> str:
@@ -87,7 +95,8 @@ def parse_wechat_notifications(
         raw_title = _clean(title_match.group(1))
         body = strip_unread_prefix(_clean(text_match.group(1)))
         if (
-            not chat_is_monitored(
+            not raw_title
+            or not chat_is_monitored(
                 raw_title,
                 allowlisted_chats,
                 group_prefixes,
@@ -103,7 +112,7 @@ def parse_wechat_notifications(
             title=raw_title,
             allowlisted_chats=allowlisted_chats,
         )
-        sender = chat_name
+        sender = "unknown" if is_group else chat_name
         message_text = extract_user_reply_text(body)
         if ":" in body:
             maybe_sender, remainder = body.split(":", 1)

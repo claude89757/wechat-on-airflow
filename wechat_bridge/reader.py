@@ -43,7 +43,12 @@ from wechat_bridge.notifications import (
     classify_message_type,
     parse_wechat_notifications,
 )
-from wechat_bridge.outbound import QUOTA_EXHAUSTED_REPLY, VIDEO_RECEIVED_ACK, brief_reply
+from wechat_bridge.outbound import (
+    QUOTA_EXHAUSTED_REPLY,
+    VIDEO_RECEIVED_ACK,
+    brief_reply,
+    format_group_reply_text,
+)
 from wechat_bridge.quota import QuotaService, normalize_user_key
 from wechat_bridge.settings import BridgeSettings
 from wechat_bridge.video_export import VideoAlreadyExportedError, export_video
@@ -92,7 +97,7 @@ CHAT_LIST_TRAILING_TIME_PATTERN = re.compile(
     r"(?:上午|下午|晚上|凌晨|中午)?\s*\d{1,2}[:：]\d{2})$"
 )
 SENDER_LABEL_MAX_GAP = 80
-SENDER_INHERIT_MAX_GAP = 120
+SENDER_INHERIT_MAX_GAP = 64
 UNKNOWN_SENDER = "unknown"
 NON_VIDEO_MEDIA_TYPES = frozenset({"image", "voice", "sticker", "file", "link"})
 CHAT_LIST_ROW_CLUSTER_GAP = 40
@@ -1501,7 +1506,7 @@ def parse_chat_page_source(
             and classify_message_type(text) == "text"
             and following is not None
             and not following[6]
-            and height <= 36
+            and height <= 68
             and len(text) <= 32
             and 0 <= following[3] - bottom <= SENDER_LABEL_MAX_GAP
             and following[5] - following[3] >= height
@@ -2074,6 +2079,8 @@ class InboundReader:
                 receiver=str(current["chat_name"]),
                 text=QUOTA_EXHAUSTED_REPLY,
                 idempotency_key=f"quota:{current['event_id']}",
+                is_group=bool(current.get("is_group")),
+                sender=str(current.get("sender") or ""),
             )
             LOGGER.info("blocked video after quota exhaustion chat=%s", current.get("chat_name"))
             return False
@@ -2091,6 +2098,8 @@ class InboundReader:
                 receiver=str(current["chat_name"]),
                 text=VIDEO_RECEIVED_ACK,
                 idempotency_key=f"video-ack:{current['event_id']}",
+                is_group=bool(current.get("is_group")),
+                sender=str(current.get("sender") or ""),
             )
         return True
 
@@ -2168,12 +2177,26 @@ class InboundReader:
         if instruction:
             self.ledger.promote_task_lease_to_processing(str(current["event_id"]))
 
-    def _enqueue_notice(self, *, receiver: str, text: str, idempotency_key: str) -> None:
+    def _enqueue_notice(
+        self,
+        *,
+        receiver: str,
+        text: str,
+        idempotency_key: str,
+        is_group: bool = False,
+        sender: str | None = None,
+    ) -> None:
         if self.reply_enqueue is None:
             return
+        message = format_group_reply_text(
+            brief_reply(text),
+            is_group=is_group,
+            sender=sender,
+            chat_name=receiver,
+        )
         self.reply_enqueue(
             receiver=receiver,
-            messages=[brief_reply(text)],
+            messages=[message],
             device_name=self.settings.device_name,
             idempotency_key=idempotency_key,
         )

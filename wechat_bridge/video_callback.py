@@ -13,7 +13,8 @@ from typing import Any
 from wechat_bridge.device_lock import DeviceLock
 from wechat_bridge.drive import DriveClient, DriveDownloadError
 from wechat_bridge.ledger import BridgeLedger, payload_hash
-from wechat_bridge.outbound import brief_reply
+from wechat_bridge.matching import chat_is_group
+from wechat_bridge.outbound import brief_reply, format_group_reply_text
 from wechat_bridge.replies import ReplyService
 from wechat_bridge.settings import BridgeSettings
 from wechat_bridge.video_send import NativeVideoSender, VideoSendError
@@ -183,9 +184,22 @@ class VideoCallbackService:
             remote_path = self._send_with_lock(row["receiver"], local_path)
             caption = str(row.get("caption") or "").strip()
             if caption:
+                receiver = str(row["receiver"])
+                is_group = chat_is_group(
+                    receiver,
+                    group_prefixes=self.settings.group_prefixes,
+                    title=receiver,
+                    allowlisted_chats=self.settings.allowlisted_chats,
+                )
+                formatted_caption = format_group_reply_text(
+                    brief_reply(caption),
+                    is_group=is_group,
+                    sender=str(row.get("sender") or ""),
+                    chat_name=receiver,
+                )
                 self.replies.enqueue(
-                    receiver=row["receiver"],
-                    messages=[brief_reply(caption)],
+                    receiver=receiver,
+                    messages=[formatted_caption],
                     device_name=self.settings.device_name,
                     idempotency_key=f"{idempotency_key}:caption",
                 )

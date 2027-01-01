@@ -399,7 +399,15 @@ def test_concurrent_results_never_cross_private_or_group_sessions(tmp_path):
             thread.join()
         assert errors == []
         routed = {(call["receiver"], call["messages"][0]) for call in sender.calls}
-        expected = {(item["chat_name"], f"reply-{item['event_id']}") for item in jobs}
+        expected = {
+            (
+                item["chat_name"],
+                f"@{item['sender']} reply-{item['event_id']}"
+                if item["is_group"]
+                else f"reply-{item['event_id']}",
+            )
+            for item in jobs
+        }
         assert routed == expected
         assert len(sender.calls) == len(jobs)
     finally:

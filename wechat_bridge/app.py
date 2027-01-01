@@ -16,6 +16,7 @@ from wechat_bridge import APP_NAME
 from wechat_bridge.http import ensure_loopback_no_proxy
 from wechat_bridge.matching import (
     EXCLUDED_CHAT_DIGEST_PREFIX,
+    chat_is_group,
     outbound_receiver_allowed,
 )
 from wechat_bridge.quota import normalize_user_key
@@ -141,6 +142,7 @@ class TaskLeaseMintRequest(BaseModel):
     chat_name: str = Field(min_length=1)
     sender: str | None = None
     event_id: str | None = Field(default=None, max_length=256)
+    is_group: bool | None = None
 
     @field_validator("chat_name")
     @classmethod
@@ -423,9 +425,21 @@ def mint_task_lease(
 ):
     if not _authorized(authorization):
         return _json_error(401, "unauthorized", "reply token is missing or invalid")
+    settings = load_settings()
+    is_group = (
+        request.is_group
+        if request.is_group is not None
+        else chat_is_group(
+            request.chat_name,
+            group_prefixes=settings.group_prefixes,
+            title=request.chat_name,
+            allowlisted_chats=settings.allowlisted_chats,
+        )
+    )
+    default_sender = "unknown" if is_group else request.chat_name
     payload = get_runtime().leases.mint(
         chat_name=request.chat_name,
-        sender=request.sender or request.chat_name,
+        sender=request.sender or default_sender,
         event_id=request.event_id,
     )
     return payload

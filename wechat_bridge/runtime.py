@@ -25,6 +25,7 @@ from wechat_bridge.outbound import (
     MEDIA_HINT_REPLIES,
     TASK_CANCELLED_REPLY,
     brief_reply,
+    format_group_reply_text,
 )
 from wechat_bridge.quota import QuotaService
 from wechat_bridge.reader import AppiumChatSurface, InboundReader, merge_notified_target_chats
@@ -810,9 +811,15 @@ class BridgeRuntime:
             return False
         self.ledger.expire_task_lease(str(task["task_id"]), reason="user_cancelled")
         self.ledger.close_video_session_for_event(str(task["event_id"]))
+        cancel_message = format_group_reply_text(
+            brief_reply(TASK_CANCELLED_REPLY),
+            is_group=bool(combined.get("is_group")),
+            sender=sender,
+            chat_name=chat_name,
+        )
         self.replies.enqueue(
             receiver=chat_name,
-            messages=[brief_reply(TASK_CANCELLED_REPLY)],
+            messages=[cancel_message],
             device_name=self.settings.device_name,
             idempotency_key=f"cancel:{combined['event_id']}",
         )
@@ -847,9 +854,15 @@ class BridgeRuntime:
             )
             return
         hint = MEDIA_HINT_REPLIES.get(message_type, MEDIA_HINT_REPLIES["file"])
+        hint_message = format_group_reply_text(
+            brief_reply(hint),
+            is_group=bool(row.get("is_group")),
+            sender=str(row.get("sender") or ""),
+            chat_name=chat_name,
+        )
         status, _payload = self.replies.enqueue(
             receiver=chat_name,
-            messages=[brief_reply(hint)],
+            messages=[hint_message],
             device_name=self.settings.device_name,
             idempotency_key=f"media-hint:{row['event_id']}",
         )
@@ -927,9 +940,15 @@ class BridgeRuntime:
             reply = self.companion.reply(text, history=history, group=is_group)
         if not reply:
             reply = COMPANION_FALLBACK_REPLY
+        companion_message = format_group_reply_text(
+            brief_reply(reply),
+            is_group=is_group,
+            sender=sender,
+            chat_name=chat_name,
+        )
         status, _payload = self.replies.enqueue(
             receiver=chat_name,
-            messages=[brief_reply(reply)],
+            messages=[companion_message],
             device_name=self.settings.device_name,
             idempotency_key=f"companion:{row['event_id']}",
         )
