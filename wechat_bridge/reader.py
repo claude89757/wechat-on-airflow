@@ -29,6 +29,7 @@ from wechat_bridge.matching import (
     chat_is_allowlisted,
     chat_is_group,
     chat_is_monitored,
+    correct_chat_group_prefix,
     extract_user_reply_text,
     is_dynamic_private_chat_candidate,
     is_ephemeral_group_identity,
@@ -251,6 +252,8 @@ def _from_notification(item: ChatNotification, received_at: str) -> IncomingMess
 class AppiumChatSurface:
     """Open allowlisted chats through the existing Sender Appium stack."""
 
+    _group_prefixes: tuple[str, ...] = ()
+
     def __init__(
         self,
         appium_url: str,
@@ -261,6 +264,7 @@ class AppiumChatSurface:
         clock: Callable[[], datetime] | None = None,
         full_scan_interval_seconds: int = DEFAULT_FULL_SCAN_INTERVAL_SECONDS,
         allow_all_private_chats: bool = False,
+        group_prefixes: tuple[str, ...] = (),
     ):
         from wechat_sender.appium_text_sender import TextWeChatOperator
 
@@ -271,6 +275,7 @@ class AppiumChatSurface:
         self.clock = clock or (lambda: datetime.now(UTC))
         self.full_scan_interval_seconds = full_scan_interval_seconds
         self.allow_all_private_chats = allow_all_private_chats
+        self._group_prefixes = group_prefixes
         self._excluded_dynamic_chats: set[str] = set()
         self._chat_list_rows: list[ChatListRow] = []
         self._chat_list_screen_size = (1080, 2340)
@@ -327,6 +332,9 @@ class AppiumChatSurface:
         *,
         received_at: str | None = None,
     ) -> list[IncomingMessage]:
+        self._remember_group_prefixes(group_prefixes)
+        chat_name = self._correct_chat_name(chat_name)
+        self._canonicalize_cached_chat_list()
         if self._should_skip_backed_off_chat(chat_name, allowlisted_chats):
             LOGGER.info("skipping backed-off chat=%s reason=open_failure_backoff", chat_name)
             return []
@@ -515,9 +523,8 @@ class AppiumChatSurface:
 
     def note_tick_notifications(self, chat_names: Sequence[str]) -> None:
         self._ensure_scan_state()
-        self._notified_chats = {
-            canonical_chat_name(name).casefold() for name in chat_names if str(name).strip()
-        }
+        self._tick_notification_names = tuple(str(name) for name in chat_names if str(name).strip())
+        self._notified_chats = {self._chat_key(name) for name in self._tick_notification_names}
 
     def open_chat(self, chat_name: str) -> bool:
         """Bring WeChat forward and open chat_name using a visible row tap or Search."""
@@ -645,6 +652,7 @@ class AppiumChatSurface:
         allowlisted_chats: tuple[str, ...],
         group_prefixes: tuple[str, ...],
     ) -> list[str]:
+        self._remember_group_prefixes(group_prefixes)
         targets: list[str] = []
         seen: set[str] = set()
         for name in allowlisted_chats:
@@ -658,7 +666,9 @@ class AppiumChatSurface:
         recent_names = self._recent_chat_names(group_prefixes)
         if not group_prefixes and not allow_all:
             return targets
+        self._canonicalize_cached_chat_list()
         for name in recent_names:
+            name = self._correct_chat_name(name)
             canonical = canonical_chat_name(name)
             key = canonical.casefold()
             dynamic = allow_all and is_dynamic_private_chat_candidate(
@@ -742,6 +752,8 @@ class AppiumChatSurface:
                 rows = parse_chat_list_rows(lines, png=png, screen_size=(width, height))
                 readable = bool(rows)
         self._chat_list_rows = rows
+        self._canonicalize_cached_chat_list()
+        rows = self._chat_list_rows
         self._chat_list_scanned = True
         self._chat_list_readable = readable
         self._chat_list_dirty = False
@@ -1028,16 +1040,50 @@ class AppiumChatSurface:
         if not hasattr(self, "_chat_list_readable"):
             self._chat_list_readable = False
 
+    def _remember_group_prefixes(self, group_prefixes: tuple[str, ...]) -> None:
+        self._group_prefixes = group_prefixes
+        notifications = getattr(self, "_tick_notification_names", None)
+        if notifications is not None:
+            self._notified_chats = {self._chat_key(name) for name in notifications}
+
+    def _correct_chat_name(self, chat_name: str) -> str:
+        return correct_chat_group_prefix(
+            chat_name,
+            self._group_prefixes,
+            getattr(self, "allowlisted_chats", ()),
+        )
+
+    def _canonicalize_cached_chat_list(self) -> None:
+        if not self._group_prefixes:
+            return
+        rows = getattr(self, "_chat_list_rows", None)
+        if not rows:
+            return
+        corrected: list[ChatListRow] = []
+        changed = False
+        for row in rows:
+            name = self._correct_chat_name(row.chat_name)
+            if name != row.chat_name:
+                row = replace(row, chat_name=name)
+                changed = True
+            corrected.append(row)
+        if changed:
+            self._chat_list_rows = corrected
+
     def _visible_chat_row(self, chat_name: str) -> ChatListRow | None:
         self._ensure_scan_state()
-        key = canonical_chat_name(chat_name).casefold()
+        exact = canonical_chat_name(chat_name).casefold()
+        key = self._chat_key(chat_name)
         for row in self._chat_list_rows:
-            if canonical_chat_name(row.chat_name).casefold() == key:
+            if canonical_chat_name(row.chat_name).casefold() == exact:
                 return row
+        fallback = [row for row in self._chat_list_rows if self._chat_key(row.chat_name) == key]
+        if len(fallback) == 1:
+            return fallback[0]
         return None
 
     def _chat_key(self, chat_name: str) -> str:
-        return canonical_chat_name(chat_name).casefold()
+        return canonical_chat_name(self._correct_chat_name(chat_name)).casefold()
 
     def _chat_has_pending_video(self, chat_name: str) -> bool:
         ledger = getattr(self, "ledger", None)
@@ -1423,7 +1469,7 @@ def parse_chat_list_ocr_titles(
     names: list[str] = []
     seen: set[str] = set()
     for line in usable:
-        title = line.text
+        title = correct_chat_group_prefix(line.text, group_prefixes)
         if not matches_group_prefix(title, group_prefixes):
             continue
         key = canonical_chat_name(title).casefold()
@@ -1787,6 +1833,17 @@ class InboundReader:
 
     def _persist(self, messages: list[IncomingMessage]) -> list[str]:
         recorded: list[str] = []
+        normalized_messages: list[IncomingMessage] = []
+        for item in messages:
+            corrected = correct_chat_group_prefix(
+                item.chat_name,
+                self.settings.group_prefixes,
+                self.settings.allowlisted_chats,
+            )
+            normalized_messages.append(
+                replace(item, chat_name=corrected) if corrected != item.chat_name else item
+            )
+        messages = normalized_messages
         skipped = self._scroll_shift_duplicates(messages)
         visual_seen: dict[str, list[IncomingMessage]] = {}
         had_previous_snapshot: dict[str, bool] = {}
@@ -2730,6 +2787,10 @@ def merge_notified_target_chats(
 ) -> list[str]:
     merged = list(chats)
     seen = {canonical_chat_name(chat).casefold() for chat in merged}
+    notified_chat_names = [
+        correct_chat_group_prefix(name, group_prefixes, allowlisted_chats)
+        for name in notified_chat_names
+    ]
     for name in notified_chat_names:
         canonical = canonical_chat_name(name)
         key = canonical.casefold()

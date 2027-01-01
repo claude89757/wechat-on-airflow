@@ -53,6 +53,74 @@ def _folded(value: str) -> str:
     return value.strip().casefold()
 
 
+_OCR_CONFUSABLE_GROUPS = (
+    frozenset("z2"),
+    frozenset("o0"),
+    frozenset("s5"),
+    frozenset("1il"),
+    frozenset("b8"),
+    frozenset("g6"),
+)
+OCR_CONFUSABLE_PREFIX_MIN_LENGTH = 3
+
+
+def is_ocr_confusable(left: str, right: str) -> bool:
+    a, b = left.casefold(), right.casefold()
+    return a != b and any(a in group and b in group for group in _OCR_CONFUSABLE_GROUPS)
+
+
+def _exact_matches_group_prefix(chat_name: str, group_prefixes: tuple[str, ...]) -> bool:
+    candidates = (_folded(chat_name), _folded(canonical_chat_name(chat_name)))
+    for prefix in group_prefixes:
+        cleaned = _folded(prefix)
+        if cleaned and any(candidate.startswith(cleaned) for candidate in candidates):
+            return True
+    return False
+
+
+def correct_chat_group_prefix(
+    chat_name: str,
+    group_prefixes: tuple[str, ...],
+    allowlisted_chats: tuple[str, ...] = (),
+) -> str:
+    """Restore a configured group prefix after one generic OCR confusable misread.
+
+    Names that already match a configured prefix, and explicitly allowlisted chats,
+    retain their original spelling. Only the prefix itself is eligible for correction.
+    """
+    name = chat_name.strip()
+    if not name or not group_prefixes or _exact_matches_group_prefix(name, group_prefixes):
+        return chat_name
+    if allowlisted_chats and chat_is_allowlisted(name, allowlisted_chats):
+        return chat_name
+    corrections: dict[str, str] = {}
+    for prefix in group_prefixes:
+        cleaned = prefix.strip()
+        if len(cleaned) < OCR_CONFUSABLE_PREFIX_MIN_LENGTH or len(name) < len(cleaned):
+            continue
+        differences: list[int] = []
+        matched_letters = 0
+        valid = True
+        for index, expected in enumerate(cleaned):
+            actual = name[index]
+            if actual.casefold() == expected.casefold():
+                if expected.isascii() and expected.isalpha():
+                    matched_letters += 1
+                continue
+            if is_ocr_confusable(actual, expected) and not differences:
+                differences.append(index)
+                continue
+            valid = False
+            break
+        if not valid or len(differences) != 1 or not matched_letters:
+            continue
+        corrected = cleaned + name[len(cleaned) :]
+        corrections.setdefault(corrected.casefold(), corrected)
+    if len(corrections) != 1:
+        return chat_name
+    return next(iter(corrections.values()))
+
+
 def matches_group_prefix(chat_name: str, group_prefixes: tuple[str, ...]) -> bool:
     candidates = (_folded(chat_name), _folded(canonical_chat_name(chat_name)))
     for prefix in group_prefixes:
@@ -61,7 +129,7 @@ def matches_group_prefix(chat_name: str, group_prefixes: tuple[str, ...]) -> boo
             continue
         if any(candidate.startswith(cleaned) for candidate in candidates):
             return True
-    return False
+    return correct_chat_group_prefix(chat_name, group_prefixes) != chat_name
 
 
 def chat_is_allowlisted(
