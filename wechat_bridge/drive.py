@@ -608,6 +608,9 @@ class DriveClient:
         if written <= 0:
             destination.unlink(missing_ok=True)
             raise DriveDownloadError("drive_file_empty", retryable=False)
+        if declared > 0 and written != declared:
+            destination.unlink(missing_ok=True)
+            raise DriveDownloadError("drive_download_incomplete", retryable=True)
         LOGGER.info("downloaded Drive video bytes=%s", written)
         return destination
 

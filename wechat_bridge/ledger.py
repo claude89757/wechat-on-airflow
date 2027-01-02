@@ -1610,9 +1610,20 @@ class BridgeLedger:
         retry_at: str | None = None,
         local_file_path: str | None = None,
         remote_file_path: str | None = None,
+        clear_local_file_path: bool = False,
+        increment_attempt: bool | None = None,
     ) -> dict[str, Any]:
         if status not in CALLBACK_STATUSES:
             raise ValueError("invalid callback status")
+        # Intermediate download/send markers must not burn the attempt budget.
+        # Only terminal or retryable outcomes count unless callers override.
+        if increment_attempt is None:
+            increment_attempt = status in {
+                "not_submitted",
+                "failed",
+                "sent",
+                "submission_unknown",
+            }
         with self.connection() as database:
             database.execute("BEGIN IMMEDIATE")
             try:
@@ -1628,13 +1639,22 @@ class BridgeLedger:
                     stored = self.get_video_callback(idempotency_key)
                     assert stored is not None
                     return stored
+                if clear_local_file_path:
+                    path_sql = "local_file_path=NULL"
+                    path_params: tuple[Any, ...] = ()
+                else:
+                    path_sql = "local_file_path=COALESCE(?, local_file_path)"
+                    path_params = (local_file_path,)
+                attempt_sql = (
+                    "attempt_count=attempt_count+1" if increment_attempt else "attempt_count=attempt_count"
+                )
                 database.execute(
-                    """
+                    f"""
                     UPDATE video_callbacks
                     SET status=?, result_json=?, last_error=?, next_attempt_at=?,
-                        local_file_path=COALESCE(?, local_file_path),
+                        {path_sql},
                         remote_file_path=COALESCE(?, remote_file_path),
-                        attempt_count=attempt_count+1, updated_at=?
+                        {attempt_sql}, updated_at=?
                     WHERE idempotency_key=?
                     """,
                     (
@@ -1642,7 +1662,7 @@ class BridgeLedger:
                         json.dumps(result, ensure_ascii=False) if result is not None else None,
                         error,
                         retry_at,
-                        local_file_path,
+                        *path_params,
                         remote_file_path,
                         utc_now(),
                         idempotency_key,
@@ -1658,10 +1678,11 @@ class BridgeLedger:
 
     def recover_interrupted_callbacks(self) -> int:
         now = utc_now()
+        stale_paths: list[str] = []
         with self.connection() as database:
             rows = database.execute(
                 """
-                SELECT idempotency_key, status, task_id FROM video_callbacks
+                SELECT idempotency_key, status, task_id, local_file_path FROM video_callbacks
                 WHERE status IN ('downloading', 'sending')
                 """
             ).fetchall()
@@ -1673,10 +1694,17 @@ class BridgeLedger:
                 last_error = (
                     "interrupted_download" if status == "downloading" else "interrupted_dispatch"
                 )
+                # Drop any in-progress path so a partial download cannot be reused.
+                local_path = str(row["local_file_path"] or "").strip()
+                if local_path and status == "downloading":
+                    stale_paths.append(local_path)
+                clear_path_sql = (
+                    ", local_file_path=NULL" if status == "downloading" else ""
+                )
                 database.execute(
-                    """
+                    f"""
                     UPDATE video_callbacks
-                    SET status=?, last_error=?, updated_at=?
+                    SET status=?, last_error=?, updated_at=?{clear_path_sql}
                     WHERE idempotency_key=?
                     """,
                     (next_status, last_error, now, row["idempotency_key"]),
@@ -1691,6 +1719,11 @@ class BridgeLedger:
                         """,
                         (now, task_id),
                     )
+        for raw in stale_paths:
+            try:
+                Path(raw).unlink(missing_ok=True)
+            except OSError:
+                LOGGER.warning("interrupted callback partial cleanup failed path=%s", raw)
         return len(rows)
 
     def get_user_quota(self, user_key: str, *, free_limit: int) -> dict[str, Any]:

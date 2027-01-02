@@ -282,12 +282,15 @@ class VideoCallbackService:
                     "error": "submission_unknown",
                     "message": "sender outcome requires reconciliation",
                 }
+            # device_busy is lock contention, not a failed send attempt — retry immediately
+            # without burning the attempt budget (tick may dispatch multiple times while busy).
             retry_delay = 0 if str(exc) == "device_busy" else 15
             outcome = self._mark_retryable_failure(
                 idempotency_key,
                 error=str(exc),
                 retryable=exc.retryable,
                 retry_delay_seconds=retry_delay,
+                count_attempt=str(exc) != "device_busy",
             )
             if outcome.get("queued") and local_path is not None and local_path.is_file():
                 keep_local_cache = True
@@ -316,10 +319,16 @@ class VideoCallbackService:
         error: str,
         retryable: bool,
         retry_delay_seconds: int,
+        count_attempt: bool = True,
     ) -> dict[str, Any]:
         current = self.ledger.get_video_callback(idempotency_key) or {}
-        next_attempt = int(current.get("attempt_count") or 0) + 1
-        exhausted = retryable and next_attempt >= self.settings.video_callback_max_attempts
+        current_attempts = int(current.get("attempt_count") or 0)
+        next_attempt = current_attempts + (1 if count_attempt else 0)
+        exhausted = (
+            retryable
+            and count_attempt
+            and next_attempt >= self.settings.video_callback_max_attempts
+        )
         retry_at = None
         status = "failed" if (not retryable or exhausted) else "not_submitted"
         if retryable and not exhausted:
@@ -334,15 +343,19 @@ class VideoCallbackService:
             status,
             error=error,
             retry_at=retry_at,
+            increment_attempt=count_attempt and status in {"not_submitted", "failed"},
         )
         stored_attempts = int(stored.get("attempt_count") or 0)
-        if exhausted or stored_attempts >= self.settings.video_callback_max_attempts:
+        if exhausted or (
+            count_attempt and stored_attempts >= self.settings.video_callback_max_attempts
+        ):
             if stored.get("status") != "failed":
                 stored = self.ledger.mark_video_callback(
                     idempotency_key,
                     "failed",
                     error=error,
                     retry_at=None,
+                    increment_attempt=False,
                 )
             self._cleanup_callback_files(stored)
             return {
@@ -420,32 +433,35 @@ class VideoCallbackService:
         return self.temp_dir / f"{digest}{suffix}"
 
     def _reusable_cached_path(self, row: dict[str, Any], *, max_bytes: int) -> Path | None:
+        """Reuse only a path previously recorded after a completed download.
+
+        Digest-path fallthrough is intentionally omitted: an interrupted download can
+        leave a truncated file at the deterministic cache path, and size alone cannot
+        prove completeness.
+        """
+        stored_path = str(row.get("local_file_path") or "").strip()
+        if not stored_path:
+            return None
+        # Only trust cache preserved after a completed download hit device_busy.
+        if str(row.get("status") or "") != "not_submitted":
+            return None
         try:
             cache_root = self.temp_dir.resolve()
         except OSError:
             return None
-        candidates: list[Path] = []
-        stored_path = str(row.get("local_file_path") or "").strip()
-        if stored_path:
-            candidates.append(Path(stored_path))
-        candidates.append(self._callback_temp_path(row))
-        seen: set[Path] = set()
-        for candidate in candidates:
-            try:
-                resolved = candidate.resolve()
-            except OSError:
-                continue
-            if resolved in seen:
-                continue
-            seen.add(resolved)
-            if resolved.parent != cache_root:
-                continue
-            try:
-                stat = resolved.stat()
-            except OSError:
-                continue
-            if resolved.is_file() and 0 < stat.st_size <= max_bytes:
-                return candidate
+        candidate = Path(stored_path)
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        if resolved.parent != cache_root:
+            return None
+        try:
+            stat = resolved.stat()
+        except OSError:
+            return None
+        if resolved.is_file() and 0 < stat.st_size <= max_bytes:
+            return candidate
         return None
 
     def _download_backend(self) -> Any | None:
@@ -477,7 +493,13 @@ class VideoCallbackService:
         usage = shutil.disk_usage(self.settings.media_dir)
         if usage.free < max_bytes:
             raise DriveDownloadError("disk_space_low", retryable=True)
-        self.ledger.mark_video_callback(row["idempotency_key"], "downloading")
+        # Record the destination immediately so periodic cleanup cannot unlink an
+        # in-flight download (active_video_callback_file_paths requires a path).
+        self.ledger.mark_video_callback(
+            row["idempotency_key"],
+            "downloading",
+            local_file_path=str(destination),
+        )
         try:
             return transfer.download_video(row["file_id"], destination, max_bytes=max_bytes)
         except Exception:
@@ -485,6 +507,18 @@ class VideoCallbackService:
                 destination.unlink(missing_ok=True)
             except OSError:
                 LOGGER.warning("partial callback download cleanup failed")
+            try:
+                self.ledger.mark_video_callback(
+                    row["idempotency_key"],
+                    "downloading",
+                    clear_local_file_path=True,
+                    increment_attempt=False,
+                )
+            except Exception:
+                LOGGER.warning(
+                    "failed to clear callback local path after download error key=%s",
+                    str(row["idempotency_key"])[:12],
+                )
             raise
 
     def _send_with_lock(
