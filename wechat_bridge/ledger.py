@@ -1600,6 +1600,16 @@ class BridgeLedger:
             ).fetchall()
         return [str(row["local_file_path"]) for row in rows if row["local_file_path"]]
 
+    def set_video_callback_local_file_path(
+        self, idempotency_key: str, local_file_path: str
+    ) -> None:
+        """Record the cached local file without changing status or attempts."""
+        with self.connection() as database:
+            database.execute(
+                "UPDATE video_callbacks SET local_file_path=?, updated_at=? WHERE idempotency_key=?",
+                (local_file_path, utc_now(), idempotency_key),
+            )
+
     def mark_video_callback(
         self,
         idempotency_key: str,

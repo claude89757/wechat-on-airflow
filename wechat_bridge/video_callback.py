@@ -23,6 +23,15 @@ from wechat_bridge.video_send import NativeVideoSender, VideoSendError
 LOGGER = logging.getLogger(__name__)
 CALLBACK_TEMP_DIRNAME = "callback"
 CALLBACK_CACHE_MAX_AGE_HOURS = 24.0
+LOCAL_FILE_ID_PREFIX = "local:"
+
+
+def local_file_id(event_id: str) -> str:
+    return f"{LOCAL_FILE_ID_PREFIX}{event_id}"
+
+
+def is_local_file_id(file_id: object) -> bool:
+    return str(file_id or "").startswith(LOCAL_FILE_ID_PREFIX)
 
 
 def callback_idempotency_key(
@@ -145,6 +154,75 @@ class VideoCallbackService:
         if dispatched.get("queued"):
             return 202, dispatched
         return 409, dispatched
+
+    def enqueue_local_video(
+        self,
+        *,
+        receiver: str,
+        local_path: Path,
+        event_id: str,
+        caption: str | None = None,
+        sender: str | None = None,
+        task_id: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Queue a locally produced video for delivery without any Drive transfer.
+
+        The file is copied into the callback cache at the deterministic cache
+        path, so ``_download`` reuses it and never contacts Drive. The row is
+        left ``queued`` (not dispatched here) so the normal outbound dispatch
+        loop sends it with the usual phone-lock priority.
+        """
+        file_id = local_file_id(event_id)
+        key = f"local-fast-{event_id}"
+        filename = "local-fast-path.mp4"
+        digest = callback_payload_hash(
+            receiver=receiver,
+            file_id=file_id,
+            caption=caption,
+            filename=filename,
+        )
+        status, row = self.ledger.claim_video_callback(
+            idempotency_key=key,
+            payload_hash_value=digest,
+            receiver=receiver,
+            file_id=file_id,
+            caption=caption,
+            filename=filename,
+            task_id=task_id,
+            sender=sender,
+        )
+        if status == "conflict":
+            return 409, {"success": False, "error": "idempotency_conflict"}
+        if status in {"sent", "queued", "not_submitted", "downloading", "sending"}:
+            if status == "sent":
+                return 200, {"success": True, "replayed": True, "idempotency_key": key}
+        elif status in {"failed", "submission_unknown"}:
+            return 409, {"success": False, "error": status, "idempotency_key": key}
+        destination = self._callback_temp_path(row)
+        try:
+            if not (destination.is_file() and destination.stat().st_size > 0):
+                staging = destination.with_name(destination.name + ".staging")
+                shutil.copyfile(local_path, staging)
+                if staging.stat().st_size <= 0:
+                    staging.unlink(missing_ok=True)
+                    raise OSError("empty local fast path output")
+                staging.replace(destination)
+            setter = getattr(self.ledger, "set_video_callback_local_file_path", None)
+            if callable(setter):
+                setter(key, str(destination))
+        except OSError as exc:
+            LOGGER.warning(
+                "local fast path callback staging failed key=%s error=%s",
+                key[:24],
+                type(exc).__name__,
+            )
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.ledger.mark_video_callback(key, "failed", error="local_staging_failed")
+            return 500, {"success": False, "error": "local_staging_failed"}
+        return 202, {"success": False, "queued": True, "idempotency_key": key}
 
     def dispatch_due(self) -> None:
         for row in self.ledger.due_video_callbacks():
@@ -470,6 +548,9 @@ class VideoCallbackService:
                 cached.stat().st_size,
             )
             return cached
+        if is_local_file_id(row.get("file_id")):
+            # Locally produced fast-path video: never fall back to Drive.
+            raise DriveDownloadError("local_fast_path_file_missing", retryable=False)
         transfer = self._download_backend()
         if transfer is None:
             raise DriveDownloadError("drive_not_configured", retryable=False)

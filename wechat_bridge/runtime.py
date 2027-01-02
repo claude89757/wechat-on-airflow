@@ -20,6 +20,11 @@ from wechat_bridge.ledger import (
     event_payload,
     log_video_pipeline_stage,
 )
+from wechat_bridge.local_fast_path import (
+    LocalFastPathConfig,
+    LocalFastPathProcessor,
+    parse_local_fast_path_intent,
+)
 from wechat_bridge.matching import is_cancel_phrase, is_ephemeral_group_identity
 from wechat_bridge.media_cleanup import (
     PROTECTED_MEDIA_STATUSES,
@@ -68,6 +73,7 @@ class BridgeRuntime:
         worker_queue: WorkerQueueService | None = None,
         media_transfer: MediaTransferBackend | None = None,
         precompressor: VideoPrecompressor | None = None,
+        local_fast_path: LocalFastPathProcessor | None = None,
     ):
         self.settings = settings or load_settings()
         ensure_loopback_no_proxy()
@@ -125,6 +131,14 @@ class BridgeRuntime:
                 min_free_bytes=self.settings.video_precompress_min_free_bytes,
             ),
         )
+        self.local_fast_path = local_fast_path or LocalFastPathProcessor(
+            self.settings.media_dir,
+            LocalFastPathConfig(
+                enabled=self.settings.local_fast_path_enabled,
+                timeout_seconds=self.settings.local_fast_path_timeout_seconds,
+                min_free_bytes=self.settings.local_fast_path_min_free_bytes,
+            ),
+        )
         self.callbacks = callbacks or VideoCallbackService(
             self.settings,
             self.ledger,
@@ -142,6 +156,7 @@ class BridgeRuntime:
         self._thread: threading.Thread | None = None
         self._upload_thread: threading.Thread | None = None
         self._last_media_cleanup = 0.0
+        self._local_fast_path_attempted: set[str] = set()
         self.cleanup_media()
         self.callbacks.cleanup_stale_local()
 
@@ -261,6 +276,7 @@ class BridgeRuntime:
             raw_protected.extend(active_cb_getter())
         protected = protected_media_paths(raw_protected)
         protected |= self.precompressor.active_paths()
+        protected |= self.local_fast_path.active_paths()
         deleted = cleanup_media_directory(
             self.settings.media_dir,
             protected_paths=protected,
@@ -268,6 +284,7 @@ class BridgeRuntime:
             max_mb=self.settings.media_max_mb,
         )
         deleted.extend(self.precompressor.cleanup_stale())
+        deleted.extend(self.local_fast_path.cleanup_stale())
         self._last_media_cleanup = time.monotonic()
         return deleted
 
@@ -460,6 +477,8 @@ class BridgeRuntime:
             if not self._media_upload_configured():
                 transitioned = False
                 for row in self.ledger.due_inbound(("pending_upload",), limit=10):
+                    if self._try_local_fast_path(row):
+                        continue
                     self.ledger.update_inbound(row["event_id"], delivery_status="pending_webhook")
                     log_video_pipeline_stage(
                         LOGGER,
@@ -522,7 +541,119 @@ class BridgeRuntime:
             "web_view_link": str(uploaded.web_view_link),
         }
 
+    def _try_local_fast_path(self, row: dict) -> bool:
+        """Handle an unambiguous local edit; return True only when fully handed off.
+
+        Runs on the background upload thread and never takes the phone lock.
+        Any miss, skip or failure returns False so the caller continues with the
+        normal Drive upload + Astra worker queue path.
+        """
+        if not self.settings.local_fast_path_enabled:
+            return False
+        event_id = str(row.get("event_id") or "")
+        if str(row.get("message_type") or "") != "video":
+            return False
+        if event_id in self._local_fast_path_attempted:
+            return False
+        local = row.get("local_file_path")
+        if not event_id or not local or not Path(local).is_file():
+            return False
+        current = self.ledger.get_inbound(event_id) or row
+        instruction = str(current.get("paired_text") or "").strip()
+        if not instruction:
+            return False
+        plan = parse_local_fast_path_intent(instruction)
+        if plan is None:
+            return False
+        if len(self._local_fast_path_attempted) > 5000:
+            self._local_fast_path_attempted.clear()
+        self._local_fast_path_attempted.add(event_id)
+        processor = self.local_fast_path
+        output: Path | None = None
+        try:
+            outcome = processor.execute(Path(local), plan, event_id=event_id)
+            if not outcome.success or outcome.output_path is None:
+                LOGGER.warning(
+                    "local fast path fallback to Astra event_id=%s op=%s reason=%s",
+                    event_id[:12],
+                    plan.operation,
+                    outcome.reason,
+                )
+                return False
+            output = Path(outcome.output_path)
+            lease_getter = getattr(self.ledger, "get_task_lease_by_event", None)
+            lease = lease_getter(event_id) if callable(lease_getter) else None
+            task_id = str(lease["task_id"]) if lease else None
+            status, payload = self.callbacks.enqueue_local_video(
+                receiver=str(row.get("chat_name") or ""),
+                local_path=output,
+                event_id=event_id,
+                caption=plan.caption,
+                sender=str(row.get("sender") or "") or None,
+                task_id=task_id,
+            )
+            if status not in {200, 202}:
+                LOGGER.warning(
+                    "local fast path callback enqueue rejected event_id=%s status=%s error=%s; "
+                    "falling back to Astra",
+                    event_id[:12],
+                    status,
+                    payload.get("error"),
+                )
+                return False
+            self.ledger.update_inbound(
+                event_id,
+                delivery_status="delivered",
+                next_attempt_at=None,
+                last_error="local_fast_path_done",
+            )
+            if self.settings.cleanup_local_after_delivery:
+                try:
+                    Path(local).unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.warning("local video cleanup failed event_id=%s", event_id[:12])
+            LOGGER.info(
+                "local fast path completed event_id=%s op=%s chat=%s bytes=%s duration_ms=%s",
+                event_id[:12],
+                plan.operation,
+                row.get("chat_name"),
+                outcome.output_bytes,
+                outcome.duration_ms,
+            )
+            return True
+        except Exception:
+            LOGGER.exception(
+                "local fast path isolated failure event_id=%s; falling back to Astra",
+                event_id[:12],
+            )
+            existing = self.ledger.get_video_callback(f"local-fast-{event_id}")
+            if existing is not None and str(existing.get("status") or "") not in {
+                "failed",
+                "submission_unknown",
+            }:
+                # The local result is already queued for delivery; never also send it to Astra.
+                try:
+                    self.ledger.update_inbound(
+                        event_id,
+                        delivery_status="delivered",
+                        next_attempt_at=None,
+                        last_error="local_fast_path_done",
+                    )
+                except Exception:
+                    LOGGER.warning("local fast path delivered marker not persisted")
+                return True
+            return False
+        finally:
+            if output is not None:
+                try:
+                    output.unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.warning("local fast path output cleanup failed")
+                processor.release(output)
+
     def _upload_one_video(self, row: dict) -> None:
+        if self._try_local_fast_path(row):
+            return
         local = row.get("local_file_path")
         if not local or not Path(local).is_file():
             self.ledger.update_inbound(
@@ -863,6 +994,13 @@ class BridgeRuntime:
         return True
 
     def _deliver_webhook_row(self, row: dict, *, mark_delivered: bool = True) -> bool:
+        if (
+            mark_delivered
+            and str(row.get("message_type") or "") == "video"
+            and self._try_local_fast_path(row)
+        ):
+            # Covers videos that skipped pending_upload (Drive disabled).
+            return True
         payload = self._astra_dispatch_payload(row)
         if self.settings.worker_dispatch_enabled and astra_task_eligible(payload):
             return self._enqueue_astra_worker_task(row, payload, mark_delivered=mark_delivered)

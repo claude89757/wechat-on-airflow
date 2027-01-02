@@ -437,6 +437,7 @@ def healthz():
         "worker_claim_ttl_seconds": settings.worker_claim_ttl_seconds,
         "direct_worker_wake_targets": len(settings.worker_wake_targets),
         "video_progress_updates_enabled": settings.video_progress_updates_enabled,
+        "local_fast_path_enabled": settings.local_fast_path_enabled,
         "worker_queue": get_worker_queue().store.ready(),
         "worker_queue_counts": get_worker_queue().store.status_counts(),
     }
