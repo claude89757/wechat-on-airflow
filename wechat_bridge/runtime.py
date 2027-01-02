@@ -220,8 +220,26 @@ class BridgeRuntime:
         except Exception:
             LOGGER.exception("video callback dispatch tick failed")
 
+    def _has_due_outbound_work(self) -> bool:
+        checker = getattr(self.ledger, "has_due_outbound_work", None)
+        if callable(checker):
+            return bool(checker())
+        return bool(self.ledger.due_replies(limit=1) or self.ledger.due_video_callbacks(limit=1))
+
+    def _yield_for_outbound_work(self, *, reason: str) -> bool:
+        if not self._has_due_outbound_work():
+            return False
+        LOGGER.info("yielding phone sweep for due outbound work reason=%s", reason)
+        self._dispatch_queued_phone_work()
+        return True
+
     def cleanup_media(self) -> list[Path]:
-        protected = protected_media_paths(self.ledger.inbound_file_paths(PROTECTED_MEDIA_STATUSES))
+        self.callbacks.cleanup_stale_local()
+        raw_protected = list(self.ledger.inbound_file_paths(PROTECTED_MEDIA_STATUSES))
+        active_cb_getter = getattr(self.ledger, "active_video_callback_file_paths", None)
+        if callable(active_cb_getter):
+            raw_protected.extend(active_cb_getter())
+        protected = protected_media_paths(raw_protected)
         deleted = cleanup_media_directory(
             self.settings.media_dir,
             protected_paths=protected,
@@ -258,6 +276,7 @@ class BridgeRuntime:
     def _sweep_phone(self) -> None:
         if not self.settings.device_name or not self.settings.chats_configured:
             return
+        self._yield_for_outbound_work(reason="pre_sweep")
         lock = self._acquire_phone_lock()
         if lock is None:
             return
@@ -307,6 +326,7 @@ class BridgeRuntime:
                 self._export_pending_in_dedicated_lock(surface, reason="sweep_priority")
             if callable(collect_chat):
                 for chat_name in chats:
+                    self._yield_for_outbound_work(reason=f"before_chat:{chat_name}")
                     chat_lock = self._acquire_phone_lock()
                     if chat_lock is None:
                         LOGGER.info("chat sweep deferred; phone is busy chat=%s", chat_name)
@@ -371,6 +391,7 @@ class BridgeRuntime:
     ) -> bool:
         if surface is None or not self._has_due_pending_export(chat_name):
             return False
+        self._yield_for_outbound_work(reason=f"before_export:{reason}")
         export_lock = self._acquire_phone_lock()
         if export_lock is None:
             LOGGER.info(

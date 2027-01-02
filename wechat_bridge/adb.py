@@ -8,6 +8,7 @@ import shlex
 import subprocess
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 LOGGER = logging.getLogger(__name__)
@@ -157,17 +158,56 @@ def _media_store_scan_file(device_name: str, remote_path: str, *, timeout: int) 
     LOGGER.info("mediastore scan_file unavailable")
 
 
-def wait_for_mediastore_video(
+@dataclass(frozen=True)
+class MediaStoreVideoInfo:
+    row_id: int | None = None
+    duration_ms: int | None = None
+    date_added: int | None = None
+    date_modified: int | None = None
+
+    @property
+    def duration_seconds(self) -> int | None:
+        if self.duration_ms is None or self.duration_ms <= 0:
+            return None
+        return max(1, round(self.duration_ms / 1000.0))
+
+
+def _parse_int_field(stdout: str, field_name: str) -> int | None:
+    match = re.search(rf"\b{re.escape(field_name)}=(-?\d+)\b", stdout)
+    if match is None:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def parse_mediastore_video_row(stdout: str) -> MediaStoreVideoInfo | None:
+    if "Row:" not in stdout:
+        return None
+    for line in stdout.splitlines():
+        if "Row:" not in line:
+            continue
+        return MediaStoreVideoInfo(
+            row_id=_parse_int_field(line, "_id"),
+            duration_ms=_parse_int_field(line, "duration"),
+            date_added=_parse_int_field(line, "date_added"),
+            date_modified=_parse_int_field(line, "date_modified"),
+        )
+    return None
+
+
+def wait_for_mediastore_video_info(
     device_name: str,
     remote_path: str,
     *,
     timeout_seconds: float = 6.0,
     poll_interval: float = 0.5,
     sleeper: Callable[[float], None] = time.sleep,
-) -> bool:
+) -> MediaStoreVideoInfo | None:
     filename = Path(remote_path.removeprefix("file://")).name
     if not _SAFE_MEDIA_FILENAME.fullmatch(filename):
-        return False
+        return None
     # adb shell joins argv with spaces and evaluates them in Android's
     # /system/bin/sh, which would strip the SQL quotes around the filename.
     query_command = shlex.join(
@@ -177,7 +217,7 @@ def wait_for_mediastore_video(
             "--uri",
             "content://media/external/video/media",
             "--projection",
-            "_id:duration:date_modified",
+            "_id:duration:date_added:date_modified",
             "--where",
             f"_display_name='{filename}'",
         ]
@@ -194,18 +234,46 @@ def wait_for_mediastore_video(
             )
         except AdbError:
             LOGGER.info("mediastore video query skipped")
-            return False
+            return None
         stdout = result.stdout if isinstance(result.stdout, str) else ""
         if result.returncode != 0:
             LOGGER.info("mediastore video query unavailable code=%s", result.returncode)
-            return False
-        if "Row:" in stdout:
-            LOGGER.info("mediastore video indexed name=%s", filename)
-            return True
+            return None
+        info = parse_mediastore_video_row(stdout)
+        if info is not None:
+            LOGGER.info(
+                "mediastore video indexed name=%s row_id=%s duration_ms=%s date_added=%s date_modified=%s",
+                filename,
+                info.row_id,
+                info.duration_ms,
+                info.date_added,
+                info.date_modified,
+            )
+            return info
         if time.monotonic() >= deadline:
             LOGGER.info("mediastore video index wait timed out name=%s", filename)
-            return False
+            return None
         sleeper(poll_interval)
+
+
+def wait_for_mediastore_video(
+    device_name: str,
+    remote_path: str,
+    *,
+    timeout_seconds: float = 6.0,
+    poll_interval: float = 0.5,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> bool:
+    return (
+        wait_for_mediastore_video_info(
+            device_name,
+            remote_path,
+            timeout_seconds=timeout_seconds,
+            poll_interval=poll_interval,
+            sleeper=sleeper,
+        )
+        is not None
+    )
 
 
 def pull(device_name: str, remote_path: str, local_path: Path, *, timeout: int = 60) -> Path:

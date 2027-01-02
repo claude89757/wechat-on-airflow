@@ -21,6 +21,7 @@ from wechat_bridge.video_send import NativeVideoSender, VideoSendError
 
 LOGGER = logging.getLogger(__name__)
 CALLBACK_TEMP_DIRNAME = "callback"
+CALLBACK_CACHE_MAX_AGE_HOURS = 24.0
 
 
 def callback_idempotency_key(
@@ -174,6 +175,32 @@ class VideoCallbackService:
         local_path: Path | None = None
         remote_path = ""
         destination = self._callback_temp_path(row)
+        keep_local_cache = False
+        receiver = str(row["receiver"])
+        caption = str(row.get("caption") or "").strip()
+        caption_key = f"{idempotency_key}:caption"
+        formatted_caption = ""
+        caption_already_sent = False
+        if caption:
+            is_group = chat_is_group(
+                receiver,
+                group_prefixes=self.settings.group_prefixes,
+                title=receiver,
+                allowlisted_chats=self.settings.allowlisted_chats,
+            )
+            formatted_caption = format_group_reply_text(
+                brief_reply(caption),
+                is_group=is_group,
+                sender=str(row.get("sender") or ""),
+                chat_name=receiver,
+            )
+            existing_caption = self.ledger.get_reply(caption_key)
+            caption_already_sent = (
+                existing_caption is not None and existing_caption.get("status") == "sent"
+            )
+        inline_caption = (
+            formatted_caption if (formatted_caption and not caption_already_sent) else None
+        )
         try:
             local_path = self._download(row)
             self.ledger.mark_video_callback(
@@ -181,34 +208,35 @@ class VideoCallbackService:
                 "sending",
                 local_file_path=str(local_path),
             )
-            remote_path = self._send_with_lock(row["receiver"], local_path)
-            caption = str(row.get("caption") or "").strip()
-            if caption:
-                receiver = str(row["receiver"])
-                is_group = chat_is_group(
-                    receiver,
-                    group_prefixes=self.settings.group_prefixes,
-                    title=receiver,
-                    allowlisted_chats=self.settings.allowlisted_chats,
-                )
-                formatted_caption = format_group_reply_text(
-                    brief_reply(caption),
-                    is_group=is_group,
-                    sender=str(row.get("sender") or ""),
-                    chat_name=receiver,
-                )
-                self.replies.enqueue(
-                    receiver=receiver,
-                    messages=[formatted_caption],
-                    device_name=self.settings.device_name,
-                    idempotency_key=f"{idempotency_key}:caption",
-                )
-            result = {
+            remote_path, caption_sent = self._send_with_lock(
+                receiver,
+                local_path,
+                caption_text=inline_caption,
+            )
+            if formatted_caption and not caption_already_sent:
+                if caption_sent:
+                    self.replies.record_sent(
+                        receiver=receiver,
+                        messages=[formatted_caption],
+                        device_name=self.settings.device_name,
+                        idempotency_key=caption_key,
+                        result={"success": True, "sent_count": 1, "same_session": True},
+                    )
+                else:
+                    self.replies.enqueue(
+                        receiver=receiver,
+                        messages=[formatted_caption],
+                        device_name=self.settings.device_name,
+                        idempotency_key=caption_key,
+                    )
+            result: dict[str, Any] = {
                 "success": True,
-                "receiver": row["receiver"],
+                "receiver": receiver,
                 "file_id": row["file_id"],
                 "native_video": True,
             }
+            if formatted_caption:
+                result["caption_same_session"] = bool(caption_sent)
             self.ledger.mark_video_callback(idempotency_key, "sent", result=result)
             task_id = str(row.get("task_id") or "")
             sender = str(row.get("sender") or "")
@@ -218,12 +246,12 @@ class VideoCallbackService:
             elif sender:
                 LOGGER.info(
                     "callback completed without task binding receiver=%s; leaving sessions open",
-                    row["receiver"],
+                    receiver,
                 )
             else:
                 LOGGER.info(
                     "callback completed without task binding receiver=%s; leaving other sessions open",
-                    row["receiver"],
+                    receiver,
                 )
             return result
         except DriveDownloadError as exc:
@@ -245,22 +273,32 @@ class VideoCallbackService:
                     "error": "submission_unknown",
                     "message": "sender outcome requires reconciliation",
                 }
-            return self._mark_retryable_failure(
+            retry_delay = 0 if str(exc) == "device_busy" else 15
+            outcome = self._mark_retryable_failure(
                 idempotency_key,
                 error=str(exc),
                 retryable=exc.retryable,
-                retry_delay_seconds=15,
+                retry_delay_seconds=retry_delay,
             )
+            if outcome.get("queued") and local_path is not None and local_path.is_file():
+                keep_local_cache = True
+                LOGGER.info(
+                    "preserving cached callback video for retry key=%s error=%s",
+                    idempotency_key[:12],
+                    exc,
+                )
+            return outcome
         finally:
             if remote_path:
                 self.sender.cleanup_remote(remote_path)
-            for path in {local_path, destination}:
-                if path is None:
-                    continue
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    LOGGER.warning("local callback video cleanup failed")
+            if not keep_local_cache:
+                for path in {local_path, destination}:
+                    if path is None:
+                        continue
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        LOGGER.warning("local callback video cleanup failed")
 
     def _mark_retryable_failure(
         self,
@@ -338,26 +376,83 @@ class VideoCallbackService:
             except OSError:
                 LOGGER.warning("local callback video cleanup failed")
 
-    def cleanup_stale_local(self) -> None:
+    def cleanup_stale_local(self, *, max_age_hours: float = CALLBACK_CACHE_MAX_AGE_HOURS) -> None:
         if not self.temp_dir.is_dir():
             return
-        for path in self.temp_dir.glob("*"):
-            if path.is_file():
+        active_paths: set[Path] = set()
+        active_getter = getattr(self.ledger, "active_video_callback_file_paths", None)
+        if callable(active_getter):
+            for raw in active_getter():
                 try:
-                    path.unlink()
+                    active_paths.add(Path(raw).resolve())
                 except OSError:
-                    LOGGER.warning("stale callback file cleanup failed name=%s", path.name)
+                    continue
+        cutoff = datetime.now(UTC) - timedelta(hours=max(max_age_hours, 0.0))
+        for path in self.temp_dir.glob("*"):
+            if not path.is_file():
+                continue
+            try:
+                resolved = path.resolve()
+                stat = path.stat()
+            except OSError:
+                continue
+            mtime = datetime.fromtimestamp(stat.st_mtime, UTC)
+            if resolved in active_paths and mtime >= cutoff:
+                continue
+            try:
+                path.unlink()
+            except OSError:
+                LOGGER.warning("stale callback file cleanup failed name=%s", path.name)
 
     def _callback_temp_path(self, row: dict[str, Any]) -> Path:
         suffix = Path(str(row.get("filename") or "video.mp4")).suffix or ".mp4"
-        digest = hashlib.sha256(str(row["idempotency_key"]).encode()).hexdigest()
+        material = f"{row['idempotency_key']}\0{row.get('file_id') or ''}"
+        digest = hashlib.sha256(material.encode()).hexdigest()
         return self.temp_dir / f"{digest}{suffix}"
 
+    def _reusable_cached_path(self, row: dict[str, Any], *, max_bytes: int) -> Path | None:
+        try:
+            cache_root = self.temp_dir.resolve()
+        except OSError:
+            return None
+        candidates: list[Path] = []
+        stored_path = str(row.get("local_file_path") or "").strip()
+        if stored_path:
+            candidates.append(Path(stored_path))
+        candidates.append(self._callback_temp_path(row))
+        seen: set[Path] = set()
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            if resolved.parent != cache_root:
+                continue
+            try:
+                stat = resolved.stat()
+            except OSError:
+                continue
+            if resolved.is_file() and 0 < stat.st_size <= max_bytes:
+                return candidate
+        return None
+
     def _download(self, row: dict[str, Any]) -> Path:
+        max_bytes = self.settings.callback_max_mb * 1024 * 1024
+        cached = self._reusable_cached_path(row, max_bytes=max_bytes)
+        if cached is not None:
+            LOGGER.info(
+                "reusing cached callback video key=%s file_id=%s bytes=%s",
+                str(row["idempotency_key"])[:12],
+                row["file_id"],
+                cached.stat().st_size,
+            )
+            return cached
         if self.drive is None:
             raise DriveDownloadError("drive_not_configured", retryable=False)
         destination = self._callback_temp_path(row)
-        max_bytes = self.settings.callback_max_mb * 1024 * 1024
         usage = shutil.disk_usage(self.settings.media_dir)
         if usage.free < max_bytes:
             raise DriveDownloadError("disk_space_low", retryable=True)
@@ -371,7 +466,13 @@ class VideoCallbackService:
                 LOGGER.warning("partial callback download cleanup failed")
             raise
 
-    def _send_with_lock(self, receiver: str, local_path: Path) -> str:
+    def _send_with_lock(
+        self,
+        receiver: str,
+        local_path: Path,
+        *,
+        caption_text: str | None = None,
+    ) -> tuple[str, bool]:
         if not self.settings.device_name:
             raise VideoSendError("device_not_configured", retryable=False)
         lock = DeviceLock(
@@ -386,6 +487,20 @@ class VideoCallbackService:
         if not acquired:
             raise VideoSendError("device_busy", retryable=True)
         try:
-            return self.sender.send(receiver=receiver, local_path=local_path)
+            send_with_result = getattr(self.sender, "send_with_result", None)
+            overridden_send = (
+                isinstance(self.sender, NativeVideoSender)
+                and type(self.sender).send is not NativeVideoSender.send
+                and type(self.sender).send_with_result is NativeVideoSender.send_with_result
+            )
+            if callable(send_with_result) and not overridden_send:
+                outcome = send_with_result(
+                    receiver=receiver,
+                    local_path=local_path,
+                    caption_text=caption_text,
+                )
+                return str(outcome.remote_path), bool(outcome.caption_sent)
+            remote_path = self.sender.send(receiver=receiver, local_path=local_path)
+            return str(remote_path), False
         finally:
             lock.release()

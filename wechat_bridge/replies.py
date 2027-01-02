@@ -75,6 +75,42 @@ class ReplyService:
             return 202, dispatched
         return 409, dispatched
 
+    def record_sent(
+        self,
+        *,
+        receiver: str,
+        messages: list[str],
+        device_name: str | None,
+        idempotency_key: str,
+        result: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        device = (device_name or self.default_device).strip()
+        digest = reply_request_hash(receiver, messages, device)
+        status, row = self.ledger.claim_reply(
+            idempotency_key=idempotency_key,
+            payload_hash_value=digest,
+            receiver=receiver,
+            messages=messages,
+            device_name=device,
+        )
+        if status == "sent":
+            payload = (
+                json.loads(row["result_json"]) if row.get("result_json") else {"success": True}
+            )
+            payload["replayed"] = True
+            return payload
+        if status == "conflict":
+            return {
+                "success": False,
+                "error": "idempotency_conflict",
+                "message": "idempotency key has a different payload",
+            }
+        sent_result = dict(result or {"success": True, "sent_count": len(messages)})
+        sent_result.setdefault("success", True)
+        sent_result.setdefault("sent_count", len(messages))
+        stored = self.ledger.mark_reply(idempotency_key, "sent", result=sent_result)
+        return json.loads(stored["result_json"]) if stored.get("result_json") else sent_result
+
     def dispatch_due(self) -> None:
         for row in self.ledger.due_replies():
             try:
@@ -122,7 +158,8 @@ class ReplyService:
             payload["success"] = True
             return payload
         if result.get("safe_to_retry") is True:
-            retry_at = (datetime.now(UTC) + timedelta(seconds=15)).replace(microsecond=0)
+            retry_delay = 0 if str(result.get("error") or "") == "device_busy" else 15
+            retry_at = (datetime.now(UTC) + timedelta(seconds=retry_delay)).replace(microsecond=0)
             self.ledger.mark_reply(
                 idempotency_key,
                 "not_submitted",
