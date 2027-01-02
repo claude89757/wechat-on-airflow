@@ -10,7 +10,7 @@ target:
   base_image: apache/airflow:3.3.0-python3.12@sha256:b572e9241d7b09b295c9ea97adeb7b3dfc932e2fbcdebec59256dad69061bb29
   providers:
     apache-airflow-providers-celery: 3.21.0
-    apache-airflow-providers-fab: 3.7.1
+    apache-airflow-providers-fab: 3.7.2
     apache-airflow-providers-redis: 4.5.0
     apache-airflow-providers-standard: 1.15.0
   services:

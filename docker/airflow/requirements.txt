@@ -1,5 +1,5 @@
 apache-airflow-providers-celery==3.21.0
-apache-airflow-providers-fab==3.7.1
+apache-airflow-providers-fab==3.7.2
 apache-airflow-providers-redis==4.5.0
 apache-airflow-providers-standard==1.15.0
 # Security baseline and the two base-image packages whose old caps reject it.
