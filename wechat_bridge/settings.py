@@ -2,11 +2,66 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from wechat_bridge.matching import default_mention_names
+
+LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class WorkerWakeTarget:
+    worker_id: str
+    url: str = field(repr=False)
+    secret: str = field(repr=False)
+
+
+@lru_cache(maxsize=8)
+def parse_worker_wake_targets(raw: str) -> tuple[WorkerWakeTarget, ...]:
+    if not raw.strip():
+        return ()
+    try:
+        entries = json.loads(raw)
+    except ValueError:
+        LOGGER.warning("ignoring WECHAT_BRIDGE_WORKER_WAKE_TARGETS_JSON: invalid JSON")
+        return ()
+    if not isinstance(entries, list):
+        LOGGER.warning("ignoring WECHAT_BRIDGE_WORKER_WAKE_TARGETS_JSON: expected a JSON array")
+        return ()
+    targets: list[WorkerWakeTarget] = []
+    for index, entry in enumerate(entries):
+        valid = isinstance(entry, dict) and all(
+            isinstance(entry.get(key), str) and entry[key].strip()
+            for key in ("worker_id", "url", "secret")
+        )
+        if valid:
+            worker_id, url, secret = (entry[key].strip() for key in ("worker_id", "url", "secret"))
+            try:
+                parsed = urlsplit(url)
+                _ = parsed.port
+                valid = (
+                    parsed.scheme in {"http", "https"}
+                    and bool(parsed.hostname)
+                    and not any(
+                        char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url
+                    )
+                    and not any(ord(char) < 32 or ord(char) == 127 for char in secret)
+                )
+            except ValueError:
+                valid = False
+        if not valid:
+            LOGGER.warning(
+                "ignoring invalid WECHAT_BRIDGE_WORKER_WAKE_TARGETS_JSON entry index=%s", index
+            )
+            continue
+        targets.append(WorkerWakeTarget(worker_id=worker_id, url=url, secret=secret))
+    return tuple(targets)
 
 
 def _env(name: str, default: str = "") -> str:
@@ -131,6 +186,7 @@ class BridgeSettings:
     video_precompress_timeout_seconds: float = 180.0
     video_precompress_min_free_bytes: int = 512 * 1024 * 1024
     media_storage_backend: str = "drive"
+    worker_wake_targets: tuple[WorkerWakeTarget, ...] = ()
 
     @property
     def chats_configured(self) -> bool:
@@ -347,6 +403,9 @@ def load_settings() -> BridgeSettings:
             512 * 1024 * 1024,
             minimum=0,
             maximum=64 * 1024 * 1024 * 1024,
+        ),
+        worker_wake_targets=parse_worker_wake_targets(
+            _env("WECHAT_BRIDGE_WORKER_WAKE_TARGETS_JSON", "")
         ),
         media_storage_backend=(_env("WECHAT_BRIDGE_MEDIA_STORAGE_BACKEND", "drive") or "drive")
         .strip()

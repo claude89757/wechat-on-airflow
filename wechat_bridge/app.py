@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, Query
@@ -334,8 +335,82 @@ def _receiver_rejection(receiver: str):
     return _json_error(403, "chat_not_allowed", "receiver is not an allowed chat")
 
 
+_WORKER_REQUEST_MODELS: dict[str, type[BaseModel]] = {
+    "/v1/wechat/worker/enqueue": WorkerEnqueueRequest,
+    "/v1/wechat/worker/claim": WorkerClaimRequest,
+    "/v1/wechat/worker/heartbeat": WorkerHeartbeatRequest,
+    "/v1/wechat/worker/result": WorkerResultRequest,
+}
+
+
+def _worker_authorized(authorization: str | None, path: str) -> bool:
+    expected = load_settings().reply_token
+    if _authorized(authorization, expected):
+        return True
+    if not expected:
+        reason = "server_token_unconfigured"
+    elif not authorization:
+        reason = "missing_header"
+    elif not authorization.startswith("Bearer "):
+        reason = "empty_token" if authorization == "Bearer" else "invalid_scheme"
+    elif not authorization[7:].strip():
+        reason = "empty_token"
+    else:
+        reason = "token_mismatch"
+    LOGGER.warning("worker request rejected path=%s status=401 reason=%s", path, reason)
+    return False
+
+
+def _worker_response(path: str, status: int, payload: dict, request: BaseModel):
+    if status == 400:
+        errors = [{"field": "body", "type": "invalid_request"}]
+        message = payload.get("message")
+        if payload.get("error") == "not_astra_task":
+            errors = [
+                {"field": "body.message_type", "type": "not_astra_task"},
+                {"field": "body.event_type", "type": "not_astra_task"},
+            ]
+        elif message == "result requires messages or file_id":
+            errors = [
+                {"field": "body.messages", "type": "missing"},
+                {"field": "body.file_id", "type": "missing"},
+            ]
+        elif message == "event_id, task_id, and chat_name are required":
+            data = request.model_dump()
+            errors = [
+                {"field": f"body.{name}", "type": "missing"}
+                for name in ("event_id", "task_id", "chat_name")
+                if not str(data.get(name) or "").strip()
+            ]
+        LOGGER.warning("worker request rejected path=%s status=400 errors=%s", path, errors)
+    return JSONResponse(status_code=status, content=payload)
+
+
 @app.exception_handler(RequestValidationError)
 def validation_exception_handler(_request, _exc):
+    path = _request.url.path
+    if path.startswith("/v1/wechat/worker/"):
+        model = _WORKER_REQUEST_MODELS.get(path)
+        known = set(model.model_fields) if model is not None else set()
+        errors = []
+        for error in _exc.errors():
+            location = list(error.get("loc") or ())
+            parts = []
+            for index, part in enumerate(location):
+                if isinstance(part, int):
+                    parts.append(str(part))
+                elif (index == 0 and part in {"body", "query", "header", "path", "cookie"}) or (
+                    part in known
+                ):
+                    parts.append(str(part))
+                else:
+                    parts.append("<unknown>")
+            error_type = str(error.get("type") or "unknown")
+            if not re.fullmatch(r"[a-z0-9_.]{1,64}", error_type):
+                error_type = "unknown"
+            errors.append({"field": ".".join(parts) or "body", "type": error_type})
+        safe_path = path if model is not None else "/v1/wechat/worker/<unknown>"
+        LOGGER.warning("worker request rejected path=%s status=400 errors=%s", safe_path, errors)
     return _json_error(400, "invalid_request", "request payload is invalid")
 
 
@@ -360,6 +435,7 @@ def healthz():
         "task_max_turns": settings.task_max_turns,
         "worker_dispatch_enabled": settings.worker_dispatch_enabled,
         "worker_claim_ttl_seconds": settings.worker_claim_ttl_seconds,
+        "direct_worker_wake_targets": len(settings.worker_wake_targets),
         "video_progress_updates_enabled": settings.video_progress_updates_enabled,
         "worker_queue": get_worker_queue().store.ready(),
         "worker_queue_counts": get_worker_queue().store.status_counts(),
@@ -500,13 +576,13 @@ def worker_enqueue(
     request: WorkerEnqueueRequest,
     authorization: str | None = Header(default=None),
 ):
-    if not _authorized(authorization):
+    if not _worker_authorized(authorization, "/v1/wechat/worker/enqueue"):
         return _json_error(401, "unauthorized", "reply token is missing or invalid")
     disabled = _require_worker_dispatch()
     if disabled is not None:
         return disabled
     status, payload = get_worker_queue().enqueue(request.model_dump())
-    return JSONResponse(status_code=status, content=payload)
+    return _worker_response("/v1/wechat/worker/enqueue", status, payload, request)
 
 
 @app.post("/v1/wechat/worker/claim")
@@ -514,7 +590,7 @@ def worker_claim(
     request: WorkerClaimRequest,
     authorization: str | None = Header(default=None),
 ):
-    if not _authorized(authorization):
+    if not _worker_authorized(authorization, "/v1/wechat/worker/claim"):
         return _json_error(401, "unauthorized", "reply token is missing or invalid")
     disabled = _require_worker_dispatch()
     if disabled is not None:
@@ -523,7 +599,7 @@ def worker_claim(
         worker_id=request.worker_id,
         task_id=request.task_id,
     )
-    return JSONResponse(status_code=status, content=payload)
+    return _worker_response("/v1/wechat/worker/claim", status, payload, request)
 
 
 @app.post("/v1/wechat/worker/heartbeat")
@@ -531,7 +607,7 @@ def worker_heartbeat(
     request: WorkerHeartbeatRequest,
     authorization: str | None = Header(default=None),
 ):
-    if not _authorized(authorization):
+    if not _worker_authorized(authorization, "/v1/wechat/worker/heartbeat"):
         return _json_error(401, "unauthorized", "reply token is missing or invalid")
     disabled = _require_worker_dispatch()
     if disabled is not None:
@@ -540,7 +616,7 @@ def worker_heartbeat(
         worker_id=request.worker_id,
         task_id=request.task_id,
     )
-    return JSONResponse(status_code=status, content=payload)
+    return _worker_response("/v1/wechat/worker/heartbeat", status, payload, request)
 
 
 @app.post("/v1/wechat/worker/result")
@@ -548,7 +624,7 @@ def worker_result(
     request: WorkerResultRequest,
     authorization: str | None = Header(default=None),
 ):
-    if not _authorized(authorization):
+    if not _worker_authorized(authorization, "/v1/wechat/worker/result"):
         return _json_error(401, "unauthorized", "reply token is missing or invalid")
     disabled = _require_worker_dispatch()
     if disabled is not None:
@@ -566,7 +642,7 @@ def worker_result(
         failed=request.failed,
         error=request.error,
     )
-    return JSONResponse(status_code=status, content=payload)
+    return _worker_response("/v1/wechat/worker/result", status, payload, request)
 
 
 @app.post("/v1/wechat/quota")
