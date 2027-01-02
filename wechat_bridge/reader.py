@@ -18,6 +18,7 @@ from wechat_bridge.adb import AdbError, adb_ok
 from wechat_bridge.ledger import (
     BridgeLedger,
     build_event_id,
+    log_video_pipeline_stage,
     parse_received_at,
     utc_now,
     video_download_retry_at,
@@ -2120,6 +2121,13 @@ class InboundReader:
             self._attach_or_supersede_pre_video_texts(current)
             current = self.ledger.get_inbound(str(current["event_id"])) or current
             self._issue_task_lease(current)
+            log_video_pipeline_stage(
+                LOGGER,
+                "pending_export",
+                event_id=str(current["event_id"]),
+                chat_name=str(current.get("chat_name") or ""),
+                created_at=current.get("created_at"),
+            )
             return True
         user_key = normalize_user_key(
             chat_name=str(current["chat_name"]),
@@ -2160,6 +2168,13 @@ class InboundReader:
                 is_group=bool(current.get("is_group")),
                 sender=str(current.get("sender") or ""),
             )
+        log_video_pipeline_stage(
+            LOGGER,
+            "pending_export",
+            event_id=str(current["event_id"]),
+            chat_name=str(current.get("chat_name") or ""),
+            created_at=current.get("created_at"),
+        )
         return True
 
     def _attach_or_supersede_pre_video_texts(self, row: dict) -> None:
@@ -2388,10 +2403,18 @@ class InboundReader:
 
     def _export_video(self, row: dict, surface: ChatSurface) -> None:
         event_id = row["event_id"]
+        export_started = time.monotonic()
         LOGGER.info(
             "video export started event_id=%s chat=%s",
             event_id[:12],
             row.get("chat_name"),
+        )
+        log_video_pipeline_stage(
+            LOGGER,
+            "export_started",
+            event_id=event_id,
+            chat_name=str(row.get("chat_name") or ""),
+            created_at=row.get("created_at"),
         )
         raw_duration = row.get("duration_seconds")
         duration_seconds = int(raw_duration) if raw_duration not in {None, ""} else None
@@ -2526,11 +2549,21 @@ class InboundReader:
             last_error=None,
             next_attempt_at=None,
         )
+        export_ms = max(int((time.monotonic() - export_started) * 1000), 0)
         LOGGER.info(
             "video export completed event_id=%s chat=%s status=%s",
             event_id[:12],
             row.get("chat_name"),
             next_status,
+        )
+        log_video_pipeline_stage(
+            LOGGER,
+            "uploading" if next_status == "pending_upload" else "pending_webhook",
+            event_id=event_id,
+            chat_name=str(row.get("chat_name") or ""),
+            created_at=row.get("created_at"),
+            duration_ms=export_ms,
+            extra={"next_status": next_status},
         )
 
     def _save_target_video(self, surface: ChatSurface, row: dict) -> None:
