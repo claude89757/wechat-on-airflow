@@ -114,6 +114,21 @@ TASK_LEASE_STATES = {
     "expired",
 }
 ACTIVE_TASK_LEASE_STATES = ("awaiting_option", "processing")
+LOGGER = logging.getLogger(__name__)
+VIDEO_PROGRESS_SUFFIX = ":progress-processing"
+_PROGRESS_TERMINAL_INBOUND = {
+    "failed",
+    "ignored",
+    "quota_blocked",
+    "superseded",
+    "consumed",
+    "rate_limited",
+    "export_failed",
+    "canceled",
+    "cancelled",
+    "completed",
+    "done",
+}
 
 
 def utc_now() -> str:
@@ -508,6 +523,17 @@ class BridgeLedger:
                     last_error TEXT,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS video_progress_updates (
+                    reply_key TEXT PRIMARY KEY,
+                    event_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    worker_queue_path TEXT NOT NULL,
+                    suppressed INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS video_progress_updates_task_idx
+                    ON video_progress_updates(task_id);
+                CREATE INDEX IF NOT EXISTS video_progress_updates_event_idx
+                    ON video_progress_updates(event_id);
                 CREATE TABLE IF NOT EXISTS chat_list_scan_state (
                     chat_name TEXT PRIMARY KEY,
                     preview_digest TEXT NOT NULL DEFAULT '',
@@ -1123,6 +1149,339 @@ class BridgeLedger:
                 database.execute("ROLLBACK")
                 raise
         return self.get_reply(idempotency_key)
+
+    def _video_progress_stale_reason(
+        self,
+        database: sqlite3.Connection,
+        *,
+        event_id: str,
+        task_id: str,
+        worker_queue_path: str,
+        for_enqueue: bool,
+    ) -> str | None:
+        queue = sqlite3.connect(
+            Path(worker_queue_path).resolve().as_uri() + "?mode=ro",
+            uri=True,
+            timeout=2,
+        )
+        queue.row_factory = sqlite3.Row
+        try:
+            tasks = queue.execute(
+                "SELECT event_id, task_id, status, message_type, event_type FROM worker_tasks "
+                "WHERE event_id=? OR task_id=?",
+                (event_id, task_id),
+            ).fetchall()
+        finally:
+            queue.close()
+        current = next((task for task in tasks if task["event_id"] == event_id), None)
+        if current is None or str(current["task_id"]) != task_id:
+            return "task_missing"
+        status = str(current["status"])
+        allowed = {"claimed", "processing"} if for_enqueue else {"queued", "claimed", "processing"}
+        if status not in allowed:
+            return "task_" + status
+        for task in tasks:
+            if task["event_id"] != event_id and (
+                task["event_type"] == "video_task_created" or task["message_type"] == "video"
+            ):
+                if str(task["status"]) not in {"queued", "claimed", "processing"}:
+                    return "related_task_terminal"
+
+        leases = database.execute(
+            "SELECT * FROM task_leases WHERE task_id=? OR event_id=?",
+            (task_id, event_id),
+        ).fetchall()
+        now = utc_now()
+        for lease in leases:
+            if str(lease["state"]) not in ACTIVE_TASK_LEASE_STATES:
+                return "lease_" + str(lease["state"])
+            if str(lease["expires_at"]) <= now:
+                return "lease_expired"
+            if int(lease["reserved"] or 0):
+                return "callback_in_flight"
+            if int(lease["uses_count"] or 0) > 0 or lease["consumed_idempotency_key"]:
+                return "lease_consumed"
+
+        inbound = database.execute(
+            "SELECT delivery_status, message_type FROM inbound_events WHERE event_id=?",
+            (event_id,),
+        ).fetchone()
+        if inbound is not None:
+            inbound_status = str(inbound["delivery_status"])
+            if inbound_status in _PROGRESS_TERMINAL_INBOUND:
+                return "inbound_" + inbound_status
+            if str(inbound["message_type"]) != "video":
+                return "inbound_not_video"
+            if for_enqueue and inbound_status in {
+                "pending_pair",
+                "pending_export",
+                "pending_upload",
+            }:
+                return "video_not_uploaded"
+
+        sessions = database.execute(
+            "SELECT status FROM video_sessions WHERE event_id=?",
+            (event_id,),
+        ).fetchall()
+        if sessions and all(str(item["status"]) == "closed" for item in sessions):
+            return "video_session_closed"
+
+        keys = (
+            task_id,
+            event_id,
+            task_id,
+            f"worker-result:{event_id}",
+            f"worker-result:{task_id}",
+        )
+        callback = database.execute(
+            """
+            SELECT 1 FROM video_callbacks
+            WHERE task_id=? OR idempotency_key IN (?, ?, ?, ?) LIMIT 1
+            """,
+            keys,
+        ).fetchone()
+        if callback is not None:
+            return "video_callback_exists"
+        result = database.execute(
+            "SELECT 1 FROM replies WHERE idempotency_key IN (?, ?) LIMIT 1",
+            (f"worker-result:{event_id}", f"worker-result:{task_id}"),
+        ).fetchone()
+        if result is not None:
+            return "result_reply_exists"
+        return None
+
+    def enqueue_video_progress(
+        self,
+        *,
+        event_id: str,
+        task_id: str,
+        worker_queue_path: str,
+        idempotency_key: str,
+        payload_hash_value: str,
+        receiver: str,
+        messages: list[str],
+        device_name: str,
+    ) -> dict[str, Any] | None:
+        now = utc_now()
+        with self.connection() as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                existing = database.execute(
+                    """
+                    SELECT * FROM video_progress_updates
+                    WHERE reply_key=? OR event_id=? OR task_id=? LIMIT 1
+                    """,
+                    (idempotency_key, event_id, task_id),
+                ).fetchone()
+                reply = database.execute(
+                    "SELECT * FROM replies WHERE idempotency_key=?",
+                    (str(existing["reply_key"]) if existing is not None else idempotency_key,),
+                ).fetchone()
+                if existing is not None or reply is not None:
+                    database.execute("COMMIT")
+                    return dict(reply) if reply is not None else None
+                reason = self._video_progress_stale_reason(
+                    database,
+                    event_id=event_id,
+                    task_id=task_id,
+                    worker_queue_path=worker_queue_path,
+                    for_enqueue=True,
+                )
+                if reason is not None:
+                    database.execute("COMMIT")
+                    LOGGER.info(
+                        "skipped video progress event_id=%s reason=%s",
+                        event_id[:12],
+                        reason,
+                    )
+                    return None
+                database.execute(
+                    """
+                    INSERT INTO video_progress_updates(
+                        reply_key, event_id, task_id, worker_queue_path
+                    ) VALUES (?,?,?,?)
+                    """,
+                    (idempotency_key, event_id, task_id, worker_queue_path),
+                )
+                database.execute(
+                    """
+                    INSERT INTO replies(
+                        idempotency_key, payload_hash, receiver, messages_json, device_name,
+                        status, created_at, updated_at
+                    ) VALUES (?,?,?,?,?,'queued',?,?)
+                    """,
+                    (
+                        idempotency_key,
+                        payload_hash_value,
+                        receiver,
+                        json.dumps(messages, ensure_ascii=False),
+                        device_name,
+                        now,
+                        now,
+                    ),
+                )
+                inserted = database.execute(
+                    "SELECT * FROM replies WHERE idempotency_key=?",
+                    (idempotency_key,),
+                ).fetchone()
+                database.execute("COMMIT")
+                return dict(inserted)
+            except BaseException:
+                database.execute("ROLLBACK")
+                raise
+
+    def get_video_progress(self, idempotency_key: str) -> dict[str, Any] | None:
+        with self.connection() as database:
+            row = database.execute(
+                "SELECT * FROM video_progress_updates WHERE reply_key=?",
+                (idempotency_key,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def check_video_progress(
+        self, idempotency_key: str, *, enabled: bool = True
+    ) -> dict[str, Any] | None:
+        """Recheck a progress reply immediately before delivery; suppress stale ones."""
+        with self.connection() as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                progress = database.execute(
+                    "SELECT * FROM video_progress_updates WHERE reply_key=?",
+                    (idempotency_key,),
+                ).fetchone()
+                reply = database.execute(
+                    "SELECT status FROM replies WHERE idempotency_key=?",
+                    (idempotency_key,),
+                ).fetchone()
+                if (
+                    progress is None
+                    or reply is None
+                    or reply["status"] not in {"queued", "not_submitted", "dispatching"}
+                ):
+                    database.execute("COMMIT")
+                    return None
+                reason = None
+                deferred = False
+                if not enabled:
+                    reason = "disabled"
+                elif int(progress["suppressed"] or 0):
+                    reason = "result_submitted"
+                else:
+                    try:
+                        reason = self._video_progress_stale_reason(
+                            database,
+                            event_id=str(progress["event_id"]),
+                            task_id=str(progress["task_id"]),
+                            worker_queue_path=str(progress["worker_queue_path"]),
+                            for_enqueue=False,
+                        )
+                    except (sqlite3.Error, OSError):
+                        LOGGER.warning("video progress state unavailable", exc_info=True)
+                        reason = "check_failed"
+                        deferred = True
+                if reason is None:
+                    ack = database.execute(
+                        "SELECT status FROM replies WHERE idempotency_key=?",
+                        (f"video-ack:{progress['event_id']}",),
+                    ).fetchone()
+                    if ack is not None and ack["status"] in {
+                        "queued",
+                        "not_submitted",
+                        "dispatching",
+                    }:
+                        reason = "waiting_for_initial_ack"
+                        deferred = True
+                if reason is None:
+                    database.execute("COMMIT")
+                    return None
+                now = utc_now()
+                if deferred:
+                    retry_at = (
+                        (datetime.now(UTC) + timedelta(seconds=2))
+                        .replace(microsecond=0)
+                        .isoformat()
+                        .replace("+00:00", "Z")
+                    )
+                    result = {
+                        "success": False,
+                        "queued": True,
+                        "error": reason,
+                        "safe_to_retry": True,
+                    }
+                    database.execute(
+                        """
+                        UPDATE replies SET status='not_submitted', next_attempt_at=?,
+                            last_error=?, updated_at=?
+                        WHERE idempotency_key=?
+                        """,
+                        (retry_at, reason, now, idempotency_key),
+                    )
+                else:
+                    result = {
+                        "success": False,
+                        "error": "video_progress_suppressed",
+                        "reason": reason,
+                    }
+                    database.execute(
+                        """
+                        UPDATE replies SET status='failed', result_json=?, next_attempt_at=NULL,
+                            last_error='video_progress_suppressed', updated_at=?
+                        WHERE idempotency_key=?
+                        """,
+                        (json.dumps(result), now, idempotency_key),
+                    )
+                    LOGGER.info(
+                        "suppressed video progress event_id=%s reason=%s",
+                        str(progress["event_id"])[:12],
+                        reason,
+                    )
+                database.execute("COMMIT")
+                return result
+            except BaseException:
+                database.execute("ROLLBACK")
+                raise
+
+    def suppress_video_progress(self, *, event_id: str, task_id: str) -> None:
+        """Prevent progress notices once the worker starts submitting its result."""
+        with self.connection() as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                rows = database.execute(
+                    "SELECT reply_key FROM video_progress_updates WHERE event_id=? OR task_id=?",
+                    (event_id, task_id),
+                ).fetchall()
+                if not rows:
+                    database.execute(
+                        """
+                        INSERT INTO video_progress_updates(
+                            reply_key, event_id, task_id, worker_queue_path, suppressed
+                        ) VALUES (?,?,?,'',1)
+                        """,
+                        (f"{task_id}{VIDEO_PROGRESS_SUFFIX}", event_id, task_id),
+                    )
+                result = {
+                    "success": False,
+                    "error": "video_progress_suppressed",
+                    "reason": "result_submitted",
+                }
+                for row in rows:
+                    key = str(row["reply_key"])
+                    database.execute(
+                        "UPDATE video_progress_updates SET suppressed=1 WHERE reply_key=?",
+                        (key,),
+                    )
+                    database.execute(
+                        """
+                        UPDATE replies SET status='failed', result_json=?, next_attempt_at=NULL,
+                            last_error='video_progress_suppressed', updated_at=?
+                        WHERE idempotency_key=? AND status IN ('queued', 'not_submitted')
+                        """,
+                        (json.dumps(result), utc_now(), key),
+                    )
+                database.execute("COMMIT")
+            except BaseException:
+                database.execute("ROLLBACK")
+                raise
 
     def claim_video_callback(
         self,
@@ -2323,6 +2682,7 @@ class BridgeLedger:
                   AND status IN ('sent', 'dispatching', 'submission_unknown')
                   AND created_at >= ?
                   AND idempotency_key != ?
+                  AND idempotency_key NOT IN (SELECT reply_key FROM video_progress_updates)
                 LIMIT 1
                 """,
                 (chat_name, created_at, exclude_ack),

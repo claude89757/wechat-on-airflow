@@ -360,6 +360,7 @@ def healthz():
         "task_max_turns": settings.task_max_turns,
         "worker_dispatch_enabled": settings.worker_dispatch_enabled,
         "worker_claim_ttl_seconds": settings.worker_claim_ttl_seconds,
+        "video_progress_updates_enabled": settings.video_progress_updates_enabled,
         "worker_queue": get_worker_queue().store.ready(),
         "worker_queue_counts": get_worker_queue().store.status_counts(),
     }

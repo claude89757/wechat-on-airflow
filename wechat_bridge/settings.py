@@ -42,6 +42,10 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+def video_progress_updates_enabled() -> bool:
+    return _env_bool("WECHAT_BRIDGE_VIDEO_PROGRESS_UPDATES_ENABLED", True)
+
+
 def _csv(name: str) -> tuple[str, ...]:
     raw = _env(name)
     if not raw:
@@ -116,6 +120,7 @@ class BridgeSettings:
     full_scan_interval_seconds: int = 300
     worker_dispatch_enabled: bool = False
     worker_claim_ttl_seconds: int = 300
+    video_progress_updates_enabled: bool = True
     worker_queue_path: Path | None = None
     drive_upload_chunk_bytes: int = 2 * 1024 * 1024
     drive_upload_chunk_timeout_seconds: float = 60.0
@@ -300,6 +305,7 @@ def load_settings() -> BridgeSettings:
             maximum=3600,
         ),
         worker_queue_path=_worker_queue_path(ledger),
+        video_progress_updates_enabled=video_progress_updates_enabled(),
         drive_upload_chunk_bytes=_env_int(
             "GOOGLE_DRIVE_UPLOAD_CHUNK_BYTES",
             2 * 1024 * 1024,
