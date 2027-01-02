@@ -186,6 +186,9 @@ class BridgeSettings:
     video_precompress_timeout_seconds: float = 180.0
     video_precompress_min_free_bytes: int = 512 * 1024 * 1024
     media_storage_backend: str = "drive"
+    local_fast_path_enabled: bool = True
+    local_fast_path_timeout_seconds: float = 120.0
+    local_fast_path_min_free_bytes: int = 512 * 1024 * 1024
     worker_wake_targets: tuple[WorkerWakeTarget, ...] = ()
 
     @property
@@ -406,6 +409,19 @@ def load_settings() -> BridgeSettings:
         ),
         worker_wake_targets=parse_worker_wake_targets(
             _env("WECHAT_BRIDGE_WORKER_WAKE_TARGETS_JSON", "")
+        ),
+        local_fast_path_enabled=_env_bool("WECHAT_BRIDGE_LOCAL_FAST_PATH_ENABLED", True),
+        local_fast_path_timeout_seconds=_env_float(
+            "WECHAT_BRIDGE_LOCAL_FAST_PATH_TIMEOUT_SECONDS",
+            120.0,
+            minimum=5.0,
+            maximum=1800.0,
+        ),
+        local_fast_path_min_free_bytes=_env_int(
+            "WECHAT_BRIDGE_LOCAL_FAST_PATH_MIN_FREE_BYTES",
+            512 * 1024 * 1024,
+            minimum=0,
+            maximum=64 * 1024 * 1024 * 1024,
         ),
         media_storage_backend=(_env("WECHAT_BRIDGE_MEDIA_STORAGE_BACKEND", "drive") or "drive")
         .strip()
