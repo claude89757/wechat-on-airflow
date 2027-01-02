@@ -11,18 +11,20 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from wechat_bridge.adb import (
     AdbError,
+    MediaStoreVideoInfo,
     media_scan,
     mkdir_p,
     push,
     remove_remote,
-    wait_for_mediastore_video,
+    wait_for_mediastore_video_info,
 )
 from wechat_bridge.visual_chat import (
     VISUAL_OCR_OEM,
@@ -68,6 +70,12 @@ class VideoSendError(RuntimeError):
         super().__init__(message)
         self.retryable = retryable
         self.submitted = submitted
+
+
+@dataclass(frozen=True)
+class VideoSendResult:
+    remote_path: str
+    caption_sent: bool = False
 
 
 class ChatVideoSurface(Protocol):
@@ -153,6 +161,41 @@ class AppiumVideoSurface:
                 retryable=True,
                 submitted=send_tapped,
             ) from exc
+
+    def send_text_in_open_chat(self, text: str) -> bool:
+        cleaned = (text or "").strip()
+        if not cleaned or not self.chat_name:
+            return False
+        operator = getattr(self.chat, "operator", None)
+        if operator is None:
+            return False
+        if not self._verify_returned_to_chat():
+            LOGGER.warning(
+                "same-session caption skipped; chat header unverified chat=%s", self.chat_name
+            )
+            return False
+        progress = getattr(operator, "progress", None)
+        before_count = int(getattr(progress, "confirmed_count", 0) or 0)
+        try:
+            operator.current_receiver = self.chat_name
+            has_accessible = getattr(operator, "_has_accessible_message_input", None)
+            if callable(has_accessible) and has_accessible():
+                operator._send_accessible_messages([cleaned])
+            else:
+                operator._send_visual_messages([cleaned])
+        except Exception:
+            LOGGER.warning(
+                "same-session caption send failed chat=%s; will fall back to reply queue",
+                self.chat_name,
+                exc_info=True,
+            )
+            return False
+        after_count = int(getattr(progress, "confirmed_count", before_count + 1) or 0)
+        if progress is not None and after_count <= before_count:
+            LOGGER.warning("same-session caption unconfirmed chat=%s", self.chat_name)
+            return False
+        LOGGER.info("same-session caption sent chat=%s", self.chat_name)
+        return True
 
     def close(self) -> None:
         self.chat.close()
@@ -1097,6 +1140,23 @@ def extract_duration_seconds(text: str) -> int | None:
     return None
 
 
+def _build_duration_badge_variants(upscaled: Image.Image) -> list[tuple[Image.Image, bool]]:
+    autocontrast = ImageOps.autocontrast(upscaled)
+    pixels = list(autocontrast.getdata())
+    mean_val = (sum(pixels) / len(pixels)) if pixels else 128.0
+    adaptive_hi = min(240, max(145, int(mean_val + 35)))
+    adaptive_lo = max(35, min(115, int(mean_val - 35)))
+    raw_variants: list[tuple[Image.Image, bool]] = [
+        (upscaled.point(lambda p: 0 if p >= 215 else 255), True),
+        (upscaled.point(lambda p: 0 if p >= 185 else 255), True),
+        (upscaled.point(lambda p: 0 if p >= 155 else 255), True),
+        (autocontrast.point(lambda p, hi=adaptive_hi: 0 if p >= hi else 255), True),
+        (autocontrast.point(lambda p, lo=adaptive_lo: 0 if p <= lo else 255), True),
+        (upscaled.point(lambda p: 255 - p), False),
+    ]
+    return raw_variants
+
+
 def _ocr_tile_duration_badge_fallback(
     image: Image.Image,
     tile: dict[str, int],
@@ -1104,7 +1164,7 @@ def _ocr_tile_duration_badge_fallback(
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> int | None:
     tile_size = max(tile["right"] - tile["left"], 1)
-    top = max(tile["top"], tile["bottom"] - int(tile_size * 0.30))
+    top = max(tile["top"], tile["bottom"] - int(tile_size * 0.34))
     bottom = min(image.height, tile["bottom"] + int(tile_size * 0.06))
     left = max(0, tile["left"])
     right = min(image.width, tile["right"])
@@ -1112,6 +1172,7 @@ def _ocr_tile_duration_badge_fallback(
         return None
     crop_boxes = [
         (left, top, min(right, left + int(tile_size * 0.72)), bottom),
+        (max(left, right - int(tile_size * 0.72)), top, right, bottom),
         (left, top, right, bottom),
     ]
     seen_crops: set[tuple[int, int, int, int]] = set()
@@ -1128,21 +1189,17 @@ def _ocr_tile_duration_badge_fallback(
             (max(cropped.width * 3, 1), max(cropped.height * 3, 1)),
             Image.Resampling.LANCZOS,
         )
-        variants = [
-            upscaled.point(lambda p: 0 if p >= 185 else 255),
-            upscaled.point(lambda p: 0 if p >= 155 else 255),
-            upscaled.point(lambda p: 255 - p),
-        ]
-        for index, variant in enumerate(variants):
-            if index < 2:
+        for variant, check_density in _build_duration_badge_variants(upscaled):
+            if check_density:
                 pixels = list(variant.getdata())
                 if not pixels:
                     continue
                 dark_ratio = sum(1 for value in pixels if value == 0) / len(pixels)
                 if dark_ratio < 0.002 or dark_ratio > 0.65:
                     continue
+            padded = ImageOps.expand(variant, border=8, fill=255) if check_density else variant
             buffer = io.BytesIO()
-            variant.save(buffer, format="PNG")
+            padded.save(buffer, format="PNG")
             try:
                 result = runner(
                     [
@@ -1314,25 +1371,54 @@ class NativeVideoSender:
         self.duration_reader = duration_reader
         self.mediastore_waiter = mediastore_waiter
 
-    def send(self, *, receiver: str, local_path: Path) -> str:
+    def send(
+        self,
+        *,
+        receiver: str,
+        local_path: Path,
+        caption_text: str | None = None,
+    ) -> str:
+        return self.send_with_result(
+            receiver=receiver,
+            local_path=local_path,
+            caption_text=caption_text,
+        ).remote_path
+
+    def send_with_result(
+        self,
+        *,
+        receiver: str,
+        local_path: Path,
+        caption_text: str | None = None,
+    ) -> VideoSendResult:
         if not local_path.is_file() or local_path.stat().st_size <= 0:
             raise VideoSendError("local_video_missing", retryable=False)
         expected_duration_seconds = self.duration_reader(local_path)
         remote_path = unique_phone_video_path(self.phone_dir, suffix=local_path.suffix or ".mp4")
         surface: ChatVideoSurface | None = None
         submitted = False
+        caption_sent = False
         try:
             self.mkdir(self.device_name, self.phone_dir)
             self.pusher(self.device_name, local_path, remote_path)
             self.scanner(self.device_name, remote_path)
+            mediastore_info: MediaStoreVideoInfo | None = None
             if self.mediastore_waiter is not None:
-                self.mediastore_waiter(self.device_name, remote_path)
+                wait_result = self.mediastore_waiter(self.device_name, remote_path)
+                if isinstance(wait_result, MediaStoreVideoInfo):
+                    mediastore_info = wait_result
             elif self.scanner is media_scan:
-                wait_for_mediastore_video(
+                mediastore_info = wait_for_mediastore_video_info(
                     self.device_name,
                     remote_path,
                     sleeper=self.sleeper,
                 )
+            if (
+                expected_duration_seconds is None
+                and mediastore_info is not None
+                and mediastore_info.duration_seconds is not None
+            ):
+                expected_duration_seconds = mediastore_info.duration_seconds
             self.sleeper(POST_SCAN_SETTLE_SECONDS)
             if self.surface_factory is None:
                 raise VideoSendError("video_surface_unavailable", retryable=True)
@@ -1341,8 +1427,21 @@ class NativeVideoSender:
                 raise VideoSendError("chat_header_unverified", retryable=True)
             surface.send_album_video(expected_duration_seconds)
             submitted = True
+            cleaned_caption = (caption_text or "").strip()
+            if cleaned_caption:
+                send_inline = getattr(surface, "send_text_in_open_chat", None)
+                if callable(send_inline):
+                    try:
+                        caption_sent = bool(send_inline(cleaned_caption))
+                    except Exception:
+                        LOGGER.warning(
+                            "same-session caption raised receiver=%s; falling back to reply queue",
+                            receiver,
+                            exc_info=True,
+                        )
+                        caption_sent = False
             self.sleeper(POST_SEND_SETTLE_SECONDS)
-            return remote_path
+            return VideoSendResult(remote_path=remote_path, caption_sent=caption_sent)
         except VideoSendError as exc:
             if exc.submitted or submitted:
                 self.sleeper(POST_SEND_SETTLE_SECONDS)

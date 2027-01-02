@@ -1204,6 +1204,43 @@ class BridgeLedger:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def has_due_outbound_work(self) -> bool:
+        now = utc_now()
+        with self.connection() as database:
+            reply_row = database.execute(
+                """
+                SELECT 1 FROM replies
+                WHERE status IN ('queued', 'not_submitted')
+                  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                LIMIT 1
+                """,
+                (now,),
+            ).fetchone()
+            if reply_row is not None:
+                return True
+            callback_row = database.execute(
+                """
+                SELECT 1 FROM video_callbacks
+                WHERE status IN ('queued', 'not_submitted')
+                  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                LIMIT 1
+                """,
+                (now,),
+            ).fetchone()
+            return callback_row is not None
+
+    def active_video_callback_file_paths(self) -> list[str]:
+        with self.connection() as database:
+            rows = database.execute(
+                """
+                SELECT local_file_path FROM video_callbacks
+                WHERE status IN ('queued', 'not_submitted', 'downloading', 'sending')
+                  AND local_file_path IS NOT NULL
+                  AND local_file_path != ''
+                """
+            ).fetchall()
+        return [str(row["local_file_path"]) for row in rows if row["local_file_path"]]
+
     def mark_video_callback(
         self,
         idempotency_key: str,
