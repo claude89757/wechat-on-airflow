@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -21,9 +22,9 @@ from wechat_bridge.ledger import VIDEO_PROGRESS_SUFFIX, BridgeLedger
 from wechat_bridge.outbound import VIDEO_PROGRESS_REPLY, format_group_reply_text
 from wechat_bridge.quota import normalize_user_key
 from wechat_bridge.replies import ReplyService
-from wechat_bridge.settings import video_progress_updates_enabled
+from wechat_bridge.settings import WorkerWakeTarget, video_progress_updates_enabled
 from wechat_bridge.video_callback import VideoCallbackService
-from wechat_bridge.webhook import deliver_with_retry
+from wechat_bridge.webhook import WebhookError, deliver_with_retry
 
 LOGGER = logging.getLogger(__name__)
 
@@ -772,7 +773,9 @@ class WorkerQueueService:
         webhook_url: str = "",
         webhook_secret: str = "",
         wake_timeout_seconds: float = WAKE_WEBHOOK_TIMEOUT_SECONDS,
+        worker_wake_targets: tuple[WorkerWakeTarget, ...] = (),
     ):
+        self.worker_wake_targets = tuple(worker_wake_targets)
         self.store = store
         self.replies = replies
         self.callbacks = callbacks
@@ -808,6 +811,7 @@ class WorkerQueueService:
             webhook_url=str(getattr(settings, "webhook_url", "") or ""),
             webhook_secret=str(getattr(settings, "webhook_secret", "") or ""),
             wake_timeout_seconds=min(http_timeout, WAKE_WEBHOOK_TIMEOUT_SECONDS),
+            worker_wake_targets=tuple(getattr(settings, "worker_wake_targets", ()) or ()),
         )
 
     def _promote_task_lease(self, task_id: str) -> None:
@@ -825,8 +829,85 @@ class WorkerQueueService:
             self.emit_worker_queue_wake(row)
         return outcome, row
 
+    def _emit_direct_worker_wakes(self, row: dict[str, Any]) -> None:
+        event_id = str(row.get("event_id") or "")
+        task_id = str(row.get("task_id") or "")
+        try:
+            counts = self.store.status_counts()
+            payload = build_worker_queue_wake_payload(
+                row,
+                queued_count=int(counts.get("queued") or 0),
+                worker_queue_counts=counts,
+            )
+            successes: list[int] = []
+
+            def send(index: int, target: WorkerWakeTarget) -> None:
+                try:
+                    deliver_with_retry(
+                        target.url,
+                        dict(payload),
+                        secret=target.secret,
+                        attempts=WAKE_WEBHOOK_ATTEMPTS,
+                        timeout=self.wake_timeout_seconds,
+                    )
+                    successes.append(index)
+                except Exception as exc:
+                    LOGGER.warning(
+                        "direct worker wake failed target_index=%s event_id=%s error=%s status=%s",
+                        index,
+                        event_id[:12],
+                        type(exc).__name__,
+                        exc.status_code if isinstance(exc, WebhookError) else None,
+                    )
+
+            threads: list[threading.Thread] = []
+            if len(self.worker_wake_targets) == 1:
+                send(0, self.worker_wake_targets[0])
+            else:
+                for index, target in enumerate(self.worker_wake_targets):
+                    thread = threading.Thread(
+                        target=send, args=(index, target), name="worker-direct-wake", daemon=True
+                    )
+                    try:
+                        thread.start()
+                    except RuntimeError:
+                        LOGGER.warning("could not start direct worker wake target_index=%s", index)
+                        continue
+                    threads.append(thread)
+                for thread in threads:
+                    thread.join()
+
+            if not successes and self.webhook_url:
+                deliver_with_retry(
+                    self.webhook_url,
+                    payload,
+                    secret=self.webhook_secret,
+                    attempts=WAKE_WEBHOOK_ATTEMPTS,
+                    timeout=self.wake_timeout_seconds,
+                )
+        except Exception as exc:
+            LOGGER.warning(
+                "worker queue direct wake failed event_id=%s task_id=%s error=%s",
+                event_id[:12],
+                task_id[:12],
+                type(exc).__name__,
+            )
+
     def emit_worker_queue_wake(self, row: dict[str, Any]) -> None:
-        if not self.worker_dispatch_enabled or not self.webhook_url:
+        if not self.worker_dispatch_enabled:
+            return
+        if self.worker_wake_targets:
+            try:
+                threading.Thread(
+                    target=self._emit_direct_worker_wakes,
+                    args=(dict(row),),
+                    name="worker-queue-wake",
+                    daemon=True,
+                ).start()
+            except RuntimeError:
+                LOGGER.warning("could not start worker queue wake thread")
+            return
+        if not self.webhook_url:
             return
         event_id = str(row.get("event_id") or "")
         task_id = str(row.get("task_id") or "")
