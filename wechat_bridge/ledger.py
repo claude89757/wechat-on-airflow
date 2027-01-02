@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -300,6 +301,58 @@ def event_payload(
         )
     )
     return payload
+
+
+def utc_now_iso_ms(now: datetime | None = None) -> str:
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    return current.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def elapsed_since_iso_ms(
+    iso_timestamp: str | None,
+    *,
+    now: datetime | None = None,
+) -> int | None:
+    raw = str(iso_timestamp or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    return max(int((current - parsed.astimezone(UTC)).total_seconds() * 1000), 0)
+
+
+def log_video_pipeline_stage(
+    logger: logging.Logger,
+    stage: str,
+    *,
+    event_id: str,
+    chat_name: str,
+    created_at: str | None = None,
+    duration_ms: int | None = None,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    now = datetime.now(UTC)
+    parts = [
+        f"stage={stage}",
+        f"event_id={str(event_id or '')[:12]}",
+        f"chat={chat_name}",
+        f"at={utc_now_iso_ms(now)}",
+    ]
+    if duration_ms is not None:
+        parts.append(f"duration_ms={max(int(duration_ms), 0)}")
+    since_created = elapsed_since_iso_ms(created_at, now=now)
+    if since_created is not None:
+        parts.append(f"since_created_ms={since_created}")
+    if extra:
+        for key, value in extra.items():
+            if value is not None and str(value) != "":
+                parts.append(f"{key}={value}")
+    logger.info("video pipeline %s", " ".join(parts))
 
 
 class BridgeLedger:

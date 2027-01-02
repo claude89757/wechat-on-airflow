@@ -12,7 +12,12 @@ from wechat_bridge.companion import CompanionAgent, desk_context_key
 from wechat_bridge.device_lock import DeviceLock
 from wechat_bridge.drive import DriveClient, DriveUploadError, upload_with_retry
 from wechat_bridge.http import ensure_loopback_no_proxy
-from wechat_bridge.ledger import BridgeLedger, coalesce_pending_text_rows, event_payload
+from wechat_bridge.ledger import (
+    BridgeLedger,
+    coalesce_pending_text_rows,
+    event_payload,
+    log_video_pipeline_stage,
+)
 from wechat_bridge.matching import is_cancel_phrase, is_ephemeral_group_identity
 from wechat_bridge.media_cleanup import (
     PROTECTED_MEDIA_STATUSES,
@@ -113,6 +118,7 @@ class BridgeRuntime:
         self._stop = threading.Event()
         self._upload_wake = threading.Event()
         self._upload_lock = threading.Lock()
+        self._webhook_dispatch_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._upload_thread: threading.Thread | None = None
         self._last_media_cleanup = 0.0
@@ -297,6 +303,7 @@ class BridgeRuntime:
             if surface is not None:
                 self.reader.pair_group_videos()
                 self._promote_paired_private_video_leases()
+                self._dispatch_queued_phone_work()
                 self._export_pending_in_dedicated_lock(surface, reason="sweep_priority")
             if callable(collect_chat):
                 for chat_name in chats:
@@ -304,8 +311,6 @@ class BridgeRuntime:
                     if chat_lock is None:
                         LOGGER.info("chat sweep deferred; phone is busy chat=%s", chat_name)
                         break
-                    recorded: list[str] = []
-                    paired: list[str] = []
                     try:
                         ui_messages = collect_chat(
                             chat_name,
@@ -313,11 +318,14 @@ class BridgeRuntime:
                             self.settings.self_display_names,
                             self.settings.group_prefixes,
                         )
-                        recorded = self.reader.persist_messages(ui_messages)
-                        paired = self.reader.pair_group_videos()
-                        self._promote_paired_private_video_leases()
                     finally:
                         self._release_phone_lock(chat_lock)
+                    recorded = self.reader.persist_messages(ui_messages)
+                    paired = self.reader.pair_group_videos()
+                    self._promote_paired_private_video_leases()
+                    if recorded or paired:
+                        self._deliver_webhooks()
+                    self._dispatch_queued_phone_work()
                     if self._has_due_pending_export(chat_name):
                         time.sleep(CHAT_LOCK_YIELD_SECONDS)
                         self._export_pending_in_dedicated_lock(
@@ -325,15 +333,14 @@ class BridgeRuntime:
                             chat_name=chat_name,
                             reason="post_chat_read",
                         )
-                    if recorded or paired:
-                        self._deliver_webhooks()
-                    self._dispatch_queued_phone_work()
                     time.sleep(CHAT_LOCK_YIELD_SECONDS)
             else:
                 self.reader.pair_group_videos()
                 self._promote_paired_private_video_leases()
+                self._dispatch_queued_phone_work()
                 self._export_pending_in_dedicated_lock(surface, reason="non_per_chat_sweep")
             if surface is not None:
+                self._dispatch_queued_phone_work()
                 self._export_pending_in_dedicated_lock(surface, reason="sweep_remainder")
         finally:
             if surface is not None:
@@ -401,8 +408,20 @@ class BridgeRuntime:
             return
         try:
             if self.drive is None:
+                transitioned = False
                 for row in self.ledger.due_inbound(("pending_upload",), limit=10):
                     self.ledger.update_inbound(row["event_id"], delivery_status="pending_webhook")
+                    log_video_pipeline_stage(
+                        LOGGER,
+                        "pending_webhook",
+                        event_id=str(row["event_id"]),
+                        chat_name=str(row.get("chat_name") or ""),
+                        created_at=row.get("created_at"),
+                        extra={"drive": "disabled"},
+                    )
+                    transitioned = True
+                if transitioned:
+                    self._deliver_webhooks_safely()
                 return
             for row in self.ledger.due_inbound(("pending_upload",), limit=3):
                 try:
@@ -444,6 +463,7 @@ class BridgeRuntime:
         def save_session_uri(uri: str | None) -> None:
             self.ledger.update_inbound(event_id, drive_upload_session_uri=uri)
 
+        upload_started = time.monotonic()
         try:
             uploaded = upload_with_retry(
                 self.drive,
@@ -475,6 +495,7 @@ class BridgeRuntime:
                 fields["drive_upload_session_uri"] = None
             self.ledger.update_inbound(event_id, **fields)
             return
+        upload_ms = max(int((time.monotonic() - upload_started) * 1000), 0)
         self.ledger.update_inbound(
             event_id,
             google_drive_file_id=uploaded["file_id"],
@@ -484,6 +505,15 @@ class BridgeRuntime:
             next_attempt_at=None,
             last_error=None,
         )
+        log_video_pipeline_stage(
+            LOGGER,
+            "pending_webhook",
+            event_id=event_id,
+            chat_name=str(row.get("chat_name") or ""),
+            created_at=row.get("created_at"),
+            duration_ms=upload_ms,
+        )
+        self._deliver_webhooks_safely()
 
     def _backoff_inbound(self, row: dict, *, status: str, error: str) -> None:
         retry_at = (
@@ -511,7 +541,17 @@ class BridgeRuntime:
                     continue
                 self.ledger.promote_task_lease_to_processing(str(row["event_id"]))
 
+    def _deliver_webhooks_safely(self) -> None:
+        try:
+            self._deliver_webhooks()
+        except Exception:
+            LOGGER.exception("post-upload webhook dispatch failed")
+
     def _deliver_webhooks(self) -> None:
+        with self._webhook_dispatch_lock:
+            self._deliver_webhooks_locked()
+
+    def _deliver_webhooks_locked(self) -> None:
         self._supersede_stale_texts_for_active_videos()
         self._promote_paired_private_video_leases()
         for row in self.ledger.due_inbound(("rate_limited",), limit=20):
@@ -707,6 +747,14 @@ class BridgeRuntime:
             str(row.get("event_id") or "")[:12],
             str(payload.get("task_id") or "")[:12],
             payload.get("chat_name"),
+        )
+        log_video_pipeline_stage(
+            LOGGER,
+            "enqueued",
+            event_id=str(row.get("event_id") or ""),
+            chat_name=str(payload.get("chat_name") or ""),
+            created_at=row.get("created_at"),
+            extra={"task_id": str(payload.get("task_id") or "")[:12]},
         )
         return True
 
