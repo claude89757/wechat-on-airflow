@@ -121,6 +121,11 @@ class BridgeSettings:
     drive_upload_chunk_timeout_seconds: float = 60.0
     drive_upload_chunk_attempts: int = 3
     allow_all_private_chats: bool = False
+    video_precompress_enabled: bool = True
+    video_precompress_min_bytes: int = 5 * 1024 * 1024
+    video_precompress_timeout_seconds: float = 180.0
+    video_precompress_min_free_bytes: int = 512 * 1024 * 1024
+    media_storage_backend: str = "drive"
 
     @property
     def chats_configured(self) -> bool:
@@ -318,6 +323,28 @@ def load_settings() -> BridgeSettings:
             minimum=1,
             maximum=10,
         ),
+        video_precompress_enabled=_env_bool("WECHAT_BRIDGE_VIDEO_PRECOMPRESS_ENABLED", True),
+        video_precompress_min_bytes=_env_int(
+            "WECHAT_BRIDGE_VIDEO_PRECOMPRESS_MIN_BYTES",
+            5 * 1024 * 1024,
+            minimum=0,
+            maximum=2 * 1024 * 1024 * 1024,
+        ),
+        video_precompress_timeout_seconds=_env_float(
+            "WECHAT_BRIDGE_VIDEO_PRECOMPRESS_TIMEOUT_SECONDS",
+            180.0,
+            minimum=5.0,
+            maximum=1800.0,
+        ),
+        video_precompress_min_free_bytes=_env_int(
+            "WECHAT_BRIDGE_VIDEO_PRECOMPRESS_MIN_FREE_BYTES",
+            512 * 1024 * 1024,
+            minimum=0,
+            maximum=64 * 1024 * 1024 * 1024,
+        ),
+        media_storage_backend=(_env("WECHAT_BRIDGE_MEDIA_STORAGE_BACKEND", "drive") or "drive")
+        .strip()
+        .lower(),
     )
 
 

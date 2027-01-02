@@ -5,12 +5,14 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from wechat_bridge.companion import CompanionAgent, desk_context_key
 from wechat_bridge.device_lock import DeviceLock
-from wechat_bridge.drive import DriveClient, DriveUploadError, upload_with_retry
+from wechat_bridge.drive import DriveClient, DriveUploadError
 from wechat_bridge.http import ensure_loopback_no_proxy
 from wechat_bridge.ledger import (
     BridgeLedger,
@@ -24,6 +26,7 @@ from wechat_bridge.media_cleanup import (
     cleanup_media_directory,
     protected_media_paths,
 )
+from wechat_bridge.media_transfer import MediaTransferBackend, build_media_transfer
 from wechat_bridge.naming import drive_filename, username_for_event
 from wechat_bridge.outbound import (
     COMPANION_FALLBACK_REPLY,
@@ -39,6 +42,7 @@ from wechat_bridge.sender_client import SenderClient
 from wechat_bridge.settings import BridgeSettings, load_settings
 from wechat_bridge.task_lease import TaskLeaseService
 from wechat_bridge.video_callback import VideoCallbackService
+from wechat_bridge.video_precompress import PrecompressConfig, VideoPrecompressor
 from wechat_bridge.video_send import AppiumVideoSurface, NativeVideoSender
 from wechat_bridge.webhook import WebhookError, deliver_with_retry
 from wechat_bridge.worker_queue import WorkerQueueService, astra_task_eligible
@@ -62,6 +66,8 @@ class BridgeRuntime:
         callbacks: VideoCallbackService | None = None,
         leases: TaskLeaseService | None = None,
         worker_queue: WorkerQueueService | None = None,
+        media_transfer: MediaTransferBackend | None = None,
+        precompressor: VideoPrecompressor | None = None,
     ):
         self.settings = settings or load_settings()
         ensure_loopback_no_proxy()
@@ -106,12 +112,26 @@ class BridgeRuntime:
             phone_dir=self.settings.phone_video_dir,
             surface_factory=self._video_surface,
         )
+        self.media_transfer: Any = media_transfer or build_media_transfer(
+            self.drive,
+            backend=self.settings.media_storage_backend,
+        )
+        self.precompressor = precompressor or VideoPrecompressor(
+            self.settings.media_dir,
+            PrecompressConfig(
+                enabled=self.settings.video_precompress_enabled,
+                min_bytes=self.settings.video_precompress_min_bytes,
+                timeout_seconds=self.settings.video_precompress_timeout_seconds,
+                min_free_bytes=self.settings.video_precompress_min_free_bytes,
+            ),
+        )
         self.callbacks = callbacks or VideoCallbackService(
             self.settings,
             self.ledger,
             drive=self.drive,
             sender=video_sender,
             replies=self.replies,
+            media_transfer=self.media_transfer,
         )
         self.leases = leases or TaskLeaseService(self.settings, self.ledger, self.callbacks)
         self.worker_queue = worker_queue or WorkerQueueService.from_runtime(self)
@@ -202,7 +222,7 @@ class BridgeRuntime:
             )
         if include_uploads:
             self._upload_videos()
-        elif self.drive is None:
+        elif not self._media_upload_configured():
             self._upload_videos()
         else:
             self._upload_wake.set()
@@ -240,12 +260,14 @@ class BridgeRuntime:
         if callable(active_cb_getter):
             raw_protected.extend(active_cb_getter())
         protected = protected_media_paths(raw_protected)
+        protected |= self.precompressor.active_paths()
         deleted = cleanup_media_directory(
             self.settings.media_dir,
             protected_paths=protected,
             ttl_hours=self.settings.media_ttl_hours,
             max_mb=self.settings.media_max_mb,
         )
+        deleted.extend(self.precompressor.cleanup_stale())
         self._last_media_cleanup = time.monotonic()
         return deleted
 
@@ -424,11 +446,18 @@ class BridgeRuntime:
                 return
             self.reader._export_video(row, surface)
 
+    def _media_upload_configured(self) -> bool:
+        transfer = self.media_transfer
+        if transfer is None:
+            return False
+        checker = getattr(transfer, "is_configured", None)
+        return bool(checker()) if callable(checker) else True
+
     def _upload_videos(self) -> None:
         if not self._upload_lock.acquire(blocking=False):
             return
         try:
-            if self.drive is None:
+            if not self._media_upload_configured():
                 transitioned = False
                 for row in self.ledger.due_inbound(("pending_upload",), limit=10):
                     self.ledger.update_inbound(row["event_id"], delivery_status="pending_webhook")
@@ -458,6 +487,41 @@ class BridgeRuntime:
         finally:
             self._upload_lock.release()
 
+    def _upload_media(
+        self,
+        local_path: Path,
+        *,
+        attempts: int,
+        remote_name: str | None,
+        session_uri: str | None,
+        on_session_uri: Callable[[str | None], None] | None,
+    ) -> dict[str, str]:
+        transfer = self.media_transfer
+        if transfer is None:
+            raise DriveUploadError("media_storage_not_configured", retryable=True)
+        retrying = getattr(transfer, "upload_video_with_retry", None)
+        if callable(retrying):
+            uploaded = retrying(
+                local_path,
+                attempts=attempts,
+                remote_name=remote_name,
+                session_uri=session_uri,
+                on_session_uri=on_session_uri,
+            )
+        else:
+            uploaded = transfer.upload_video(
+                local_path,
+                remote_name=remote_name,
+                session_uri=session_uri,
+                on_session_uri=on_session_uri,
+            )
+        if isinstance(uploaded, dict):
+            return uploaded
+        return {
+            "file_id": str(uploaded.file_id),
+            "web_view_link": str(uploaded.web_view_link),
+        }
+
     def _upload_one_video(self, row: dict) -> None:
         local = row.get("local_file_path")
         if not local or not Path(local).is_file():
@@ -484,17 +548,36 @@ class BridgeRuntime:
         def save_session_uri(uri: str | None) -> None:
             self.ledger.update_inbound(event_id, drive_upload_session_uri=uri)
 
+        prepared = self.precompressor.prepare(Path(local), event_id=event_id)
+        upload_path = prepared.upload_path
+        session_uri = persisted_session_uri
+        session_callback: Callable[[str | None], None] | None = save_session_uri
+        if prepared.compressed:
+            # Compressed bytes may differ between attempts, so never resume a
+            # persisted Drive session for them and never persist a new one.
+            # An older session (if any) is left untouched for original-file retries.
+            session_uri = None
+            session_callback = None
+            if upload_path.suffix and upload_path.suffix != Path(remote_name).suffix:
+                remote_name = str(Path(remote_name).with_suffix(upload_path.suffix))
         upload_started = time.monotonic()
         try:
-            uploaded = upload_with_retry(
-                self.drive,
-                Path(local),
-                attempts=min(self.settings.drive_max_attempts, 2),
-                remote_name=remote_name,
-                session_uri=persisted_session_uri,
-                on_session_uri=save_session_uri,
-            )
-        except DriveUploadError as exc:
+            try:
+                uploaded = self._upload_media(
+                    upload_path,
+                    attempts=min(self.settings.drive_max_attempts, 2),
+                    remote_name=remote_name,
+                    session_uri=session_uri,
+                    on_session_uri=session_callback,
+                )
+            except DriveUploadError as exc:
+                upload_error: DriveUploadError | None = exc
+            else:
+                upload_error = None
+        finally:
+            prepared.cleanup()
+        if upload_error is not None:
+            exc = upload_error
             next_attempt_count = int(row["attempt_count"]) + 1
             retry_at = None
             status = "failed" if not exc.retryable else "pending_upload"
