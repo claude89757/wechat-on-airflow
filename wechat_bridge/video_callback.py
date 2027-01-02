@@ -14,6 +14,7 @@ from wechat_bridge.device_lock import DeviceLock
 from wechat_bridge.drive import DriveClient, DriveDownloadError
 from wechat_bridge.ledger import BridgeLedger, payload_hash
 from wechat_bridge.matching import chat_is_group
+from wechat_bridge.media_transfer import GoogleDriveMediaTransfer, build_media_transfer
 from wechat_bridge.outbound import brief_reply, format_group_reply_text
 from wechat_bridge.replies import ReplyService
 from wechat_bridge.settings import BridgeSettings
@@ -63,10 +64,18 @@ class VideoCallbackService:
         drive: DriveClient | None,
         sender: NativeVideoSender,
         replies: ReplyService,
+        media_transfer: Any | None = None,
     ):
         self.settings = settings
         self.ledger = ledger
         self.drive = drive
+        self.media_transfer = (
+            media_transfer
+            if media_transfer is not None
+            else build_media_transfer(
+                drive, backend=getattr(settings, "media_storage_backend", "drive")
+            )
+        )
         self.sender = sender
         self.replies = replies
         self.temp_dir = settings.media_dir / CALLBACK_TEMP_DIRNAME
@@ -439,6 +448,17 @@ class VideoCallbackService:
                 return candidate
         return None
 
+    def _download_backend(self) -> Any | None:
+        transfer = self.media_transfer
+        if transfer is not None:
+            checker = getattr(transfer, "is_configured", None)
+            if not callable(checker) or checker():
+                return transfer
+        if self.drive is not None:
+            # Legacy behaviour: a directly assigned ``drive`` keeps working.
+            return GoogleDriveMediaTransfer(self.drive)
+        return None
+
     def _download(self, row: dict[str, Any]) -> Path:
         max_bytes = self.settings.callback_max_mb * 1024 * 1024
         cached = self._reusable_cached_path(row, max_bytes=max_bytes)
@@ -450,7 +470,8 @@ class VideoCallbackService:
                 cached.stat().st_size,
             )
             return cached
-        if self.drive is None:
+        transfer = self._download_backend()
+        if transfer is None:
             raise DriveDownloadError("drive_not_configured", retryable=False)
         destination = self._callback_temp_path(row)
         usage = shutil.disk_usage(self.settings.media_dir)
@@ -458,7 +479,7 @@ class VideoCallbackService:
             raise DriveDownloadError("disk_space_low", retryable=True)
         self.ledger.mark_video_callback(row["idempotency_key"], "downloading")
         try:
-            return self.drive.download(row["file_id"], destination, max_bytes=max_bytes)
+            return transfer.download_video(row["file_id"], destination, max_bytes=max_bytes)
         except Exception:
             try:
                 destination.unlink(missing_ok=True)
