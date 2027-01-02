@@ -17,10 +17,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from wechat_bridge.ledger import BridgeLedger
-from wechat_bridge.outbound import format_group_reply_text
+from wechat_bridge.ledger import VIDEO_PROGRESS_SUFFIX, BridgeLedger
+from wechat_bridge.outbound import VIDEO_PROGRESS_REPLY, format_group_reply_text
 from wechat_bridge.quota import normalize_user_key
 from wechat_bridge.replies import ReplyService
+from wechat_bridge.settings import video_progress_updates_enabled
 from wechat_bridge.video_callback import VideoCallbackService
 from wechat_bridge.webhook import deliver_with_retry
 
@@ -82,6 +83,15 @@ def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
 def worker_dispatch_enabled() -> bool:
     """Worker dispatch stays off unless the operator sets the flag."""
     return _env_bool("WECHAT_BRIDGE_WORKER_DISPATCH_ENABLED", False)
+
+
+def is_video_progress_task(row: dict[str, Any]) -> bool:
+    """Original video pipeline tasks only; text follow-ups never notify."""
+    event_type = str(row.get("event_type") or "").strip()
+    message_type = str(row.get("message_type") or "").strip()
+    return (event_type == "video_task_created" and message_type in {"", "video"}) or (
+        not event_type and message_type == "video"
+    )
 
 
 def worker_claim_ttl_seconds() -> int:
@@ -870,6 +880,56 @@ class WorkerQueueService:
         }
         return 200, body
 
+    def enqueue_video_progress(self, event_id: str) -> dict[str, Any] | None:
+        """Queue at most one progress notice; never send or acquire the phone lock."""
+        try:
+            if not video_progress_updates_enabled():
+                return None
+            replies = getattr(self, "replies", None)
+            if replies is None or not isinstance(replies, ReplyService):
+                return None
+            ledger = getattr(replies, "ledger", None)
+            if not isinstance(ledger, BridgeLedger):
+                return None
+            row = self.store.get_by_event(event_id)
+            if row is None or not is_video_progress_task(row):
+                return None
+            receiver = str(row["chat_name"])
+            task_id = str(row["task_id"])
+            message = format_group_reply_text(
+                VIDEO_PROGRESS_REPLY,
+                is_group=bool(row.get("is_group")),
+                sender=str(row.get("sender") or ""),
+                chat_name=receiver,
+            )
+            return replies.enqueue_or_get(
+                receiver=receiver,
+                messages=[message],
+                device_name=self.device_name or None,
+                idempotency_key=f"{task_id}{VIDEO_PROGRESS_SUFFIX}",
+                progress_event_id=str(event_id),
+                progress_task_id=task_id,
+                worker_queue_path=str(self.store.path),
+            )
+        except Exception:
+            LOGGER.exception(
+                "video progress enqueue isolated failure event_id=%s", str(event_id)[:12]
+            )
+            return None
+
+    def _suppress_video_progress(self, row: dict[str, Any]) -> None:
+        try:
+            replies = getattr(self, "replies", None)
+            ledger = getattr(replies, "ledger", None) if isinstance(replies, ReplyService) else None
+            if not isinstance(ledger, BridgeLedger):
+                ledger = getattr(self, "ledger", None)
+            if isinstance(ledger, BridgeLedger) and is_video_progress_task(row):
+                ledger.suppress_video_progress(
+                    event_id=str(row["event_id"]), task_id=str(row["task_id"])
+                )
+        except Exception:
+            LOGGER.exception("video progress suppression isolated failure")
+
     def claim(
         self,
         *,
@@ -899,6 +959,8 @@ class WorkerQueueService:
             }
         assert row is not None
         self._promote_task_lease(str(row["task_id"]))
+        if outcome == "claimed":
+            self.enqueue_video_progress(str(row["event_id"]))
         return 200, {
             "success": True,
             "claimed": True,
@@ -1011,6 +1073,7 @@ class WorkerQueueService:
             "event_id": row["event_id"],
         }
         if failed:
+            self._suppress_video_progress(row)
             finished = self.store.finish(
                 event_id=str(row["event_id"]),
                 worker_id=worker_id,
@@ -1031,6 +1094,7 @@ class WorkerQueueService:
                 "message": "result requires messages or file_id",
             }
         key = (idempotency_key or "").strip() or f"worker-result:{row['event_id']}"
+        self._suppress_video_progress(row)
         status = 200
         is_group = bool(row.get("is_group"))
         row_sender = str(row.get("sender") or "")

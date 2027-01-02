@@ -7,9 +7,10 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from wechat_bridge.ledger import BridgeLedger, payload_hash
+from wechat_bridge.ledger import VIDEO_PROGRESS_SUFFIX, BridgeLedger, payload_hash
 from wechat_bridge.sender_client import SenderClient
 from wechat_bridge.sender_client import payload_hash as sender_payload_hash
+from wechat_bridge.settings import video_progress_updates_enabled
 
 LOGGER = logging.getLogger(__name__)
 
@@ -75,6 +76,46 @@ class ReplyService:
             return 202, dispatched
         return 409, dispatched
 
+    def enqueue_or_get(
+        self,
+        *,
+        receiver: str,
+        messages: list[str],
+        device_name: str | None,
+        idempotency_key: str,
+        progress_event_id: str | None = None,
+        progress_task_id: str | None = None,
+        worker_queue_path: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Persist a reply for the background dispatcher without sending it now."""
+        device = (device_name or self.default_device).strip()
+        digest = reply_request_hash(receiver, messages, device)
+        if (
+            progress_event_id is not None
+            and progress_task_id is not None
+            and worker_queue_path is not None
+        ):
+            return self.ledger.enqueue_video_progress(
+                event_id=progress_event_id,
+                task_id=progress_task_id,
+                worker_queue_path=worker_queue_path,
+                idempotency_key=idempotency_key,
+                payload_hash_value=digest,
+                receiver=receiver,
+                messages=messages,
+                device_name=device,
+            )
+        status, row = self.ledger.claim_reply(
+            idempotency_key=idempotency_key,
+            payload_hash_value=digest,
+            receiver=receiver,
+            messages=messages,
+            device_name=device,
+        )
+        if status == "conflict":
+            raise ValueError("idempotency key has a different payload")
+        return row
+
     def record_sent(
         self,
         *,
@@ -122,6 +163,23 @@ class ReplyService:
                 )
 
     def dispatch(self, idempotency_key: str) -> dict[str, Any]:
+        progress = None
+        if idempotency_key.endswith(VIDEO_PROGRESS_SUFFIX) and isinstance(
+            self.ledger, BridgeLedger
+        ):
+            progress = self.ledger.get_video_progress(idempotency_key)
+        if progress is not None:
+            pending = self.ledger.get_reply(idempotency_key)
+            if pending is not None and pending["status"] in {"queued", "not_submitted"}:
+                ack_key = f"video-ack:{progress['event_id']}"
+                ack = self.ledger.get_reply(ack_key)
+                now = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                if (
+                    ack is not None
+                    and ack["status"] in {"queued", "not_submitted"}
+                    and (not ack.get("next_attempt_at") or str(ack["next_attempt_at"]) <= now)
+                ):
+                    self.dispatch(ack_key)
         row = self.ledger.begin_reply_dispatch(idempotency_key)
         if row is None:
             return {"success": False, "error": "not_found"}
@@ -144,6 +202,12 @@ class ReplyService:
                 "error": row["status"],
                 "queued": row["status"] in {"queued", "not_submitted"},
             }
+        if progress is not None:
+            blocked = self.ledger.check_video_progress(
+                idempotency_key, enabled=video_progress_updates_enabled()
+            )
+            if blocked is not None:
+                return blocked
         messages = json.loads(row["messages_json"])
         sender_hash = sender_payload_hash(row["device_name"], row["receiver"], messages)
         result = self.sender.send(

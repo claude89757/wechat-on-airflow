@@ -14,6 +14,7 @@ MAX_OUTBOUND_SENTENCES = 2
 
 QUOTA_EXHAUSTED_REPLY = "你的免费视频分析已经用过啦，付费开通很快就来，先发文字问我也行。"
 VIDEO_RECEIVED_ACK = "收到视频了，我先看一下。"
+VIDEO_PROGRESS_REPLY = "视频已上传完成，已分配处理中，完成后第一时间发给你。"
 COMPANION_FALLBACK_REPLY = "在的，有视频可以发过来。"
 COMPANION_ERROR_REPLY = "刚才没回上，你再说一次。"
 VIDEO_CALLBACK_ERROR_REPLY = "视频这会儿没发出去，我稍后再试一次。"
